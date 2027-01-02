@@ -9,7 +9,6 @@ export function SettingsCardStatus({
 }) {
   return (
     <span className={`settings-card-status process-status--${tone}`}>
-      <span className="process-status__dot" aria-hidden="true" />
       {label}
     </span>
   );
@@ -23,6 +22,7 @@ export function ConfigOverviewCard({
   dirty,
   active,
   editLabel,
+  editDisabled,
   onEdit,
   facts,
   additionalActions,
@@ -34,6 +34,7 @@ export function ConfigOverviewCard({
   dirty?: boolean;
   active: boolean;
   editLabel?: string;
+  editDisabled?: boolean;
   onEdit: MouseEventHandler<HTMLButtonElement>;
   additionalActions?: ReactNode;
   facts: [label: string, value: ReactNode][];
@@ -45,6 +46,7 @@ export function ConfigOverviewCard({
       aria-label={editLabel ?? `Edit ${name}`}
       aria-pressed={active}
       aria-haspopup="dialog"
+      disabled={editDisabled}
       onClick={onEdit}
     >
       Edit

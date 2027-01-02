@@ -16,6 +16,11 @@ namespace Torrentarr.Infrastructure.Services;
 public class ArrThumbnailService
 {
     private const int MaxBytes = 5 * 1024 * 1024;
+    private static readonly TimeSpan CacheLifetime = TimeSpan.FromDays(1);
+    private static readonly TimeSpan UnusedArtworkLifetime = TimeSpan.FromDays(30);
+    private static readonly object CachePruneGate = new();
+    private static string? _lastPruneDirectory;
+    private static DateTime _nextPruneAt;
     private readonly TorrentarrDbContext _db;
     private readonly TorrentarrConfig _config;
     private readonly IHttpClientFactory _httpClientFactory;
@@ -32,7 +37,6 @@ public class ArrThumbnailService
         _config = config;
         _httpClientFactory = httpClientFactory;
         _cacheDir = Path.Combine(ConfigurationLoader.GetDataDirectoryPath(), "cache", "thumbnails");
-        Directory.CreateDirectory(_cacheDir);
     }
 
     public async Task<(byte[] Bytes, string ContentType, string ETag)?> GetThumbnailAsync(
@@ -41,36 +45,50 @@ public class ArrThumbnailService
         int entryId,
         CancellationToken ct = default)
     {
-        var instance = _config.ArrInstances
-            .FirstOrDefault(kvp =>
-                string.Equals(kvp.Key, category, StringComparison.OrdinalIgnoreCase)
-                || CategoryPathHelper.CategoryEquals(kvp.Value.Category, category));
+        var instance = ArrCatalogIdentity.ResolveInstance(_config.ArrInstances, category);
         if (string.IsNullOrEmpty(instance.Key) || string.IsNullOrWhiteSpace(instance.Value.URI))
             return null;
 
-        var keys = ArrCatalogIdentity.QueryKeys(instance);
-        var cacheKey = $"{arrType}:{category}:{entryId}";
+        var keys = ArrCatalogIdentity.QueryKeys(_config, instance.Key);
+        var media = await ResolveMediaAsync(arrType, keys, entryId, ct);
+        if (media is null) return null;
+        var arrId = media.ArrId;
+        var cacheKey = CacheKey(arrType, instance.Value.URI, media.ArrId, media.CatalogId, media.Title);
         var cachePath = Path.Combine(_cacheDir, Sha256Hex(cacheKey)[..40] + ".bin");
-        var etagPath = cachePath + ".etag";
-        if (File.Exists(cachePath))
+        PruneCacheIfDue(cachePath);
+        (byte[] Bytes, string ContentType, string ETag)? cached = null;
+        try
         {
-            var bytes = await File.ReadAllBytesAsync(cachePath, ct);
-            var mime = GuessMime(bytes);
-            if (bytes.Length <= MaxBytes && mime != "application/octet-stream")
+            if (new FileInfo(cachePath) is { Exists: true, Length: <= MaxBytes } info)
             {
-                var etag = await ReadOrCreateETagAsync(etagPath, bytes, ct);
-                return (bytes, mime, etag);
+                var bytes = await File.ReadAllBytesAsync(cachePath, ct);
+                var mime = GuessMime(bytes);
+                if (bytes.Length <= MaxBytes && mime != "application/octet-stream")
+                {
+                    cached = (bytes, mime, Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
+                    var now = DateTime.UtcNow;
+                    var age = now - info.LastWriteTimeUtc;
+                    // Keep the last successful image available during an ordinary outage,
+                    // without changing its refresh age.
+                    try
+                    {
+                        if (now - info.LastAccessTimeUtc >= CacheLifetime)
+                            File.SetLastAccessTimeUtc(cachePath, now);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    { _logger?.LogDebug("Artwork access time unavailable ({ErrorType})", ex.GetType().Name); }
+                    if (age >= TimeSpan.Zero && age < CacheLifetime) return cached;
+                }
             }
-            // Older versions could cache a successful HTML login page as a poster.
         }
-
-        var arrId = await ResolveArrIdAsync(arrType, keys, entryId, ct);
-        if (arrId is null)
-            return null;
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger?.LogDebug("Artwork cache read unavailable ({ErrorType})", ex.GetType().Name);
+        }
 
         var baseUri = instance.Value.URI.TrimEnd('/');
         var isSonarr = arrType.Equals("sonarr", StringComparison.OrdinalIgnoreCase);
-        var candidates = BuildCandidateUrls(baseUri, arrType, arrId.Value).ToList();
+        var candidates = BuildCandidateUrls(baseUri, arrType, arrId).ToList();
         string? failureEvidence = null;
         for (var i = 0; i < candidates.Count; i++)
         {
@@ -86,64 +104,109 @@ public class ArrThumbnailService
                         using var discoveryClient = _httpClientFactory.CreateClient(instance.Value.SkipTLSVerify ? "ArrOpenSkipTls" : "ArrOpen");
                         var info = await SonarrApiDiscovery.ResolveAsync(instance.Value.URI, instance.Value.APIKey,
                             instance.Value.SkipTLSVerify, ct, discoveryClient);
-                        candidates.Add($"{baseUri}/api/{info.ApiVersion}/MediaCover/{arrId.Value}/poster.jpg");
+                        candidates.Add($"{baseUri}/api/{info.ApiVersion}/MediaCover/{arrId}/poster.jpg");
                     }
                     catch (Exception ex) when (!ct.IsCancellationRequested &&
                         ex is HttpRequestException or ArrApiException or Newtonsoft.Json.JsonException or OperationCanceledException or TimeoutException)
                     {
                         _logger?.LogDebug("Artwork discovery for {Instance} failed: {Evidence}", instance.Key, DiagnosticText.Error(ex));
-                        return null;
+                        return cached;
                     }
                 }
                 continue;
             }
 
-            await File.WriteAllBytesAsync(cachePath, fetched.Value.Bytes, ct);
+            await CacheImageAsync(cachePath, fetched.Value.Bytes, ct);
             var etag = Convert.ToHexString(SHA256.HashData(fetched.Value.Bytes)).ToLowerInvariant();
-            await File.WriteAllTextAsync(etagPath, etag, ct);
             return (fetched.Value.Bytes, fetched.Value.ContentType, etag);
         }
 
         _logger?.LogDebug("Artwork unavailable for {Instance}, entry {EntryId}: {Evidence}", instance.Key, entryId, failureEvidence);
-        return null;
+        return cached;
     }
 
-    private static async Task<string> ReadOrCreateETagAsync(
-        string etagPath,
-        byte[] bytes,
-        CancellationToken ct)
+    private void PruneCacheIfDue(string currentPath)
     {
-        if (File.Exists(etagPath))
+        var now = DateTime.UtcNow;
+        lock (CachePruneGate)
         {
-            var cached = (await File.ReadAllTextAsync(etagPath, ct)).Trim();
-            if (!string.IsNullOrEmpty(cached))
-                return cached;
+            if (_lastPruneDirectory == _cacheDir && now < _nextPruneAt) return;
+            _lastPruneDirectory = _cacheDir;
+            _nextPruneAt = now + CacheLifetime;
         }
-
-        var etag = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-        await File.WriteAllTextAsync(etagPath, etag, ct);
-        return etag;
+        try
+        {
+            if (!Directory.Exists(_cacheDir)) return;
+            foreach (var path in Directory.EnumerateFiles(_cacheDir))
+            {
+                if (path == currentPath) continue;
+                var name = Path.GetFileName(path);
+                var parts = name.Split('.');
+                if (parts.Length < 2 || parts[0].Length != 40 || !parts[0].All(Uri.IsHexDigit) || parts[1] != "bin")
+                    continue;
+                var isTemporary = parts.Length == 4 && parts[2].Length == 32 && parts[2].All(Uri.IsHexDigit) && parts[3] == "tmp";
+                if (parts.Length != 2 && !isTemporary) continue;
+                try
+                {
+                    var info = new FileInfo(path);
+                    if (!info.Exists || info.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+                    var lifetime = isTemporary ? CacheLifetime : UnusedArtworkLifetime;
+                    if (now - info.LastWriteTimeUtc >= lifetime && now - info.LastAccessTimeUtc >= lifetime)
+                        info.Delete();
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                { _logger?.LogDebug("Artwork cache entry cleanup unavailable ({ErrorType})", ex.GetType().Name); }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        { _logger?.LogDebug("Artwork cache cleanup unavailable ({ErrorType})", ex.GetType().Name); }
     }
 
-    private async Task<int?> ResolveArrIdAsync(string arrType, List<string> keys, int entryId, CancellationToken ct)
+    private async Task CacheImageAsync(string path, byte[] bytes, CancellationToken ct)
+    {
+        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            Directory.CreateDirectory(_cacheDir);
+            await File.WriteAllBytesAsync(temporary, bytes, ct);
+            File.Move(temporary, path, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger?.LogDebug("Artwork cache write unavailable ({ErrorType})", ex.GetType().Name);
+        }
+        finally
+        {
+            try { File.Delete(temporary); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            { _logger?.LogDebug("Artwork cache cleanup unavailable ({ErrorType})", ex.GetType().Name); }
+        }
+    }
+
+    internal static string CacheKey(string arrType, string endpoint, int arrId, int catalogId, string? title)
+        => $"v2:{arrType.ToLowerInvariant()}:{RadarrSearchReceipt.CanonicalEndpoint(endpoint)}:{arrId}:{catalogId}:{(catalogId > 0 ? "" : title)}";
+
+    private sealed record MediaIdentity(int ArrId, int CatalogId, string? Title);
+
+    private async Task<MediaIdentity?> ResolveMediaAsync(string arrType, List<string> keys, int entryId, CancellationToken ct)
     {
         return arrType.ToLowerInvariant() switch
         {
             "radarr" => await _db.Movies
                 .Where(m => keys.Contains(m.ArrInstance) && m.EntryId == entryId)
-                .Select(m => (int?)m.ArrId)
+                .Select(m => new MediaIdentity(m.ArrId, m.TmdbId, m.Title))
                 .FirstOrDefaultAsync(ct),
             "sonarr" => await _db.Series
                 .Where(s => keys.Contains(s.ArrInstance) && s.EntryId == entryId)
-                .Select(s => (int?)s.ArrId)
+                .Select(s => new MediaIdentity(s.ArrId, s.TvdbId, s.Title))
                 .FirstOrDefaultAsync(ct),
             "lidarr_artist" or "lidarr" => await _db.Artists
                 .Where(a => keys.Contains(a.ArrInstance) && a.ArrId == entryId)
-                .Select(a => (int?)a.ArrId)
+                .Select(a => new MediaIdentity(a.ArrId, 0, a.Title))
                 .FirstOrDefaultAsync(ct),
             "readarr_author" or "readarr" => await _db.Authors
                 .Where(a => keys.Contains(a.ArrInstance) && a.EntryId == entryId)
-                .Select(a => (int?)a.ArrId)
+                .Select(a => new MediaIdentity(a.ArrId, 0, a.Title))
                 .FirstOrDefaultAsync(ct),
             _ => null
         };
@@ -193,11 +256,16 @@ public class ArrThumbnailService
         if (!url.Contains("apikey=", StringComparison.OrdinalIgnoreCase))
             request.Headers.Add("X-Api-Key", apiKey);
 
-        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(20));
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
         if (!response.IsSuccessStatusCode)
         { failure($"GET poster response: HTTP {(int)response.StatusCode}; endpoint={DiagnosticText.Safe(url)}"); return null; }
 
-        var bytes = await response.Content.ReadAsByteArrayAsync(ct);
+        if (response.Content.Headers.ContentLength > MaxBytes)
+        { failure($"Poster exceeds {MaxBytes} bytes."); return null; }
+        await response.Content.LoadIntoBufferAsync(MaxBytes, deadline.Token);
+        var bytes = await response.Content.ReadAsByteArrayAsync(deadline.Token);
         if (bytes.Length == 0 || bytes.Length > MaxBytes)
         { failure($"Poster size={bytes.Length} bytes; accepted range=1..{MaxBytes} bytes."); return null; }
 

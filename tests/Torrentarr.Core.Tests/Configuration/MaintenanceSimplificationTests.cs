@@ -2,6 +2,8 @@ using FluentAssertions;
 using Tomlyn;
 using Tomlyn.Model;
 using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
 using Xunit;
 
 namespace Torrentarr.Core.Tests.Configuration;
@@ -74,7 +76,7 @@ public class MaintenanceSimplificationTests
     }
 
     [Fact]
-    public void OriginalMaintenanceIsUntouchedIncludingFiltersOutcomesAndSchedules()
+    public void ExplicitMaintenancePolicyIsUntouchedIncludingFiltersOutcomesAndSchedules()
     {
         var root = TomlSerializer.Deserialize<TomlTable>("""
             [qBit.Maintenance]
@@ -90,17 +92,22 @@ public class MaintenanceSimplificationTests
             MaxActionsPerRun = 0
             IncludedCategories = ['tv']
             """)!;
-        var original = TomlSerializer.Serialize(root);
-        MaintenanceSimplificationMigration.Migrate(root).Should().BeFalse();
-        TomlSerializer.Serialize(root).Should().Be(original);
+        var original = TomlSerializer.Deserialize<TorrentClientInstanceConfig>(TomlSerializer.Serialize(root["qBit"]))!.Maintenance;
+        MaintenanceSimplificationMigration.Migrate(root).Should().BeTrue();
+        var migrated = TomlSerializer.Deserialize<TorrentClientInstanceConfig>(TomlSerializer.Serialize(root["qBit"]))!.Maintenance;
+        AssertEffectivePolicyUnchanged(original, migrated);
+        migrated.Operations["ErrorRecovery"].Should().BeEquivalentTo(original.Operations["ErrorRecovery"]);
+        migrated.ErrorRecovery.Should().BeEquivalentTo(original.ErrorRecovery);
+        migrated.Scope.Should().Be(original.Scope);
+        migrated.ExplicitCategories.Should().Equal(original.ExplicitCategories);
     }
 
     [Theory]
-    [InlineData("qBit-test", "session", true, "manual")]
-    [InlineData("TorrentClient.seedbox", "session", true, "manual")]
-    [InlineData("qBit-test", "manual", false, "manual")]
-    [InlineData("TorrentClient.seedbox", "automatic", false, "automatic")]
-    public void ModesMigrateLosslesslyAndRoundTrip(string section, string mode, bool changed, string expected)
+    [InlineData("qBit-test", "session", "manual")]
+    [InlineData("TorrentClient.seedbox", "session", "manual")]
+    [InlineData("qBit-test", "manual", "manual")]
+    [InlineData("TorrentClient.seedbox", "automatic", "automatic")]
+    public void ModesMigrateLosslesslyAndRoundTrip(string section, string mode, string expected)
     {
         var root = TomlSerializer.Deserialize<TomlTable>($$"""
             [{{section}}.Maintenance]
@@ -113,14 +120,139 @@ public class MaintenanceSimplificationTests
             IncludedCategories = ['movies']
             ExcludedTags = ['keep']
             """)!;
-        var original = TomlSerializer.Serialize(root);
-        MaintenanceSimplificationMigration.Migrate(root).Should().Be(changed);
-        TomlSerializer.Serialize(root).Should().Be(original.Replace("'session'", "'manual'").Replace("\"session\"", "\"manual\""));
+        var client = section.StartsWith("TorrentClient.") ? ((TomlTable)root["TorrentClient"])["seedbox"] : root[section];
+        var original = TomlSerializer.Deserialize<TorrentClientInstanceConfig>(TomlSerializer.Serialize(client))!.Maintenance;
+        MaintenanceSimplificationMigration.Migrate(root).Should().BeTrue();
+        original.Operations["PrivateTagging"].ExecutionMode = expected;
+        var migrated = TomlSerializer.Deserialize<TorrentClientInstanceConfig>(TomlSerializer.Serialize(client))!.Maintenance;
+        AssertEffectivePolicyUnchanged(original, migrated);
+        migrated.Operations["PrivateTagging"].Should().BeEquivalentTo(original.Operations["PrivateTagging"]);
         var saved = TomlSerializer.Serialize(root);
         root = TomlSerializer.Deserialize<TomlTable>(saved)!;
         MaintenanceSimplificationMigration.Migrate(root).Should().BeFalse();
         TomlSerializer.Serialize(root).Should().Be(saved);
         saved.Should().Contain(expected);
+    }
+
+    [Theory]
+    [InlineData("qBit-test", true, true)]
+    [InlineData("TorrentClient.seedbox", false, false)]
+    public void MissingPolicyFlagsAreCanonicalizedWithoutChangingAnyEffectiveOperation(string section, bool enabled, bool retain)
+    {
+        var root = TomlSerializer.Deserialize<TomlTable>($$"""
+            [{{section}}.Maintenance]
+            Enabled = {{enabled.ToString().ToLowerInvariant()}}
+            Schedule = '0 4 * * *'
+            [{{section}}.Maintenance.Orphans]
+            Enabled = true
+            [{{section}}.Maintenance.Unregistered]
+            Enabled = true
+            [{{section}}.Maintenance.AutomaticManagement]
+            Enabled = true
+            PrivateTag = ' '
+            [{{section}}.Maintenance.RecycleBin]
+            Enabled = true
+            RetentionEnabled = {{retain.ToString().ToLowerInvariant()}}
+            [{{section}}.Maintenance.ErrorRecovery]
+            Enabled = true
+            [{{section}}.Maintenance.Operations.OrphanScan]
+            Enabled = false
+            [{{section}}.Maintenance.Operations.HardlinkAudit]
+            Enabled = true
+            ExecutionMode = 'automatic'
+            [{{section}}.Maintenance.Operations.UnregisteredCleanup]
+            ExecutionMode = 'automatic'
+            Schedule = '*/3 * * * *'
+            """)!;
+        var table = section.StartsWith("TorrentClient.") ? ((TomlTable)root["TorrentClient"])["seedbox"] : root[section];
+        var original = TomlSerializer.Deserialize<TorrentClientInstanceConfig>(TomlSerializer.Serialize(table))!.Maintenance;
+        MaintenanceSimplificationMigration.Migrate(root).Should().BeTrue();
+        var migrated = TomlSerializer.Deserialize<TorrentClientInstanceConfig>(TomlSerializer.Serialize(table))!.Maintenance;
+        AssertEffectivePolicyUnchanged(original, migrated);
+        // Turning on the master switch later must not lose the saved operation intent.
+        original.Enabled = migrated.Enabled = true;
+        AssertEffectivePolicyUnchanged(original, migrated);
+        migrated.RecycleBin.RetentionEnabled.Should().Be(retain);
+        migrated.Operations["ErrorRecovery"].Schedule.Should().Be("*/5 * * * *");
+        migrated.Orphans.Enabled.Should().BeFalse();
+        migrated.Unregistered.Enabled.Should().BeFalse();
+        migrated.AutomaticManagement.Enabled.Should().BeFalse();
+        migrated.ErrorRecovery.Enabled.Should().BeFalse();
+        var rawMaintenance = (TomlTable)((TomlTable)table)["Maintenance"];
+        foreach (var sectionName in new[] { "Orphans", "Unregistered", "AutomaticManagement", "ErrorRecovery" })
+            ((TomlTable)rawMaintenance[sectionName]).Should().NotContainKey("Enabled");
+        ((TomlTable)rawMaintenance["RecycleBin"]).Should().ContainKey("Enabled").And.ContainKey("RetentionEnabled");
+        var persisted = TomlSerializer.Serialize(root);
+        MaintenanceSimplificationMigration.Migrate(root).Should().BeFalse();
+        TomlSerializer.Serialize(root).Should().Be(persisted);
+    }
+
+    [Fact]
+    public void SerializationAndPublicationMaterializePoliciesWithoutMutatingSharedClientSnapshots()
+    {
+        var old = new TorrentarrConfig();
+        var settings = new TorrentClientInstanceConfig
+        {
+            Host = "fixture",
+            Maintenance = new()
+            {
+                Enabled = true,
+                ErrorRecovery = new() { Enabled = true },
+                Operations = new() { ["OrphanScan"] = new() { ExecutionMode = "automatic", Schedule = "0 6 * * *" } }
+            }
+        };
+        old.TorrentClients["qBit"] = settings;
+        var loader = new ConfigurationLoader("unused.toml");
+        var serialized = loader.SerializeConfig(old);
+        var saved = TomlSerializer.Deserialize<TomlTable>(serialized)!;
+        var savedClient = TomlSerializer.Deserialize<TorrentClientInstanceConfig>(TomlSerializer.Serialize(((TomlTable)saved["TorrentClient"])["qBit"]))!;
+        AssertEffectivePolicyUnchanged(settings.Maintenance, savedClient.Maintenance);
+        var maintenanceTable = (TomlTable)((TomlTable)((TomlTable)saved["TorrentClient"])["qBit"])["Maintenance"];
+        foreach (var feature in new[] { "Orphans", "Hardlinks", "Unregistered", "Repair", "AutomaticManagement", "ErrorRecovery" })
+            ((TomlTable)maintenanceTable[feature]).Should().NotContainKey("Enabled");
+        savedClient.Maintenance.ErrorRecovery.Enabled.Should().BeFalse();
+        settings.Maintenance.ErrorRecovery.Enabled.Should().BeTrue();
+        settings.Maintenance.Operations.Should().ContainSingle();
+        settings.Maintenance.Operations["OrphanScan"].Enabled.Should().BeNull();
+
+        var active = MaintenanceSimplificationMigration.Normalize(old);
+        var published = active.TorrentClients["qBit"];
+        AssertEffectivePolicyUnchanged(settings.Maintenance, published.Maintenance);
+        published.Should().NotBeSameAs(settings);
+        published.Maintenance.Operations["OrphanScan"].Should().NotBeSameAs(settings.Maintenance.Operations["OrphanScan"]);
+        published.Maintenance.ErrorRecovery.Should().NotBeSameAs(settings.Maintenance.ErrorRecovery);
+        published.Maintenance.ErrorRecovery.Enabled.Should().BeFalse();
+        settings.Maintenance.ErrorRecovery.Enabled.Should().BeTrue();
+        settings.Maintenance.Operations.Should().ContainSingle();
+        MaintenanceSimplificationMigration.Normalize(active).Should().BeSameAs(active);
+    }
+
+    [Fact]
+    public void FreshOperationCheckboxDefaultsMatchModelFallbacks()
+    {
+        var fields = ConfigSchemaBuilder.Sections["TorrentClient"];
+        var defaults = new MaintenanceConfig { Enabled = true, RecycleBin = new() { Enabled = true, RetentionEnabled = true } };
+        foreach (var operation in Enum.GetValues<MaintenanceOperation>())
+        {
+            var field = fields.Single(f => f.key == $"Maintenance.Operations.{operation}.Enabled");
+            field.@default.Should().Be(MaintenanceRequirements.Enabled(operation, defaults));
+            field.description.Should().NotContain("Inherit preserves");
+        }
+        fields.Single(f => f.key == "Maintenance.Operations.OrphanScan.Scope").@default.Should().Be("inherit");
+        foreach (var feature in new[] { "Orphans", "Hardlinks", "Unregistered", "Repair", "AutomaticManagement", "ErrorRecovery" })
+            fields.Should().NotContain(field => field.key == $"Maintenance.{feature}.Enabled");
+        fields.Should().Contain(field => field.key == "Maintenance.Enabled").And.Contain(field => field.key == "Maintenance.RecycleBin.Enabled").And.Contain(field => field.key == "Maintenance.RecycleBin.RetentionEnabled");
+    }
+
+    private static void AssertEffectivePolicyUnchanged(MaintenanceConfig original, MaintenanceConfig migrated)
+    {
+        foreach (var operation in Enum.GetValues<MaintenanceOperation>())
+        {
+            migrated.Operations[operation.ToString()].Enabled.Should().NotBeNull();
+            MaintenanceRequirements.Enabled(operation, migrated).Should().Be(MaintenanceRequirements.Enabled(operation, original), operation.ToString());
+            MaintenancePolicies.Mode(migrated, operation).Should().Be(MaintenancePolicies.Mode(original, operation), operation.ToString());
+            MaintenancePolicies.Schedule(migrated, operation).Should().Be(MaintenancePolicies.Schedule(original, operation), operation.ToString());
+        }
     }
 
     [Fact]

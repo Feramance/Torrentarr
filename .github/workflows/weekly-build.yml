@@ -12,9 +12,11 @@ on:
         default: false
 
 permissions:
-  contents: write
-  pull-requests: write
-  actions: write
+  contents: read
+
+concurrency:
+  group: weekly-build
+  cancel-in-progress: false
 
 defaults:
   run:
@@ -23,26 +25,37 @@ defaults:
 jobs:
   weekly_build:
     name: Merge Dependabot PRs and optionally release build
-    runs-on: ubuntu-latest
+    permissions:
+      checks: read
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: read
+    environment: release-automation
+    runs-on: ubuntu-24.04
+    if: github.ref == 'refs/heads/master'
+    timeout-minutes: 120
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       with:
         fetch-depth: 0
-        token: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
+        token: ${{ secrets.PAT }}
         ref: master
 
     - name: Auto-merge green Dependabot PRs
       id: merge_dependabot
       env:
-        GH_TOKEN: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
+        GH_TOKEN: ${{ secrets.PAT }}
+        CHECKS_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
 
+        test -n "$GH_TOKEN"
         merged_any=false
-        mapfile -t numbers < <(
-          gh pr list --repo "${{ github.repository }}" --state open --author "app/dependabot" --json number --jq '.[].number'
-        )
+        result=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&base=master" --jq '.[] | select(.user.login == "dependabot[bot]") | .number')
+        numbers=()
+        if [[ -n "$result" ]]; then mapfile -t numbers <<< "$result"; fi
 
         if [[ ${#numbers[@]} -eq 0 ]]; then
           echo "No open Dependabot PRs."
@@ -74,9 +87,17 @@ jobs:
           if [[ "${body}" == *"version-update:semver-major"* ]] || [[ "${labels}" == *"major"* ]] || [[ "${labels}" == *"breaking"* ]]; then echo "Skipping PR #${number} (major/breaking update)."; continue; fi
           if echo "${files}" | grep -qE '^(\.github/|scripts/)' || echo "${files}" | grep -qE '^(Dockerfile|docker-compose[^/]*\.ya?ml|build\.(sh|bat)|Directory\.Build\.props|global\.json|nuget\.config)$'; then echo "Skipping PR #${number} (CI, Docker, scripts, or build-config)."; continue; fi
           if [[ "${changed_files}" -gt "${file_count}" ]]; then echo "Skipping PR #${number}: file list truncated."; continue; fi
+          if [[ -z "$files" ]] || grep -qvE '(^|/)(package(-lock)?\.json|requirements[^/]*\.txt|[^/]+\.csproj|packages\.lock\.json)$' <<< "$files"; then
+            echo "Skipping PR #$number: non-dependency files."
+            continue
+          fi
           if [[ "${labels}" == *"github_actions"* ]] || [[ "${labels}" == *"github-actions"* ]]; then echo "Skipping PR #${number} (GitHub Actions ecosystem)."; continue; fi
           if [[ "${mergeable}" != "MERGEABLE" ]]; then echo "Skipping PR #${number} (mergeable=${mergeable})."; continue; fi
-          if ! gh pr checks "${number}" --repo "${{ github.repository }}" --required; then echo "Skipping PR #${number}: required checks not green."; continue; fi
+          if ! bash scripts/pr-ci-ready.sh "$number" "$head_sha"; then
+            gh workflow run classify-prs.yml --repo "$GITHUB_REPOSITORY" --ref master -f "pr_number=$number"
+            echo "Skipping PR #$number: full CI or fresh classification is not ready."
+            continue
+          fi
 
           current_sha=$(gh pr view "${number}" --repo "${{ github.repository }}" --json headRefOid --jq '.headRefOid')
           if [[ "${current_sha}" != "${head_sha}" ]]; then echo "Skipping PR #${number}: HEAD moved."; continue; fi
@@ -99,7 +120,7 @@ jobs:
     - name: Decide whether to release a build
       id: should_release
       env:
-        GH_TOKEN: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
+        GH_TOKEN: ${{ secrets.PAT }}
         EVENT_NAME: ${{ github.event_name }}
         DISPATCH_BUILD_RELEASE: ${{ github.event.inputs.dispatch_build_release || 'false' }}
       run: |
@@ -176,46 +197,23 @@ jobs:
       id: build_tests
       if: steps.should_release.outputs.release == 'true'
       env:
-        GH_TOKEN: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
+        GH_TOKEN: ${{ secrets.PAT }}
       run: |
         set -euo pipefail
         sha=$(git rev-parse HEAD)
         echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
 
-        for attempt in $(seq 0 60); do
-          runs=$(gh run list --repo "${GITHUB_REPOSITORY}" --workflow build.yml \
-            --branch master --commit "${sha}" --limit 100 \
-            --json databaseId,headSha,headBranch,event,status,conclusion)
-          latest=$(printf '%s' "${runs}" | jq -c --arg sha "${sha}" \
-            '[.[] | select(.headSha == $sha and .headBranch == "master" and (.event == "push" or .event == "schedule" or .event == "workflow_dispatch"))] | max_by(.databaseId)')
-          if [[ "${latest}" == "null" ]]; then
-            echo "Skipping build release: no Build and Test run for master at ${sha}."
-            break
-          fi
-          status=$(printf '%s' "${latest}" | jq -r '.status')
-          conclusion=$(printf '%s' "${latest}" | jq -r '.conclusion')
-          if [[ "${status}" == "completed" ]]; then
-            if [[ "${conclusion}" == "success" ]]; then
-              echo "passed=true" >> "${GITHUB_OUTPUT}"
-              echo "Build and Test passed for ${sha}."
-              exit 0
-            fi
-            echo "Skipping build release: Build and Test concluded ${conclusion} for ${sha}."
-            break
-          fi
-          if [[ "${attempt}" -eq 60 ]]; then
-            echo "Skipping build release: Build and Test did not finish within 30 minutes for ${sha}."
-            break
-          fi
-          echo "Waiting for Build and Test (${status}) for ${sha}."
-          sleep 30
-        done
-        echo "passed=false" >> "${GITHUB_OUTPUT}"
+        if bash scripts/wait-ci-gate.sh "$sha"; then
+          echo "passed=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "passed=false" >> "$GITHUB_OUTPUT"
+          echo "Weekly release skipped: exact revision validation did not pass." >> "$GITHUB_STEP_SUMMARY"
+        fi
 
     - name: Dispatch build release
       if: steps.should_release.outputs.release == 'true' && steps.build_tests.outputs.passed == 'true'
       env:
-        GH_TOKEN: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
+        GH_TOKEN: ${{ secrets.PAT }}
       run: |
         set -euo pipefail
         current_sha=$(git ls-remote origin refs/heads/master | cut -f1)
@@ -223,5 +221,5 @@ jobs:
           echo "Skipping build release: master moved since Build and Test was checked."
           exit 0
         fi
-        gh workflow run "Create a Release" --repo "${{ github.repository }}" -f release_type=build
+        gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref master -f release_type=build -f "source_sha=$current_sha"
         echo "Dispatched Create a Release with release_type=build"

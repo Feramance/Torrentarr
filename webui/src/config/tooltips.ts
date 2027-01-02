@@ -45,7 +45,7 @@ export const FIELD_TOOLTIPS: Record<string, string> = {
   "WebUI.AuthDisabled":
     "When true, no login is required and the full admin API is open (including token retrieval, config, and self-update). Set false to require login.",
   "WebUI.AllowInsecureExposure":
-    "Required when AuthDisabled is true and Host is 0.0.0.0 or ::. Acknowledge intentional unauthenticated exposure (e.g. behind a reverse proxy).",
+    "Required when AuthDisabled is true and Host is a non-loopback address. Acknowledge intentional unauthenticated exposure (e.g. behind a reverse proxy).",
   "WebUI.AllowInsecureTokenQuery":
     "Allow ?token= query auth (insecure; leaks in logs/history). Prefer Authorization: Bearer.",
   "WebUI.BehindHttpsProxy":
@@ -62,18 +62,8 @@ export const FIELD_TOOLTIPS: Record<string, string> = {
   "WebUI.ViewDensity":
     "View density for lists in the WebUI: Comfortable (more spacing) or Compact (more rows on screen).",
 
-  "qBit.Trackers":
-    "Tracker configs shared by all Arr instances on this qBit instance. Define tracker-specific rate limits, HnR protection, and management rules here. Arr instances inherit these and can optionally override per-tracker settings.",
-  "qBit.Disabled":
-    "Skip connecting this qBit instance while keeping its config. Not global headless — omit all [qBit] sections (or use QBITRR_QBIT_DISABLED / QBITRR_OVERRIDES_SEARCH_ONLY) for search-only without torrent management.",
-  "qBit.Host": "qBittorrent WebUI host or IP address.",
-  "qBit.Port": "qBittorrent WebUI port.",
-  "qBit.UserName": "qBittorrent WebUI username.",
-  "qBit.Password":
-    "qBittorrent WebUI password. Remove this if authentication is bypassed for the host.",
-
   Disabled:
-    "Skip connecting this qBit instance while keeping its config. Not global headless — omit all [qBit] sections (or use QBITRR_QBIT_DISABLED / QBITRR_OVERRIDES_SEARCH_ONLY) for search-only without torrent management.",
+    "Skip connecting this torrent client while keeping its configuration. Omit or disable all TorrentClient instances for search-only without torrent management.",
   Host: "qBittorrent WebUI host or IP address.",
   Port: "qBittorrent WebUI port.",
   UserName: "qBittorrent WebUI username.",
@@ -96,7 +86,7 @@ export const FIELD_TOOLTIPS: Record<string, string> = {
   "ARR.RefreshDownloadsTimer":
     "Interval, in minutes, between queue refresh requests (0 disables the task).",
   "ARR.ArrErrorCodesToBlocklist":
-    "List of Servarr error messages that should trigger blocklisting and cleanup.",
+    "Choose the Arr queue rejection rules that trigger blocklisting and safe cleanup. Empty disables it. Legacy custom strings stay exact matches.",
 
   "EntrySearch.SearchMissing": "Search for missing media items.",
   "EntrySearch.AlsoSearchSpecials":
@@ -201,13 +191,6 @@ export function getTooltip(path: string[]): string | undefined {
   const joined = path.join(".");
   if (FIELD_TOOLTIPS[joined]) return FIELD_TOOLTIPS[joined];
   if (path.length > 1) {
-    // Check for qBit-specific tooltips
-    const isQbitInstance = path[0] && /^qBit(-.*)?$/i.test(path[0]);
-    if (isQbitInstance) {
-      const qbitPrefix = ["qBit", ...path.slice(1)].join(".");
-      if (FIELD_TOOLTIPS[qbitPrefix]) return FIELD_TOOLTIPS[qbitPrefix];
-    }
-
     const withArrPrefix = ["ARR", ...path.slice(1)].join(".");
     if (FIELD_TOOLTIPS[withArrPrefix]) return FIELD_TOOLTIPS[withArrPrefix];
     const entrySearchPrefix = ["EntrySearch", ...path.slice(2)].join(".");

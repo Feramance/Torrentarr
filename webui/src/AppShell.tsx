@@ -1,3 +1,4 @@
+import { TORRENT_AGGREGATE_SELECTION } from "./hooks/useInstanceSelection";
 import { LiveSwitch } from "./components/LiveSwitch";
 import {
   configSections,
@@ -50,10 +51,8 @@ import QbitIcon from "./icons/qbittorrent.svg";
 import ConfigIcon from "./icons/gear.svg";
 import logoUrl from "./icons/logov2-clean.svg";
 import { ShellDialog } from "./components/ShellDialog";
-import {
-  TagMigrationPrompt,
-  useTagMigration,
-} from "./components/TagMigrationPrompt";
+import { TagMigrationPrompt } from "./components/TagMigrationPrompt";
+import { useTagMigration } from "./hooks/useTagMigration";
 import {
   NAVIGATE_TAB_EVENT,
   type NavigateTabDetail,
@@ -136,6 +135,10 @@ function prefetchTab(tabId: Tab): void {
   void TAB_PREFETCHERS[tabId]().catch(() => {
     /* The route displays load failures when opened. */
   });
+}
+
+function aggregateSelection(tab: Tab) {
+  return tab === "qbittorrent" ? TORRENT_AGGREGATE_SELECTION : "aggregate";
 }
 
 interface NavTab {
@@ -587,7 +590,10 @@ function AppShell({
           detail.qbitProtection ? { group: detail.qbitProtection } : undefined,
         );
       if (tab === "qbittorrent" && (detail.qbitCategory || detail.qbitInstance))
-        selectInstance("qbittorrent", detail.qbitInstance ?? "aggregate");
+        selectInstance(
+          "qbittorrent",
+          detail.qbitInstance ?? TORRENT_AGGREGATE_SELECTION,
+        );
       if (detail.qbitCategory) {
         try {
           sessionStorage.setItem(
@@ -619,9 +625,17 @@ function AppShell({
     return () => window.clearInterval(id);
   }, [refreshMeta]);
 
-  const refreshStatus = useCallback(async () => {
+  const statusRequest = useRef<AbortController | null>(null);
+  const refreshStatus = useCallback(async (replace = false) => {
+    if (statusRequest.current && !replace) return;
+    statusRequest.current?.abort();
+    const request = new AbortController();
+    statusRequest.current = request;
+    const currentRequest = () =>
+      statusRequest.current === request && !request.signal.aborted;
     try {
-      const status = await getStatus();
+      const status = await getStatus(request.signal);
+      if (!currentRequest()) return;
       const arrs: ArrInfo[] = Array.isArray(status.arrs) ? status.arrs : [];
       const qbitInstances = status.qbitInstances ?? {};
       setClientStatuses(qbitInstances);
@@ -644,9 +658,10 @@ function AppShell({
           const key = tab as Tab;
           if (
             !next[key] ||
-            (next[key] !== "aggregate" && !names.includes(next[key]!))
+            (next[key] !== aggregateSelection(key) &&
+              !names.includes(next[key]!))
           )
-            next[key] = names.length === 1 ? names[0] : "aggregate";
+            next[key] = names.length === 1 ? names[0] : aggregateSelection(key);
         }
         return JSON.stringify(next) === JSON.stringify(previous)
           ? previous
@@ -669,7 +684,9 @@ function AppShell({
           : nextTabs,
       );
     } catch {
-      setClientStatuses(undefined);
+      if (currentRequest()) setClientStatuses(undefined);
+    } finally {
+      if (statusRequest.current === request) statusRequest.current = null;
     }
   }, []);
 
@@ -679,12 +696,13 @@ function AppShell({
         // Soft-refresh only: keep-alive already preserves tab state. Avoid remount
         // loads and non-silent meta that toast transient network failures.
         void refreshMeta({ force: true, silent: true });
-        void refreshStatus();
+        void refreshStatus(true);
       }
     };
 
     const onConfigSaved = () => {
-      void refreshStatus();
+      // A pre-save status response cannot restore deleted instance navigation.
+      void refreshStatus(true);
     };
     window.addEventListener("torrentarr:config-saved", onConfigSaved);
     document.addEventListener("visibilitychange", handleVisibilityChange);
@@ -700,10 +718,12 @@ function AppShell({
     }, 0);
     const id = window.setInterval(() => {
       void refreshStatus();
-    }, 15 * 1000); // Refresh Arr/qBit tab visibility; client TTL covers status overlap
+    }, 15 * 1000); // Refresh Arr/qBit tab visibility without overlapping a pending poll.
     return () => {
       window.clearTimeout(initialId);
       window.clearInterval(id);
+      statusRequest.current?.abort();
+      statusRequest.current = null;
     };
   }, [refreshStatus]);
 
@@ -1094,6 +1114,8 @@ function AppShell({
             {items.map((tab) => {
               if (tab.id === "config" || tab.id === "maintenance") {
                 const expanded = Boolean(expandedNav[tab.id]);
+                const selectionVisible =
+                  expanded && !(scope === "sidebar" && navCollapsed);
                 const children =
                   tab.id === "config"
                     ? (Object.keys(configSections) as ConfigSection[]).map(
@@ -1113,7 +1135,11 @@ function AppShell({
                     <div className="nav-group__heading">
                       <button
                         type="button"
-                        className={activeTab === tab.id ? "active" : ""}
+                        className={
+                          activeTab === tab.id && !selectionVisible
+                            ? "active"
+                            : ""
+                        }
                         title={tab.label}
                         onMouseEnter={() => prefetchTab(tab.id)}
                         onFocus={() => prefetchTab(tab.id)}
@@ -1165,15 +1191,32 @@ function AppShell({
                   </div>
                 );
               }
-              const instances = navInstances[tab.id];
-              const hasChoices = Boolean(instances && instances.length > 0);
+              const instances = navInstances[tab.id] ?? [];
+              const choices =
+                instances.length > 1
+                  ? [aggregateSelection(tab.id), ...instances]
+                  : instances;
+              const hasChoices = choices.length > 0;
+              const selectionVisible =
+                Boolean(expandedNav[tab.id]) &&
+                !(scope === "sidebar" && navCollapsed) &&
+                choices.includes(instanceSelections[tab.id] ?? "");
               return (
                 <div className="nav-entry" key={tab.id}>
                   <div className="nav-group__heading">
                     <button
                       type="button"
-                      className={activeTab === tab.id ? "active" : ""}
+                      className={
+                        activeTab === tab.id && !selectionVisible
+                          ? "active"
+                          : ""
+                      }
                       title={tab.label}
+                      aria-label={
+                        tab.id === "issues"
+                          ? `${tab.label} ${issueCount == null ? "Issue count unavailable" : `${issueCount} active issue groups`}`
+                          : undefined
+                      }
                       aria-current={
                         !hasChoices && activeTab === tab.id ? "page" : undefined
                       }
@@ -1206,7 +1249,9 @@ function AppShell({
                     >
                       <IconImage
                         src={tab.icon}
-                        className={instances ? undefined : "nav-utility-icon"}
+                        className={
+                          navInstances[tab.id] ? undefined : "nav-utility-icon"
+                        }
                       />
                       <span className="nav-label">{tab.label}</span>
                       {hasChoices && (
@@ -1217,14 +1262,14 @@ function AppShell({
                           {expandedNav[tab.id] ? "▾" : "▸"}
                         </span>
                       )}
-                      {tab.id === "issues" && (
+                      {tab.id === "issues" && issueCount !== 0 && (
                         <span
-                          className="issue-count"
-                          aria-label={
+                          className={
                             issueCount == null
-                              ? "Issue count unavailable"
-                              : `${issueCount} active issue groups`
+                              ? "issue-count issue-count--unknown"
+                              : "issue-count"
                           }
+                          aria-hidden="true"
                         >
                           {issueCount ?? "?"}
                         </span>
@@ -1237,10 +1282,7 @@ function AppShell({
                       id={`${scope}-nav-${tab.id}`}
                       hidden={!expandedNav[tab.id]}
                     >
-                      {(instances?.length === 1
-                        ? instances
-                        : ["aggregate", ...(instances ?? [])]
-                      ).map((instance) => (
+                      {choices.map((instance) => (
                         <button
                           key={instance}
                           type="button"
@@ -1268,7 +1310,7 @@ function AppShell({
                             switchTab(tab.id);
                           }}
                         >
-                          {instance === "aggregate"
+                          {instance === aggregateSelection(tab.id)
                             ? "All instances"
                             : instance}
                         </button>
@@ -1339,7 +1381,8 @@ function AppShell({
       ? `Settings / ${configSections[configSection]}`
       : activeTab === "maintenance"
         ? `Maintenance / ${maintenanceSection}`
-        : selectedTabInstance && selectedTabInstance !== "aggregate"
+        : selectedTabInstance &&
+            selectedTabInstance !== aggregateSelection(activeTab)
           ? `${activeTabLabel} / ${selectedTabInstance}`
           : activeTabLabel && (navInstances[activeTab]?.length ?? 0) > 1
             ? `${activeTabLabel} / All instances`
@@ -1482,7 +1525,7 @@ function AppShell({
       </header>
       <main className="container">
         <Suspense fallback={<div className="loading">Loading...</div>}>
-          <div className="view-transition">
+          <div>
             {visitedTabs.has("issues") && (
               <div hidden={activeTab !== "issues"}>
                 <IssuesView
@@ -1620,6 +1663,7 @@ function AppShell({
             installationType={meta.installation_type}
             updateChannel={meta.update_channel}
             autoUpdateSupported={meta.auto_update_supported}
+            autoUpdateError={meta.auto_update_error}
             binaryDownloadUrl={meta.binary_download_url}
             binaryDownloadName={meta.binary_download_name}
             binaryDownloadSize={meta.binary_download_size}

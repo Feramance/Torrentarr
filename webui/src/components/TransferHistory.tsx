@@ -36,7 +36,7 @@ export function TransferHistory({
     data: TransferHistoryResponse;
   } | null>(null);
   const [failedKey, setFailedKey] = useState("");
-  const key = `${instance ?? "all"}:${range}`;
+  const key = JSON.stringify([instance ?? null, range]);
   const inspection = useChartInspection<{
     instance: string;
     point: TransferBucket;

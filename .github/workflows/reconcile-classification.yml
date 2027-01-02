@@ -1,0 +1,45 @@
+name: Reconcile PR classification
+
+on:
+  push:
+    branches: [master]
+  schedule:
+  - cron: 17 * * * *
+  workflow_run:
+    workflows: [Classify Issues]
+    types: [completed]
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  actions: write
+
+concurrency:
+  group: reconcile-classification
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    if: github.ref == 'refs/heads/master' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        ref: ${{ github.sha }}
+        persist-credentials: false
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.12'
+    - name: Reclassify stale contracts on trusted master
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        numbers=$(python .github/scripts/classify_work_item.py stale-prs)
+        while IFS= read -r number; do
+          [[ -z "$number" ]] || gh workflow run classify-prs.yml --ref master -f "pr_number=$number"
+        done <<< "$numbers"

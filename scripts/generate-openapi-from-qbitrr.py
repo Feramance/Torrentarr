@@ -179,6 +179,11 @@ def main() -> int:
         spec["paths"][path]["post"]["responses"]["409"] = {
             "description": "Configuration is busy or an interrupted rename requires recovery."
         }
+    for prefix in ("/web", "/api"):
+        for route in ("/arr/{section}/restart", "/processes/{category}/{kind}/restart", "/processes/restart_all", "/arr/rebuild"):
+            spec["paths"][prefix + route]["post"]["responses"]["409"] = {
+                "description": "Host shutdown or worker suspension is in progress; worker restart deferred."
+            }
     for path in ("/web/status", "/api/status"):
         operation = spec["paths"][path]["get"]
         operation["description"] = "All clients are equal. Read qbitInstances by instance name; the legacy qbit field has been removed."
@@ -189,6 +194,13 @@ def main() -> int:
     apply_statistics(spec)
     apply_roadmap(spec)
     apply_web_auth(spec)
+
+    for prefix in ("/web", "/api"):
+        for route in ("radarr/{category}/movies", "sonarr/{category}/series", "lidarr/{category}/albums",
+                      "lidarr/{category}/artists", "lidarr/{category}/tracks", "readarr/{category}/authors"):
+            for parameter in spec["paths"][f"{prefix}/{route}"]["get"]["parameters"]:
+                if parameter["name"] in ("page_size", "pageSize"):
+                    parameter["description"] = "Defaults to 50; clamped to 1–1000."
 
     out = sys.argv[1] if len(sys.argv) > 1 else OUT_PATH
     with open(out, "w", encoding="utf-8") as f:

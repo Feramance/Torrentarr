@@ -12,6 +12,7 @@ import { getWorkerHistory } from "../api/client";
 import type { WorkerHistoryEvent, WorkerHistoryResponse } from "../api/types";
 import { SearchDecisionDetails } from "../components/SearchDecisionDetails";
 import { requestNavigateTab } from "../utils/navigateTab";
+import { reconcileHistoryRefresh } from "./historyRefresh";
 
 const labels: Record<string, string> = {
   "media-validation": "Media inspection",
@@ -30,7 +31,7 @@ const labels: Record<string, string> = {
   tags: "Tags",
   trackers: "Trackers",
   category: "Category",
-  recheck: "Recheck",
+  recheck: "Recheck request",
   command: "Commands",
 };
 
@@ -257,7 +258,11 @@ function HistoryEntry({ entry }: { entry: WorkerHistoryEvent }) {
             <span title={entry.clientInstance}>{entry.clientInstance}</span>
           )}
           <span className={entry.clientInstance ? "history-secondary" : ""}>
-            {entry.source === "observed" ? "Catalog change" : "Worker action"}
+            {entry.source === "observed"
+              ? "Catalog change"
+              : entry.source === "host"
+                ? "Application action"
+                : "Worker action"}
           </span>
         </td>
         <td>
@@ -324,12 +329,18 @@ function HistoryEntry({ entry }: { entry: WorkerHistoryEvent }) {
                     <dt>Action</dt>
                     <dd>{actionLabel(entry)}</dd>
                     <dt>Outcome</dt>
-                    <dd>{fieldLabel(entry.outcome)}</dd>
+                    <dd>
+                      {entry.type === "recheck" && entry.outcome === "accepted"
+                        ? "Accepted by client; recheck completion is not confirmed."
+                        : fieldLabel(entry.outcome)}
+                    </dd>
                     <dt>Source</dt>
                     <dd>
                       {entry.source === "observed"
                         ? "Observed catalog change"
-                        : "Worker initiated"}
+                        : entry.source === "host"
+                          ? "Application initiated"
+                          : "Worker initiated"}
                     </dd>
                     {entry.completedAt && (
                       <>
@@ -452,6 +463,7 @@ export function HistoryView({
   const [refresh, setRefresh] = useState(0);
   const request = useRef({ cancelled: false, busy: false });
   const latestResult = useRef<WorkerHistoryResponse | undefined>(undefined);
+  const lastFullRefresh = useRef(0);
   const [live, setLive] = useState(true);
   const [liveError, setLiveError] = useState(false);
   const [updatedAt, setUpdatedAt] = useState<Date>();
@@ -484,6 +496,7 @@ export function HistoryView({
       .then((data) => {
         if (!token.cancelled) {
           latestResult.current = data;
+          lastFullRefresh.current = Date.now();
           setResult(data);
           setAvailableWorkers(data.workers);
           setUpdatedAt(new Date());
@@ -510,18 +523,21 @@ export function HistoryView({
       if (manual) setLoading(true);
       try {
         const newestId = previous?.entries[0]?.id ?? 0;
-        const refreshThrough =
-          previous?.entries.reduce(
-            (id, entry) =>
-              entry.outcome === "submitted" ? Math.min(id, entry.id) : id,
-            newestId,
-          ) ?? newestId;
+        const oldestId = previous?.entries.at(-1)?.id ?? newestId;
+        const full = manual || Date.now() - lastFullRefresh.current >= 60_000;
+        const refreshThrough = full
+          ? oldestId
+          : previous?.entries.reduce(
+              (id, entry) =>
+                entry.outcome === "submitted" ? Math.min(id, entry.id) : id,
+              newestId,
+            ) ?? newestId;
         let page = await getWorkerHistory(worker, type);
         const workers = page.workers;
         const incoming = [...page.entries];
-        // Drain new actions and revisit retained submissions whose outcomes can change in place.
+        // Revisit pending outcomes often and periodically reconcile retention across loaded pages.
         while (
-          previous &&
+          previous?.entries.length &&
           !token.cancelled &&
           page.nextCursor != null &&
           page.entries.length > 0 &&
@@ -532,15 +548,14 @@ export function HistoryView({
           incoming.push(...page.entries);
         }
         if (token.cancelled || document.hidden) return;
-        const entries = new Map(
-          (previous?.entries ?? []).map((entry) => [entry.id, entry]),
-        );
-        for (const entry of incoming) entries.set(entry.id, entry);
-        const merged = {
-          ...(previous ?? page),
+        const merged = reconcileHistoryRefresh(
+          previous,
+          incoming,
+          page,
           workers,
-          entries: [...entries.values()].sort((a, b) => b.id - a.id),
-        };
+        );
+        if (page.nextCursor == null || page.nextCursor <= oldestId || full)
+          lastFullRefresh.current = Date.now();
         latestResult.current = merged;
         setResult(merged);
         setAvailableWorkers(workers);
@@ -759,16 +774,19 @@ export function HistoryView({
             Load older
           </button>
         )}
-        {worker && (!type || type === "search") && (
-          <div className="history-search-details">
-            <SearchDecisionDetails
-              key={worker}
-              instance={worker}
-              category={worker}
-              label="Search details"
-            />
-          </div>
-        )}
+        {worker &&
+          worker !== "Maintenance" &&
+          worker !== "Torrentarr" &&
+          (!type || type === "search") && (
+            <div className="history-search-details">
+              <SearchDecisionDetails
+                key={worker}
+                instance={worker}
+                category={worker}
+                label="Search details"
+              />
+            </div>
+          )}
       </div>
     </section>
   );

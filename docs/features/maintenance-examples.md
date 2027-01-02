@@ -1,6 +1,6 @@
 # Maintenance examples
 
-These examples use the canonical client-neutral layout. The same nested maintenance sections work under a legacy `qBit-*` section. Configure and save them under **Maintenance**; use previews before applying changes.
+These examples use the canonical client-neutral layout. Old root `qBit-*` sections are automatically migrated to this layout. Configure and save them under **Maintenance**; use previews before applying changes.
 
 ## Manual recovery that keeps failed torrents
 
@@ -11,7 +11,6 @@ ManagedCategories = ['movies']
 [TorrentClient.seedbox.Maintenance]
 Enabled = true
 [TorrentClient.seedbox.Maintenance.ErrorRecovery]
-Enabled = true
 Outcome = 'keep'
 MaxRepairAttempts = 1
 MaxPerRun = 2
@@ -34,7 +33,6 @@ Enabled = true
 ClientPath = '/downloads'
 LocalPath = '/data/downloads'
 [TorrentClient.seedbox.Maintenance.Orphans]
-Enabled = true
 ScanRoots = ['/data/downloads']
 MinimumAgeMinutes = 1440
 MaxFilesPerRun = 10
@@ -56,7 +54,6 @@ Enabled = true
 ClientPath = '/downloads'
 LocalPath = '/data/downloads'
 [TorrentClient.seedbox.Maintenance.Hardlinks]
-Enabled = true
 Tag = 'noHL'
 [TorrentClient.seedbox.Maintenance.Operations.HardlinkAudit]
 Enabled = true

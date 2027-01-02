@@ -1,0 +1,136 @@
+name: Verify published Docker candidate
+
+on:
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
+      version:
+        default: ''
+        type: string
+      dockerhub:
+        default: false
+        type: boolean
+      stable_candidate:
+        default: false
+        type: boolean
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
+        required: false
+    outputs:
+      ghcr_image:
+        value: ${{ jobs.stage.outputs.ghcr_image }}
+      ghcr_digest:
+        value: ${{ jobs.stage.outputs.ghcr_digest }}
+      dockerhub_image:
+        value: ${{ jobs.stage.outputs.dockerhub_image }}
+      dockerhub_digest:
+        value: ${{ jobs.stage.outputs.dockerhub_digest }}
+
+permissions:
+  contents: read
+
+jobs:
+  stage:
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.dockerhub && 'release-publish' || 'pr-preview' }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      ghcr_image: ${{ steps.push.outputs.ghcr_image }}
+      ghcr_digest: ${{ steps.push.outputs.ghcr_digest }}
+      dockerhub_image: ${{ steps.push.outputs.dockerhub_image }}
+      dockerhub_digest: ${{ steps.push.outputs.dockerhub_digest }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        ref: ${{ inputs.revision }}
+        persist-credentials: false
+    - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+      with:
+        pattern: docker-image-*
+        merge-multiple: true
+        path: images
+    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+    - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+      if: inputs.dockerhub
+      with:
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_TOKEN }}
+    - name: Stage verified native image archives
+      id: push
+      env:
+        PUBLISH_DOCKERHUB: ${{ inputs.dockerhub }}
+        DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE || (github.repository == 'Feramance/Torrentarr' && 'feramance/torrentarr' || '') }}
+        STABLE_CANDIDATE: ${{ inputs.stable_candidate }}
+      run: |
+        candidate="candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+        if [[ "$STABLE_CANDIDATE" == true ]]; then candidate="candidate-$GITHUB_RUN_ID"; fi
+        ghcr="ghcr.io/${GITHUB_REPOSITORY,,}"
+        digest=$(bash scripts/publish-docker-candidate.sh "$ghcr" "$candidate" images)
+        echo "ghcr_image=$ghcr" >> "$GITHUB_OUTPUT"
+        echo "ghcr_digest=$digest" >> "$GITHUB_OUTPUT"
+        if [[ "$PUBLISH_DOCKERHUB" == true ]]; then
+          test -n "$DOCKERHUB_IMAGE"
+          digest=$(bash scripts/publish-docker-candidate.sh "$DOCKERHUB_IMAGE" "$candidate" images)
+          echo "dockerhub_image=$DOCKERHUB_IMAGE" >> "$GITHUB_OUTPUT"
+          echo "dockerhub_digest=$digest" >> "$GITHUB_OUTPUT"
+        fi
+  verify:
+    name: Published candidate smoke test (${{ matrix.arch }})
+    needs: stage
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - runner: ubuntu-24.04
+          arch: amd64
+        - runner: ubuntu-24.04-arm
+          arch: arm64
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        ref: ${{ inputs.revision }}
+        persist-credentials: false
+    - name: Test registry digests natively
+      env:
+        ARCH: ${{ matrix.arch }}
+        REVISION: ${{ inputs.revision }}
+        RELEASE_VERSION: ${{ inputs.version }}
+        GHCR_IMAGE: ${{ needs.stage.outputs.ghcr_image }}
+        GHCR_DIGEST: ${{ needs.stage.outputs.ghcr_digest }}
+        DOCKERHUB_IMAGE: ${{ needs.stage.outputs.dockerhub_image }}
+        DOCKERHUB_DIGEST: ${{ needs.stage.outputs.dockerhub_digest }}
+      run: |
+        case "$ARCH/$(uname -m)/$(docker info --format '{{.OSType}}/{{.Architecture}}')" in
+          amd64/x86_64/linux/x86_64|amd64/x86_64/linux/amd64|arm64/aarch64/linux/aarch64|arm64/aarch64/linux/arm64) ;;
+          *) echo "Docker runner is not native $ARCH" >&2; exit 1 ;;
+        esac
+        export DOCKER_CONFIG
+        DOCKER_CONFIG="$(mktemp -d)"
+        trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+        expected="${RELEASE_VERSION:-$(bash scripts/build-version.sh)}"
+        images=("$GHCR_IMAGE@$GHCR_DIGEST")
+        if [[ -n "$DOCKERHUB_IMAGE" ]]; then
+          images+=("$DOCKERHUB_IMAGE@$DOCKERHUB_DIGEST")
+        fi
+        for image in "${images[@]}"; do
+          [[ "$image" =~ @sha256:[a-f0-9]{64}$ ]]
+          docker pull --platform "linux/$ARCH" "$image"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$REVISION"
+          docker run --rm "$image" --version | grep -Fx "Torrentarr $expected"
+          TORRENTARR_SMOKE_SKIP_BUILD=1 bash scripts/smoke-docker-permissions.sh "$image"
+        done

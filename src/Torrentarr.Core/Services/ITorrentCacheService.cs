@@ -36,11 +36,6 @@ public interface ITorrentCacheService
     void AddToIgnoreCache(string instanceId, string hash, TimeSpan duration);
 
     /// <summary>
-    /// Remove hash from ignore cache
-    /// </summary>
-    void RemoveFromIgnoreCache(string instanceId, string hash);
-
-    /// <summary>
     /// Check if download-phase file priorities have already been applied to this torrent hash.
     /// </summary>
     bool AreFilePrioritiesApplied(string qBitInstanceName, string hash);
@@ -71,6 +66,8 @@ public interface ITorrentCacheService
     /// </summary>
     void MarkFileFiltered(string qBitInstanceName, string hash);
 
+    void InvalidateFileFiltering(string instanceId, string hash);
+
     /// <summary>
     /// Check whether a deferred allowlist cleanup is still inside its retry cooldown.
     /// </summary>
@@ -83,12 +80,4 @@ public interface ITorrentCacheService
 
     /// <summary>Report a changed diagnostic; null evidence clears a resolved stream. State is scoped to client and torrent.</summary>
     bool DiagnosticChanged(string instanceId, string hash, string stream, string? evidence);
-}
-
-public class TorrentCacheStats
-{
-    public int CategoryCacheSize { get; set; }
-    public int NameCacheSize { get; set; }
-    public int IgnoreCacheSize { get; set; }
-    public DateTime LastCleaned { get; set; }
 }

@@ -5,7 +5,7 @@ namespace Torrentarr.Infrastructure.Database;
 
 /// <summary>
 /// EF Core DbContext for Torrentarr
-/// Matches qBitrr's SQLite database schema exactly for backwards compatibility
+/// Preserves compatible qBitrr logical data through migrations; Torrentarr owns its SQLite schema
 /// </summary>
 public class TorrentarrDbContext : DbContext
 {
@@ -32,6 +32,7 @@ public class TorrentarrDbContext : DbContext
     public DbSet<SearchActivity> SearchActivity { get; set; }
     public DbSet<SonarrSearchRetry> SonarrSearchRetries { get; set; }
     public DbSet<MaintenanceState> MaintenanceState { get; set; }
+    public DbSet<MaintenanceHistoryRecord> MaintenanceHistory { get; set; }
 
     public DbSet<ArrActivitySample> ArrActivitySamples { get; set; }
     public DbSet<ArrActivityOperation> ArrActivityOperations { get; set; }
@@ -40,35 +41,61 @@ public class TorrentarrDbContext : DbContext
     public DbSet<TransferSample> TransferSamples { get; set; }
 
     public DbSet<OperationalIssue> OperationalIssues { get; set; }
+    public DbSet<OperationalRepairAttempt> OperationalRepairAttempts { get; set; }
     public DbSet<IssueAlertEvent> IssueAlertEvents { get; set; }
+    public DbSet<TorrentTimer> TorrentTimers { get; set; }
     public DbSet<RetirementUploadObservation> RetirementUploads { get; set; }
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
+        modelBuilder.Entity<AutomationInventoryRecord>().HasKey(p => new { p.Client, p.Hash });
+        modelBuilder.Entity<AutomationInventoryRecord>().HasIndex(p => new { p.Client, p.Generation, p.HasProtection }).HasDatabaseName("IX_inventory_protection");
+        modelBuilder.Entity<AutomationInventoryRecord>().Property(p => p.HasProtection).HasDefaultValue(false);
+        modelBuilder.Entity<ReleaseMetadataCacheRecord>().HasKey(p => new { p.ProviderBinding, p.MediaType, p.TmdbId });
+        modelBuilder.Entity<ReleaseMetadataCacheRecord>().HasIndex(p => p.CachedAtUtcTicks).HasDatabaseName("IX_release_metadata_cached_at");
+        modelBuilder.Entity<FreeSpaceObservationRecord>().HasKey(p => new { p.Client, p.Path });
+        modelBuilder.HasDbFunction(typeof(CatalogTitleSearch).GetMethod(nameof(CatalogTitleSearch.Matches))!)
+            .HasName(CatalogTitleSearch.FunctionName);
+        modelBuilder.HasDbFunction(typeof(ClientIdentityQuery).GetMethod(nameof(ClientIdentityQuery.Matches))!)
+            .HasName(ClientIdentityQuery.FunctionName);
         modelBuilder.Entity<WorkerHistoryEvent>().Property(e => e.Timestamp).HasConversion<long>();
         modelBuilder.Entity<WorkerHistoryEvent>().Property(e => e.CompletedAt).HasConversion<long>();
         modelBuilder.Entity<WorkerHistoryEvent>().HasIndex(e => new { e.Instance, e.Id }).HasDatabaseName("IX_history_instance");
         modelBuilder.Entity<WorkerHistoryEvent>().HasIndex(e => new { e.Instance, e.Loop, e.Id }).HasDatabaseName("IX_history_loop");
         modelBuilder.Entity<WorkerHistoryEvent>().HasIndex(e => new { e.Type, e.Id }).HasDatabaseName("IX_history_type");
         modelBuilder.Entity<WorkerHistoryEvent>().HasIndex(e => e.Timestamp).HasDatabaseName("IX_history_timestamp");
+        modelBuilder.Entity<TorrentTimer>().HasKey(t => new { t.Client, t.Hash, t.AddedOn, t.Kind });
         modelBuilder.Entity<RetirementUploadObservation>().HasKey(o => new { o.Client, o.Hash });
         modelBuilder.Entity<IssueAlertEvent>().HasIndex(e => new { e.IssueId, e.OpenedAt, e.State }).IsUnique();
-        modelBuilder.Entity<ArrActivitySample>().HasKey(s => new { s.Instance, s.Minute });
+        modelBuilder.Entity<MaintenanceHistoryRecord>().HasKey(row => row.Sequence);
+        modelBuilder.Entity<MaintenanceHistoryRecord>().HasIndex(row => row.RunId).IsUnique();
+        modelBuilder.Entity<MaintenanceHistoryRecord>().HasIndex(row => row.StartedAtTicks);
+        modelBuilder.Entity<ArrActivitySample>().HasKey(s => new { s.Instance, s.Server, s.Type, s.Minute });
         modelBuilder.Entity<SearchDecision>().HasKey(s => new { s.Instance, s.Key });
         modelBuilder.Entity<ArrActivitySample>().HasIndex(s => s.Minute);
-        modelBuilder.Entity<ArrActivityOperation>().HasKey(s => new { s.Instance, s.Server, s.CommandId });
-        modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => new { s.Instance, s.Server, s.EvidenceId }).IsUnique();
+        modelBuilder.Entity<ArrActivityOperation>().HasKey(s => new { s.Instance, s.Server, s.Type, s.CommandId, s.SubmissionId });
+        modelBuilder.Entity<ArrActivityOperation>().Property(s => s.SubmissionId).HasDefaultValue("");
+        modelBuilder.Entity<ArrActivityOperation>().Property(s => s.ReusedCommandId).HasDefaultValue(false).IsConcurrencyToken();
+        modelBuilder.Entity<ArrActivityOperation>().Property(s => s.IdentityConflict).HasDefaultValue(false).IsConcurrencyToken();
+        modelBuilder.Entity<ArrActivityOperation>().Property(s => s.NativeQueuedAt).IsConcurrencyToken();
+        modelBuilder.Entity<ArrActivityOperation>().Property(s => s.CommandName).IsConcurrencyToken();
+        modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => new { s.Instance, s.Server, s.Type, s.EvidenceId }).IsUnique();
+        modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => new { s.Server, s.Type, s.EvidenceId });
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => s.SubmittedAt);
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => s.ConfirmedAt);
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => new { s.Instance, s.DownloadId });
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => new { s.Instance, s.Outcome });
-        modelBuilder.Entity<TransferSample>().HasKey(s => new { s.ClientInstance, s.Minute });
+        modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => new { s.Server, s.Type, s.CommandId });
+        modelBuilder.Entity<TransferSample>().HasKey(s => new { s.ClientInstance, s.EndpointBinding, s.Minute });
         modelBuilder.Entity<TransferSample>().HasIndex(s => s.Minute);
         modelBuilder.Entity<OperationalIssue>().Property(i => i.ArrInstance).UseCollation("NOCASE");
         modelBuilder.Entity<OperationalIssue>().Property(i => i.ClientInstance).UseCollation("NOCASE");
         modelBuilder.Entity<OperationalIssue>().HasIndex(i => new { i.Code, i.ArrInstance, i.ClientInstance, i.SubjectType, i.SubjectId }).IsUnique();
         modelBuilder.Entity<OperationalIssue>().HasIndex(i => new { i.ResolvedAt, i.Category, i.LastObserved });
+        modelBuilder.Entity<OperationalRepairAttempt>().HasIndex(i => new { i.IssueId, i.StartedAt, i.Outcome }).IsUnique();
+        modelBuilder.Entity<OperationalRepairAttempt>().HasIndex(i => i.FinishedAt);
+        modelBuilder.Entity<OperationalRepairAttempt>().HasOne<OperationalIssue>().WithMany().HasForeignKey(i => i.IssueId);
 
         // Configure table names to match qBitrr (lowercase)
         modelBuilder.Entity<MoviesFilesModel>().ToTable("moviesfilesmodel");
@@ -99,6 +126,7 @@ public class TorrentarrDbContext : DbContext
         modelBuilder.Entity<AlbumFilesModel>().HasIndex(a => a.ArrInstance).HasDatabaseName("idx_arrinstance_albums");
         modelBuilder.Entity<ArtistFilesModel>().HasIndex(a => a.ArrInstance).HasDatabaseName("idx_arrinstance_artists");
         modelBuilder.Entity<TrackFilesModel>().HasIndex(t => t.ArrInstance).HasDatabaseName("idx_arrinstance_tracks");
+        modelBuilder.Entity<TrackFilesModel>().HasIndex(t => new { t.ArrInstance, t.AlbumId }).HasDatabaseName("idx_arrinstance_album_tracks");
         modelBuilder.Entity<MovieQueueModel>().HasIndex(q => q.ArrInstance).HasDatabaseName("idx_arrinstance_moviequeue");
         modelBuilder.Entity<EpisodeQueueModel>().HasIndex(q => q.ArrInstance).HasDatabaseName("idx_arrinstance_episodequeue");
         modelBuilder.Entity<AlbumQueueModel>().HasIndex(q => q.ArrInstance).HasDatabaseName("idx_arrinstance_albumqueue");

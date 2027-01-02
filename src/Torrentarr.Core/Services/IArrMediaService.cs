@@ -17,6 +17,13 @@ public interface IArrMediaService
     Task<QualityUpgradeResult> GetCustomFormatUnmetMediaAsync(string category, CancellationToken cancellationToken = default);
 }
 
+[Flags]
+public enum SearchPhase
+{
+    None = 0, Preparation = 1, RetryQueue = 2, Catalog = 4, Metadata = 8,
+    Requests = 16, Reset = 32, Missing = 64, Upgrade = 128, Finalization = 256
+}
+
 public class SearchResult
 {
     [System.Text.Json.Serialization.JsonIgnore]
@@ -30,6 +37,14 @@ public class SearchResult
     public List<SearchCandidate>? RetryCandidates { get; set; }
     [System.Text.Json.Serialization.JsonIgnore]
     public bool OnlyRetryResolutionFailed { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool CandidateRejected { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int HeldSubmissions { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public SearchDispatchFailureBinding? SearchDispatchFailure { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public List<SearchDispatchAcceptance> AcceptedDispatches { get; } = [];
     public List<string> Errors { get; set; } = new();
     public DateTime SearchTime { get; set; } = DateTime.UtcNow;
 
@@ -39,6 +54,8 @@ public class SearchResult
     /// </summary>
     public bool LoopCompleted { get; set; }
 }
+
+public sealed record SearchDispatchAcceptance(string SubjectId, string EndpointBinding, bool FreshDispatch = false);
 
 public class WantedMedia
 {

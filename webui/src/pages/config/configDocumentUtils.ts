@@ -1,5 +1,9 @@
+import {
+  findConfigIdentity,
+  sameConfigIdentity,
+} from "../../config/configIdentity";
 import { getSchemaDefaults } from "./configFields";
-import { set } from "lodash-es";
+import { get, set } from "lodash-es";
 import equal from "fast-deep-equal";
 import type { ConfigDocument } from "../../api/types";
 import { SERVARR_SECTION_REGEX } from "./configTypes";
@@ -30,14 +34,36 @@ export function isEmptyValue(value: unknown): boolean {
   );
 }
 
+export function configSectionPath(sectionKey: string): string[] {
+  return sectionKey.startsWith("TorrentClient.")
+    ? ["TorrentClient", sectionKey.slice("TorrentClient.".length)]
+    : [sectionKey];
+}
+
+// Dotted config writes cannot safely target IDs containing their path delimiter.
+export function editableClientId(id: string): boolean {
+  return (
+    !!id &&
+    !id.includes(".") &&
+    !["__proto__", "constructor", "prototype"].includes(id)
+  );
+}
+
 export function buildSectionChanges(
   formState: ConfigDocument,
   originalConfig: ConfigDocument | null,
   sectionKey: string,
   pendingRenames: Map<string, string>,
 ): Record<string, unknown> {
-  const flattenedOriginal = flatten(originalConfig ?? {});
-  const flattenedCurrent = flatten(formState);
+  const path = sectionKey.startsWith("TorrentClient.")
+    ? sectionKey.split(".")
+    : [sectionKey];
+  const flattenSection = (document: ConfigDocument) =>
+    sectionKey.startsWith("TorrentClient.")
+      ? flatten((get(document, path) ?? {}) as ConfigDocument, path)
+      : flatten(document);
+  const flattenedOriginal = flattenSection(originalConfig ?? {});
+  const flattenedCurrent = flattenSection(formState);
   const changes: Record<string, unknown> = {};
   const prefix = `${sectionKey}.`;
 
@@ -62,6 +88,11 @@ export function buildSectionChanges(
 
   for (const [oldName, newName] of pendingRenames) {
     if (oldName !== sectionKey && newName !== sectionKey) {
+      continue;
+    }
+    if (oldName.startsWith("TorrentClient.")) {
+      if (get(originalConfig ?? {}, configSectionPath(oldName)) !== undefined)
+        changes[oldName] = null;
       continue;
     }
     for (const key of Object.keys(flattenedOriginal)) {
@@ -129,10 +160,13 @@ export function buildSectionDeleteChanges(
   const original = originalConfig ?? {};
   const diskKey = resolveSectionDiskKey(sectionKey, pendingRenames);
   const changes: Record<string, null> = {};
-  if (diskKey in original) {
+  if (get(original, configSectionPath(diskKey)) !== undefined) {
     changes[diskKey] = null;
   }
-  if (sectionKey !== diskKey && sectionKey in original) {
+  if (
+    sectionKey !== diskKey &&
+    get(original, configSectionPath(sectionKey)) !== undefined
+  ) {
     changes[sectionKey] = null;
   }
   return Object.keys(changes).length > 0 ? changes : null;
@@ -143,52 +177,13 @@ export function sectionKeysFromChanges(
 ): string[] {
   const sections = new Set<string>();
   for (const key of Object.keys(changes)) {
-    sections.add(key.split(".")[0] ?? key);
+    sections.add(
+      key.startsWith("TorrentClient.")
+        ? key.split(".", 2).join(".")
+        : key.split(".")[0] ?? key,
+    );
   }
   return [...sections];
-}
-
-export function buildAllChanges(
-  formState: ConfigDocument,
-  originalConfig: ConfigDocument | null,
-  pendingRenames: Map<string, string>,
-): Record<string, unknown> {
-  const flattenedOriginal = flatten(originalConfig ?? {});
-  const flattenedCurrent = flatten(formState);
-  const changes: Record<string, unknown> = {};
-
-  for (const [key, value] of Object.entries(flattenedCurrent)) {
-    const originalValue = flattenedOriginal[key];
-    if (!equal(value, originalValue)) {
-      changes[key] = value;
-    }
-  }
-  for (const key of Object.keys(flattenedOriginal)) {
-    if (!(key in flattenedCurrent)) {
-      changes[key] = null;
-    }
-  }
-  for (const [key, value] of Object.entries(originalConfig ?? {})) {
-    if (
-      !(key in formState) &&
-      SERVARR_SECTION_REGEX.test(key) &&
-      value &&
-      typeof value === "object"
-    ) {
-      changes[key] = null;
-    }
-  }
-  for (const [oldName] of pendingRenames) {
-    for (const key of Object.keys(flattenedOriginal)) {
-      if (key === oldName || key.startsWith(`${oldName}.`)) {
-        if (!(key in changes)) {
-          changes[key] = null;
-        }
-      }
-    }
-  }
-
-  return changes;
 }
 
 export function formatValidationErrors(
@@ -287,9 +282,7 @@ export function getValue(doc: ConfigDocument | null, path: string[]): unknown {
   for (const segment of path) {
     if (!value || typeof value !== "object") return undefined;
     const record = value as Record<string, unknown>;
-    const key = Object.keys(record).find(
-      (key) => key.toLowerCase() === segment.toLowerCase(),
-    );
+    const key = findConfigIdentity(Object.keys(record), segment);
     if (key === undefined) return undefined;
     value = record[key];
   }
@@ -304,12 +297,15 @@ export function setValue(
   const resolved: string[] = [];
   let current: unknown = doc;
   for (const segment of path) {
-    const key =
-      current && typeof current === "object"
-        ? Object.keys(current).find(
-            (key) => key.toLowerCase() === segment.toLowerCase(),
-          ) ?? segment
-        : segment;
+    const keys =
+      current && typeof current === "object" ? Object.keys(current) : [];
+    const matched = findConfigIdentity(keys, segment);
+    if (
+      matched === undefined &&
+      keys.some((key) => sameConfigIdentity(key, segment))
+    )
+      return;
+    const key = matched ?? segment;
     resolved.push(key);
     current =
       current && typeof current === "object"

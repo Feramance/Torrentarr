@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using FluentAssertions;
 using Torrentarr.Infrastructure.ApiClients.Arr;
@@ -19,11 +18,8 @@ public sealed class ReadarrClientTests : IDisposable
 
     public ReadarrClientTests()
     {
-        var port = GetFreePort();
+        _listener = LoopbackHttpListener.Start(out var port);
         _baseUrl = $"http://127.0.0.1:{port}/";
-        _listener = new HttpListener();
-        _listener.Prefixes.Add(_baseUrl);
-        _listener.Start();
         _loop = Task.Run(ListenLoopAsync);
     }
 
@@ -108,11 +104,8 @@ public sealed class ReadarrClientTests : IDisposable
     [Fact]
     public async Task GetSystemInfoAsync_ThrowsOnHttpError()
     {
-        var port = GetFreePort();
+        using var listener = LoopbackHttpListener.Start(out var port);
         var baseUrl = $"http://127.0.0.1:{port}/";
-        using var listener = new HttpListener();
-        listener.Prefixes.Add(baseUrl);
-        listener.Start();
         var loop = Task.Run(async () =>
         {
             var ctx = await listener.GetContextAsync();
@@ -162,12 +155,12 @@ public sealed class ReadarrClientTests : IDisposable
                     && !string.IsNullOrEmpty(_lastBody))
                     json = _lastBody;
                 else
-                    json = """{"id":1,"authorName":"Ada","monitored":true,"qualityProfileId":1,"metadataProfileId":7,"tags":[3,8],"monitorNewItems":"all"}""";
+                    json = """{"id":1,"authorName":"Ada","foreignAuthorId":"fixture-author","monitored":true,"qualityProfileId":1,"metadataProfileId":7,"tags":[3,8],"monitorNewItems":"all"}""";
             }
             else if (_lastPath.StartsWith("/api/v1/author", StringComparison.Ordinal))
-                json = """[{"id":1,"authorName":"Ada","monitored":true}]""";
+                json = """[{"id":1,"authorName":"Ada","monitored":true,"qualityProfileId":1}]""";
             else if (_lastPath.StartsWith("/api/v1/book", StringComparison.Ordinal))
-                json = """[{"id":10,"title":"Dune","authorId":1,"monitored":true}]""";
+                json = """[{"id":10,"title":"Dune","foreignBookId":"fixture-book","authorId":1,"monitored":true}]""";
             else if (_lastPath.StartsWith("/api/v1/command", StringComparison.Ordinal))
                 json = """{"id":99}""";
 
@@ -180,12 +173,4 @@ public sealed class ReadarrClientTests : IDisposable
         }
     }
 
-    private static int GetFreePort()
-    {
-        var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        listener.Stop();
-        return port;
-    }
 }

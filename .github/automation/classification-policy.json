@@ -18,7 +18,8 @@
     "nuget.config",
     "webui/package.json",
     "webui/package-lock.json",
-    ".pre-commit-config.yaml"
+    ".pre-commit-config.yaml",
+    "requirements.docs.txt"
   ],
   "documentation_paths": [
     "docs/**",
@@ -29,7 +30,8 @@
   ],
   "generated_file_patterns": [
     "docs/assets/openapi.json",
-    "webui/src/generated/**"
+    "webui/src/generated/**",
+    "webui/src/config/configFields.generated.ts"
   ],
   "large_change_file_count": 40,
   "managed_app_bot_login": "feramance-n8n-codex-pr-automation[bot]",

@@ -1,5 +1,7 @@
 ﻿# Automated Search
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
+
 Torrentarr can automatically search your Arr instances for missing media and quality upgrades, eliminating manual intervention for building and maintaining your library.
 
 ---
@@ -66,6 +68,7 @@ Enable automated search in the `[<Arr>-<Name>.EntrySearch]` section:
 ```toml
 [Radarr-Movies.EntrySearch]
 # Enable searching for missing movies
+
 SearchMissing = true
 
 # Restart loop after completion
@@ -275,106 +278,26 @@ Loop 2: Search movies 1-100 again (fresh searches)
 
 ## Search Ordering
 
-### SearchByYear (Radarr/Sonarr)
+### SearchByYear (Radarr, Sonarr, Readarr)
 
 ```toml
 SearchByYear = true
-```
-
-**Type:** Boolean
-**Default:** `true` (Radarr/Sonarr), `false` (Lidarr)
-
-Process searches one year at a time instead of all years simultaneously.
-
-!!! info "Year-Based Filtering, Not Just Ordering"
-
-    `SearchByYear` doesn't just sort by year—it **filters** searches to process only one year at a time.
-
-**How It Works:**
-
-1. Torrentarr extracts all release years from your content (e.g., `[2020, 2021, 2022, 2023, 2024]`)
-2. Starts searching **ONLY** content from the first year (e.g., 2020)
-3. Waits for 15-minute loop timer
-4. Advances to next year, searches **ONLY** that year's content
-5. Repeats until all years are processed
-6. If `SearchAgainOnSearchCompletion=true`, restarts from first year
-
-**Year Order:**
-
-Determined by `SearchInReverse`:
-- `SearchInReverse=false`: Oldest → Newest (2020 → 2024)
-- `SearchInReverse=true`: Newest → Oldest (2024 → 2020)
-
-**Radarr:**
-
-- Uses theatrical release year (`releaseDate`)
-- Each year takes ~15 minutes to process before advancing
-
-**Sonarr:**
-
-- Uses first aired year (`firstAirDate`)
-- Each year processes all episodes from series that started that year
-
-**Sonarr:**
-
-- Orders by episode air date year
-- Prioritizes recent seasons
-
-**Recommendation:** `true` for most users (recent content first).
-
----
-
-### SearchInReverse
-
-```toml
 SearchInReverse = false
 ```
 
-**Type:** Boolean
-**Default:** `false`
+`SearchByYear` limits scheduled searches to one year at a time. Radarr uses the
+movie year, Sonarr uses the episode air year, and Readarr uses the book release
+year. Lidarr does not use this filter. The worker advances after it finishes the
+current year's eligible work. If enabled, `SearchAgainOnSearchCompletion`
+starts another pass after the full rotation.
 
-Reverse the search order.
+### SearchInReverse
 
-**Interaction with SearchByYear:**
+- `false` (default): oldest year first.
+- `true`: newest year first.
 
-```mermaid
-flowchart TD
-    Start([Configure Search Order])
-
-    Start --> CheckYear{SearchByYear?}
-
-    CheckYear -->|true| YearTrue[Order by Year DESC<br/>2024 → 2023 → 2022...]
-    CheckYear -->|false| YearFalse[Order by Year ASC<br/>2020 → 2021 → 2022...]
-
-    YearTrue --> CheckReverse1{SearchInReverse?}
-    YearFalse --> CheckReverse2{SearchInReverse?}
-
-    CheckReverse1 -->|false| Result1[✅ Newest → Oldest<br/>2024, 2023, 2022...]
-    CheckReverse1 -->|true| Result2[✅ Oldest → Newest<br/>2020, 2021, 2022...]
-
-    CheckReverse2 -->|false| Result3[✅ Oldest → Newest<br/>2020, 2021, 2022...]
-    CheckReverse2 -->|true| Result4[✅ Newest → Oldest<br/>2024, 2023, 2022...]
-
-    style Result1 fill:#51cf66,stroke:#2f9e44,color:#000
-    style Result2 fill:#4dabf7,stroke:#1971c2,color:#000
-    style Result3 fill:#4dabf7,stroke:#1971c2,color:#000
-    style Result4 fill:#51cf66,stroke:#2f9e44,color:#000
-    style Start fill:#dee2e6,stroke:#495057,color:#000
-```
-
-**Quick Reference:**
-
-| SearchByYear | SearchInReverse | Result |
-|:------------:|:---------------:|:------:|
-| `true` | `false` | **Newest → Oldest** (most common) |
-| `true` | `true` | Oldest → Newest |
-| `false` | `false` | Oldest → Newest |
-| `false` | `true` | **Newest → Oldest** |
-
-**Use cases:**
-
-- `false` - Prioritize recent releases (normal)
-- `true` - Fill in older content first (backfilling)
+With `SearchByYear` off, the same setting breaks ties by year after search
+priority and today's-release ordering instead of filtering to a single year.
 
 ---
 
@@ -693,7 +616,7 @@ Search for media that hasn't met custom format score requirements.
 
 **What are custom formats?**
 
-Radarr/Sonarr v3+ feature for advanced filtering:
+Radarr v3+ and Sonarr v4+ feature for advanced filtering:
 
 - Proper/Repack releases
 - Scene vs P2P
@@ -946,8 +869,8 @@ Fill a new library quickly:
 ```toml
 [Radarr-Movies.EntrySearch]
 SearchMissing = true
-SearchByYear = true  # Recent movies first
-SearchInReverse = false
+SearchByYear = true  # Process one year at a time
+SearchInReverse = true  # Recent movies first
 SearchRequestsEvery = 180  # 3 minutes (aggressive)
 DoUpgradeSearch = false  # Just fill library
 QualityUnmetSearch = false
@@ -981,7 +904,7 @@ Fill in classic movies/TV:
 [Radarr-Classics.EntrySearch]
 SearchMissing = true
 SearchByYear = true
-SearchInReverse = true  # Start with oldest
+SearchInReverse = false  # Start with oldest
 SearchRequestsEvery = 300
 DoUpgradeSearch = false
 SearchAgainOnSearchCompletion = false  # One pass
@@ -1050,10 +973,10 @@ Monitor search activity in logs:
 
 ```bash
 # Main log
-tail -f ~/logs/Main.log | grep -i search
+tail -f "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log | grep -i search
 
 # Specific Arr instance
-tail -f ~/logs/Radarr-Movies.log | grep -i search
+tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log | grep -i search
 ```
 
 **Example log output:**
@@ -1186,7 +1109,7 @@ SearchRequestsEvery = 600  # 10 minutes
 
 3. **Review logs:**
    ```bash
-   grep -i "search" ~/logs/Radarr-Movies.log
+   grep -i "search" "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log
    ```
 
 4. **Verify Arr API connectivity:**
@@ -1449,7 +1372,7 @@ Episodes:
 
 4. **Review logs:**
    ```bash
-   grep -i "temp\|profile" ~/logs/Radarr-Movies.log
+   grep -i "temp\|profile" "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log
    ```
 
 ---
@@ -1491,7 +1414,7 @@ ProfileSwitchRetryAttempts = 5  # Up from default 3
 curl -H "X-Api-Key: your-key" http://localhost:7878/api/v3/qualityprofile
 
 # Check Torrentarr logs
-tail -f ~/logs/Radarr-Movies.log | grep -i "failed\|error"
+tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log | grep -i "failed\|error"
 ```
 
 ---

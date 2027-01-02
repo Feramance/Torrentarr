@@ -30,7 +30,7 @@ public class CategorySeedingApiConfigTests
     public void ResolveAggregateSeedingConfig_ReturnsNullForMixedChildPolicies()
     {
         var config = new TorrentarrConfig();
-        var qbitConfig = new QBitConfig
+        var qbitConfig = new TorrentClientInstanceConfig
         {
             MatchSubcategories = true,
             CategorySeeding = new CategorySeedingConfig
@@ -62,7 +62,7 @@ public class CategorySeedingApiConfigTests
     public void ResolveAggregateSeedingConfig_ReturnsActualChildPolicyForUniformAggregate()
     {
         var config = new TorrentarrConfig();
-        var qbitConfig = new QBitConfig
+        var qbitConfig = new TorrentClientInstanceConfig
         {
             MatchSubcategories = true,
             CategorySeeding = new CategorySeedingConfig
@@ -91,7 +91,7 @@ public class CategorySeedingApiConfigTests
     public void ResolveAggregateSeedingConfig_PreservesCaseDistinctChildPolicies()
     {
         var config = new TorrentarrConfig();
-        var qbitConfig = new QBitConfig
+        var qbitConfig = new TorrentClientInstanceConfig
         {
             MatchSubcategories = true,
             CategorySeeding = new CategorySeedingConfig
@@ -127,8 +127,8 @@ public class CategorySeedingApiConfigTests
     public void ResolveAggregateSeedingConfig_RetainsParentArrPolicyForChildAggregate()
     {
         var config = new TorrentarrConfig();
-        var qbitConfig = new QBitConfig { MatchSubcategories = true };
-        config.QBitInstances["qBit"] = qbitConfig;
+        var qbitConfig = new TorrentClientInstanceConfig { MatchSubcategories = true };
+        config.TorrentClients["qBit"] = qbitConfig;
         config.ArrInstances["Sonarr"] = new ArrInstanceConfig
         {
             Category = "tv",

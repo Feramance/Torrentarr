@@ -14,6 +14,7 @@ public sealed class HardlinkInspector : IHardlinkInspector
     public async Task<int?> GetLinkCountAsync(string path, CancellationToken ct = default)
     {
         if (!File.Exists(path)) return null;
+        ct.ThrowIfCancellationRequested();
         if (OperatingSystem.IsWindows()) return GetWindowsLinkCount(path);
 
         using var process = new Process
@@ -39,9 +40,23 @@ public sealed class HardlinkInspector : IHardlinkInspector
         }
         process.StartInfo.ArgumentList.Add(path);
         process.Start();
-        var output = await process.StandardOutput.ReadToEndAsync(ct);
-        await process.WaitForExitAsync(ct);
-        return process.ExitCode == 0 && int.TryParse(output.Trim(), out var count) ? count : null;
+        try
+        {
+            var output = process.StandardOutput.ReadToEndAsync(ct);
+            var drain = process.StandardError.BaseStream.CopyToAsync(Stream.Null, ct);
+            await Task.WhenAll(output, drain);
+            await process.WaitForExitAsync(ct);
+            return process.ExitCode == 0 && int.TryParse((await output).Trim(), out var count) ? count : null;
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                try { process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) { }
+                await process.WaitForExitAsync(CancellationToken.None);
+            }
+        }
     }
 
     private static int? GetWindowsLinkCount(string path)

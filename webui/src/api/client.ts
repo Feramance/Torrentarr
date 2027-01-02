@@ -7,7 +7,6 @@ import type {
   ConfigResponseWithWarning,
   ConfigUpdatePayload,
   ConfigUpdateResponse,
-  LidarrTracksResponse,
   MetaResponse,
   LogsListResponse,
   LogFileInfo,
@@ -22,7 +21,6 @@ import type {
   ReadarrAuthorsResponse,
   ReadarrAuthorDetailResponse,
   StatusResponse,
-  TorrentDistribution,
   LogSearchResponse,
   LogTailPayload,
   QbitOverviewResponse,
@@ -491,8 +489,11 @@ export function migrateTorrentTags(clients: TagMigrationClient[]) {
   });
 }
 
-export async function getStatus(): Promise<StatusResponse> {
-  return fetchJson<StatusResponse>("/web/status");
+export async function getStatus(signal?: AbortSignal): Promise<StatusResponse> {
+  return fetchJson<StatusResponse>(
+    "/web/status",
+    signal ? { signal } : undefined,
+  );
 }
 
 export function getFailedTorrentDestinations(category: string) {
@@ -518,6 +519,7 @@ export async function getQbitCategories(): Promise<QbitCategoriesResponse> {
 export async function getQbitOverview(
   instance?: string,
   options?: { summaryOnly: boolean; search?: string },
+  signal?: AbortSignal,
 ): Promise<QbitOverviewResponse> {
   const params = new URLSearchParams();
   if (instance) params.set("instance", instance);
@@ -526,6 +528,7 @@ export async function getQbitOverview(
   const query = params.toString();
   const data = await fetchJson<QbitOverviewResponse>(
     `/web/qbit/overview${query ? `?${query}` : ""}`,
+    signal ? { signal } : undefined,
   );
   return {
     ...data,
@@ -571,8 +574,13 @@ export async function getQbitTorrentPage(
   return { ...result, torrents: result.torrents.map(normalizeQbitTorrent) };
 }
 
-export async function getConfigSchema(): Promise<ConfigSchemaResponse> {
-  return fetchJson<ConfigSchemaResponse>("/web/config/schema");
+export async function getConfigSchema(
+  signal?: AbortSignal,
+): Promise<ConfigSchemaResponse> {
+  return fetchJson<ConfigSchemaResponse>(
+    "/web/config/schema",
+    signal ? { signal } : undefined,
+  );
 }
 
 export async function getProcesses(): Promise<ProcessesResponse> {
@@ -599,19 +607,8 @@ export async function rebuildArrs(): Promise<RestartResponse> {
   return fetchJson<RestartResponse>("/web/arr/rebuild", { method: "POST" });
 }
 
-export async function setLogLevel(level: string): Promise<void> {
-  await fetchJson<void>("/web/loglevel", {
-    method: "POST",
-    body: JSON.stringify({ level }),
-  });
-}
-
 export async function getLogs(): Promise<LogsListResponse> {
   return fetchJson<LogsListResponse>("/web/logs");
-}
-
-export async function getLogTail(name: string): Promise<string> {
-  return fetchTextResponse(`/web/logs/${encodeURIComponent(name)}`);
 }
 
 export function getLogDownloadUrl(name: string): string {
@@ -651,6 +648,7 @@ export async function searchLogs(
     context?: number;
     includeRotated?: boolean;
     includeDates?: boolean;
+    levels?: readonly string[];
   },
 ): Promise<LogSearchResponse> {
   const params = new URLSearchParams();
@@ -662,6 +660,7 @@ export async function searchLogs(
   if (options?.context != null) params.set("context", String(options.context));
   if (options?.includeRotated === false) params.set("include_rotated", "0");
   if (options?.includeDates) params.set("include_dates", "1");
+  if (options?.levels?.length) params.set("levels", options.levels.join(","));
   return fetchJson<LogSearchResponse>(
     `/web/logs/${encodeURIComponent(name)}/search?${params}`,
   );
@@ -792,18 +791,14 @@ export async function getReadarrAuthorDetail(
   );
 }
 
-export async function restartArr(category: string): Promise<void> {
-  await fetchJson<void>(`/web/arr/${encodeURIComponent(category)}/restart`, {
-    method: "POST",
-  });
-}
-
-export async function getConfig(): Promise<ConfigDocument> {
+export async function getConfig(signal?: AbortSignal): Promise<ConfigDocument> {
   // Response might be ConfigDocument OR ConfigResponseWithWarning
   const response = await fetchJson<ConfigDocument | ConfigResponseWithWarning>(
     "/web/config",
+    signal ? { signal } : undefined,
   );
 
+  signal?.throwIfAborted();
   // Check if response contains a warning structure
   if (
     response &&
@@ -897,6 +892,23 @@ export interface TestConnectionResponse {
   qualityProfiles?: Array<{ id: number; name: string }>;
 }
 
+export interface ArrRejectionRulesResponse {
+  version: string | null;
+  options: { id: string; label: string }[];
+  message?: string | null;
+}
+
+export function getArrRejectionRules(
+  request: TestConnectionRequest,
+  signal?: AbortSignal,
+): Promise<ArrRejectionRulesResponse> {
+  return fetchJson("/web/arr/rejection-rules", {
+    method: "POST",
+    body: JSON.stringify(request),
+    signal,
+  });
+}
+
 export async function testArrConnection(
   request: TestConnectionRequest,
 ): Promise<TestConnectionResponse> {
@@ -906,13 +918,45 @@ export async function testArrConnection(
   });
 }
 
+interface WebSession {
+  authenticated: boolean;
+  cookieAuthenticated: boolean;
+  csrfToken: string | null;
+  auth_required: boolean;
+  local_auth_enabled: boolean;
+  oidc_enabled: boolean;
+  setup_required: boolean;
+  url_base: string;
+}
+
+function readSession(): Promise<WebSession> {
+  return fetchJson<WebSession>("/web/session", { cache: "no-store" });
+}
+
 export async function getSession(): Promise<boolean> {
-  const session = await fetchJson<{
-    authenticated: boolean;
-    csrfToken: string | null;
-  }>("/web/session", { cache: "no-store" });
+  const session = await readSession();
   csrfToken = session.csrfToken;
   return session.authenticated;
+}
+
+export async function getAuthSession(): Promise<WebSession> {
+  let session = await readSession();
+  const useCookie =
+    session.auth_required &&
+    (session.local_auth_enabled || session.oidc_enabled);
+  setUrlBaseFromMeta(session.url_base);
+  setCookieSessionMode(useCookie);
+  // A legacy stored bearer token can mask a valid browser cookie on the first read.
+  if (useCookie && session.authenticated && !session.cookieAuthenticated) {
+    session = await readSession();
+  }
+  csrfToken = session.csrfToken;
+  return {
+    ...session,
+    authenticated: useCookie
+      ? session.cookieAuthenticated
+      : session.authenticated,
+  };
 }
 
 export interface SetPasswordRequest {
@@ -979,31 +1023,29 @@ export async function logout(): Promise<void> {
   window.location.href = webPath("/login");
 }
 
-export async function getTorrentsDistribution(): Promise<TorrentDistribution> {
-  return fetchJson<TorrentDistribution>("/web/torrents/distribution");
-}
-
-export async function getLidarrTracks(
-  category: string,
-  page = 0,
-  pageSize = 50,
-): Promise<LidarrTracksResponse> {
-  const params = new URLSearchParams();
-  params.set("page", String(page));
-  params.set("page_size", String(pageSize));
-  return fetchJson<LidarrTracksResponse>(
-    `/web/lidarr/${encodeURIComponent(category)}/tracks?${params}`,
+export const getTorrentClients = (
+  signal?: AbortSignal,
+): Promise<TorrentClientInfo[]> =>
+  fetchJson<TorrentClientInfo[]>(
+    "/web/torrent-clients",
+    signal ? { signal } : undefined,
   );
-}
 
-export const getTorrentClients = (): Promise<TorrentClientInfo[]> =>
-  fetchJson<TorrentClientInfo[]>("/web/torrent-clients");
+export const getMaintenanceStatus = (
+  signal?: AbortSignal,
+): Promise<MaintenanceStatus> =>
+  fetchJson<MaintenanceStatus>(
+    "/web/maintenance/status",
+    signal ? { signal } : undefined,
+  );
 
-export const getMaintenanceStatus = (): Promise<MaintenanceStatus> =>
-  fetchJson<MaintenanceStatus>("/web/maintenance/status");
-
-export const getMaintenanceHistory = (): Promise<MaintenanceRunSummary[]> =>
-  fetchJson<MaintenanceRunSummary[]>("/web/maintenance/history");
+export const getMaintenanceHistory = (
+  signal?: AbortSignal,
+): Promise<MaintenanceRunSummary[]> =>
+  fetchJson<MaintenanceRunSummary[]>(
+    "/web/maintenance/history",
+    signal ? { signal } : undefined,
+  );
 
 export const previewMaintenance = (
   clientInstanceIds: string[],
@@ -1041,6 +1083,11 @@ export const maintenanceCommand = (
     body: JSON.stringify({ clientInstanceIds, operations }),
   });
 
+export const cancelMaintenanceRun = (runId: string): Promise<string> =>
+  fetchTextResponse(`/web/maintenance/cancel/${encodeURIComponent(runId)}`, {
+    method: "POST",
+  });
+
 export function getReadarrOpenAuthorUrl(
   category: string,
   authorId: number,
@@ -1057,6 +1104,7 @@ export interface GetLogTailJsonOptions {
   sinceBytes?: number;
   inode?: number;
   aroundLine?: number;
+  match?: { start: number; end: number; inode: number };
 }
 
 /** Fetch log content as JSON (initial tail, older window, or byte-offset delta). */
@@ -1083,6 +1131,11 @@ export async function getLogTailJson(
   if (options.aroundLine != null && options.aroundLine > 0) {
     params.set("around_line", String(options.aroundLine));
   }
+  if (options.match) {
+    params.set("around_byte", String(options.match.start));
+    params.set("match_end", String(options.match.end));
+    params.set("match_inode", String(options.match.inode));
+  }
   return fetchJson<LogTailPayload>(`${base}?${params.toString()}`);
 }
 
@@ -1101,8 +1154,21 @@ export async function refreshUrlBaseFromMeta(): Promise<MetaResponse> {
   invalidateGetCache(["/web/meta"]);
   return getMeta({ force: true });
 }
-export function getQbitOverviewPath(instance?: string): string {
-  return `/web/qbit/overview${instance ? `?instance=${encodeURIComponent(instance)}` : ""}`;
+
+/** Verify the candidate serves the process identified by the configuration stream. */
+export async function verifyListenerProof(
+  url: URL,
+  expected: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const response = await fetch(url, {
+    mode: "cors",
+    credentials: "omit",
+    cache: "no-store",
+    redirect: "error",
+    signal,
+  });
+  return response.ok && (await response.text()) === expected;
 }
 
 /** Uses the normal authentication path, including API tokens, for the live stream. */
@@ -1140,9 +1206,10 @@ export async function watchConfiguration(
   });
 }
 
-export const getTorrentAutomationStatus = (): Promise<
-  import("./types").TorrentAutomationStatus
-> => fetchJson("/web/torrent-automation/status");
+export const getTorrentAutomationStatus = (
+  signal?: AbortSignal,
+): Promise<import("./types").TorrentAutomationStatus> =>
+  fetchJson("/web/torrent-automation/status", signal ? { signal } : undefined);
 
 export async function getIssues(
   filters: Record<string, string | number> = {},
@@ -1157,13 +1224,22 @@ export async function getIssuesSummary(): Promise<
 > {
   return fetchJson("/web/issues/summary");
 }
-export async function setIssueGroupDismissal(id: number, dismissed: boolean) {
+export async function setIssueGroupDismissal(
+  id: number,
+  dismissed: boolean,
+  filters: {
+    category?: string;
+    severity?: string;
+    instance?: string;
+    q?: string;
+  } = {},
+) {
   await fetchWithAuthRetry(
     `/web/issues/${id}/dismissal`,
     {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ dismissed }),
+      body: JSON.stringify({ dismissed, ...filters }),
     },
     async (response) => {
       if (!response.ok) await handleJson(response);

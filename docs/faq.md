@@ -1,5 +1,7 @@
 # Frequently Asked Questions
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](troubleshooting/debug-logging.md).
+
 ## General Questions
 
 ### What is Torrentarr?
@@ -100,7 +102,7 @@ Check these common issues:
 
 1. **Categories don't match**: Your Arr download client category must match the category configured in your Arr instance section
 2. **Missing tags**: Arr downloads need tags configured
-3. **qBittorrent not connected**: Check connection settings in `[qBit]` section
+3. **qBittorrent not connected**: Check connection settings in `[TorrentClient.qBit]` section
 4. **Wrong credentials**: Verify username and password match qBittorrent settings
 
 ### How do I find my Arr API key?
@@ -131,9 +133,9 @@ These must match in:
 
 Torrentarr monitors qBittorrent for completed torrents. When a download finishes:
 
-1. Torrentarr triggers Arr `Downloaded*Scan`
-2. If `Torrent.AutoDelete` is on, Torrentarr runs FFprobe on allowlisted files
-3. Valid media stays; a folder with zero valid files is blocklisted and deleted
+1. Torrentarr records a native content scan and reuses completed file evidence across restarts.
+2. Torrentarr submits verified eligible files using Arr’s per-file `ManualImport`. Valid siblings remain eligible; definitively invalid files are omitted and inconclusive files wait for evidence.
+3. With `Torrent.AutoDelete`, a completed scan confirming all eligible media are definitively invalid can trigger protected cleanup; unknown evidence cannot. Preliminary recognition of verified partial data never authorizes rejection.
 
 ### What is MaxETA?
 
@@ -210,10 +212,9 @@ Common causes:
 
 Reduce resource usage:
 
-1. **Increase loop sleep timers**: `SleepTimer` in Arr instance config
-2. **Reduce search limits**: Lower `SearchLimit` values
-3. **Disable verbose logging**: Set log level to INFO or WARNING
-4. **Limit concurrent searches**: Reduce `SearchLimit` per instance
+1. **Check the workload**: compare warmed-up usage with catalog-refresh and startup peaks.
+2. **Turn off verbose logging**: set `Settings.ConsoleLevel` to INFO or WARNING.
+3. **Tune catalog or search scheduling if appropriate**: `Settings.LoopSleepTimer` controls the catalog refresh; per-Arr `EntrySearch.SearchLimit` controls the maximum number of active search commands. Do not slow protection scans simply to meet a CPU target.
 
 [Performance tuning →](troubleshooting/performance.md)
 
@@ -317,8 +318,7 @@ See the [Development Guide](development/index.md) for:
 
 ### Where can I request features?
 
-- [GitHub Issues](https://github.com/Feramance/Torrentarr/issues) for bugs
-- [GitHub Discussions](https://github.com/Feramance/Torrentarr/discussions) for feature ideas
+- [GitHub Issues](https://github.com/Feramance/Torrentarr/issues) for bugs and feature ideas
 
 ### How do I backup my Torrentarr configuration?
 
@@ -330,7 +330,7 @@ Backup these files/folders:
 ~/config/torrentarr.db        # Database
 
 # Optional
-~/config/logs/            # Log files (if needed)
+$LOG_DIR                 # Resolved data directory/logs (if needed)
 ```
 
 **Docker backup:**
@@ -395,17 +395,9 @@ Options for `RemoveTorrent`:
 
 ### How does FFprobe validation work?
 
-FFprobe validates media files after Arr import when `Torrent.AutoDelete` is on:
+FFprobe inspects completed native audio and video files before import. Torrentarr saves the results and file-filter classification by client, hash and torrent incarnation, and reuses them after restarts. A video must contain an actual video stream, not just audio or attached cover art.
 
-1. **Download completes** in qBittorrent
-2. **Torrentarr triggers Arr import** (`Downloaded*Scan`)
-3. **FFprobe probes allowlisted files**
-4. **If none are valid**: blocklist the queue item and delete local files
-
-Benefits:
-- Prevents importing corrupt files
-- Detects fake/sample files
-- Verifies codec compatibility
+An unavailable probe or incomplete file remains pending; it does not prove corruption. `Torrent.AutoDelete` can use a completed scan confirming no valid eligible content after import, subject to all removal safeguards. FFprobe inspects metadata; it is not a full decode or playback test.
 
 ```toml
 [Settings]
@@ -422,7 +414,7 @@ FFprobeAutoUpdate = true  # Auto-download FFprobe
 With disk space management enabled:
 
 ```toml
-[[qBit.FreeSpace]]
+[[TorrentClient.qBit.FreeSpace]]
 Path = "/downloads"
 Enabled = true
 Limit = "50G"
@@ -479,7 +471,7 @@ Yes, extensive search customization:
 [Radarr-Movies.Search]
 SearchMissing = true              # Auto-search missing
 SearchByYear = true               # Order by release year
-SearchInReverse = false           # Newest first
+SearchInReverse = true            # Newest first
 SearchLimit = 10                  # Max concurrent
 SearchRequestsEvery = 300         # Check every 5 min
 DoUpgradeSearch = true            # Search for upgrades
@@ -670,7 +662,7 @@ Quick reference for common terms used throughout Torrentarr documentation.
 | **Custom Format (CF)** | Radarr/Sonarr scoring rules for release preferences |
 | **ETA** | Estimated Time of Arrival — predicted download completion time |
 | **Event Loop** | Continuous process monitoring torrents per *Arr instance |
-| **FFprobe** | Media file analysis tool for validating downloads after Arr import (AutoDelete cleanup) |
+| **FFprobe** | Media file analysis tool for validating completed native downloads |
 | **Hash** | Unique 40-character hexadecimal torrent identifier |
 | **Health Check** | Monitoring torrent status to detect stalled/failed downloads |
 | **Instant Import** | Triggering Arr import immediately when download completes |
@@ -711,7 +703,7 @@ sudo systemctl start torrentarr         # Systemd
 # View logs
 docker logs -f torrentarr               # Docker
 journalctl -u torrentarr -f             # Systemd
-tail -f ~/config/logs/Main.log      # Native
+tail -f "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log      # Native
 
 # Access WebUI
 http://localhost:6969/ui
@@ -721,7 +713,7 @@ http://localhost:6969/ui
 
 ```toml
 # Minimum config
-[qBit]
+[TorrentClient.qBit]
 Host = "localhost"
 Port = 8080
 UserName = "admin"
@@ -737,7 +729,7 @@ Category = "radarr-movies"
 
 - **Config**: `~/config/config.toml` or `/config/config.toml`
 - **Database**: `~/config/torrentarr.db` or `/config/torrentarr.db`
-- **Logs**: `~/config/logs/` or `/config/logs/`
+- **Logs**: the resolved configuration data directory’s `logs/` subdirectory (normally `/config/logs/` in Docker)
 - **WebUI**: `http://localhost:6969/ui`
 
 ---
@@ -776,7 +768,6 @@ Category = "radarr-movies"
 
 ## Need More Help?
 
-- 💬 **Community Support**: [GitHub Discussions](https://github.com/Feramance/Torrentarr/discussions)
 - 🐛 **Bug Reports**: [GitHub Issues](https://github.com/Feramance/Torrentarr/issues)
 - 📚 **Documentation**: You're reading it!
 - 🚀 **Quick Start**: [5-minute setup guide](getting-started/quickstart.md)

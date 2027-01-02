@@ -1,5 +1,7 @@
 # WebUI Overview
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
+
 Torrentarr includes a modern, React-based web interface for real-time monitoring, configuration management, and system control. Built with TypeScript and Mantine UI components, the WebUI provides a responsive, intuitive interface for managing your Torrentarr instance.
 
 For grouped operational failures, recovery guidance, and recent history, open the [Issues view](issues.md).
@@ -135,9 +137,11 @@ Tail and search logs in real-time directly from your browser.
 **Features:**
 
 - **Multiple Log Sources**
-  - Main.log - Torrentarr core application logs
-  - WebUI.log - Web interface and API logs
-  - Per-Arr logs - Radarr-Movies.log, Sonarr-TV.log, etc.
+  - `all-YYYYMMDD.log` - Combined events
+  - `torrentarr-YYYYMMDD.log` - Host and embedded WebUI
+  - `webui-YYYYMMDD.log` - Standalone WebUI
+  - `worker-<safe-name>-YYYYMMDD.log` - Per-worker events
+  - `freespace-YYYYMMDD.log` - Free-space events
 
 - **Advanced Filtering**
   - By log level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
@@ -145,7 +149,7 @@ Tail and search logs in real-time directly from your browser.
   - By time range
   - By source/category
 
-- **Real-time Updates** - Auto-scroll and live updates via HTTP polling (1 second interval)
+- **Real-time Updates** - Auto-scroll and server event stream, with 1.8-second delta polling fallback
 - **Export** - Download logs as text files
 - **Syntax Highlighting** - Color-coded log levels
 - **Pagination** - Load more logs on demand
@@ -170,6 +174,8 @@ Tail and search logs in real-time directly from your browser.
 ### 🎬 Arr Instance Views
 
 Browse and manage your media libraries directly from Torrentarr.
+
+Poster artwork is refreshed after 24 hours, with cached images available during ordinary upstream outages. On cache activity, unused artwork older than 30 days and abandoned temporary writes older than one day are pruned; recently viewed images are retained.
 
 #### Radarr View
 
@@ -304,8 +310,8 @@ View and monitor all qBittorrent categories — both qBit-managed and Arr-manage
   - Removal mode (Never, On Ratio, On Time, Ratio OR Time, Ratio AND Time)
 
 - **Live Updates**
-  - Auto-refresh every 1 second when "Live Arr" is enabled
-  - Auto-refresh every 30 seconds otherwise
+  - Auto-refresh at the selected client’s configured scan interval (30 seconds by default); aggregate view uses the shortest observed interval
+  - Independent of the "Live Arr" setting
   - Manual refresh button
 
 **Use Cases:**
@@ -766,7 +772,7 @@ All responses are JSON:
     docker logs torrentarr | grep -i webui
 
     # Native
-    tail -f ~/config/logs/WebUI.log
+    tail -f "$LOG_DIR"/webui-$(date +%Y%m%d)*.log
     ```
 
 ---
@@ -913,7 +919,7 @@ All responses are JSON:
     - Open browser Developer Tools (++f12++)
     - Go to Network tab
     - Filter by "Fetch/XHR"
-    - Should see periodic requests to `/api/processes` every 1 second
+    - On the active Processes tab, look for requests to `/web/processes` every 2 seconds and after statistics updates
 
 2. **Verify browser settings:**
 
@@ -957,7 +963,7 @@ All responses are JSON:
 4. **Review logs:**
 
     ```bash
-    tail -f ~/config/logs/WebUI.log
+    tail -f "$LOG_DIR"/webui-$(date +%Y%m%d)*.log
     # Look for permission denied or write errors
     ```
 
@@ -1122,33 +1128,36 @@ proxy_set_header Connection "upgrade";
 
 ### CORS Configuration
 
-If accessing WebUI from a different domain:
+If accessing WebUI from a different domain, list the exact HTTP(S) origins you trust:
 
 ```toml
 [WebUI]
-# Allow specific origins (comma-separated)
-CORSOrigins = "https://myapp.com,https://admin.myapp.com"
-
-# Or allow all (not recommended for production)
+CorsAllowedOrigins = ["https://myapp.com", "https://admin.myapp.com"]
 ```
+
+An omitted or empty list permits cross-origin access without credentials (the default):
 
 ```toml
 [WebUI]
-CORSOrigins = "*"
+CorsAllowedOrigins = []
 ```
+
+Listed origins receive cross-origin access with credentials. Authentication still applies, and CORS does not restrict non-browser clients. See [WebUI authentication and security](../configuration/webui-authentication.md#deployment-and-security).
 
 ### Rate Limiting
 
-Protect against abuse with built-in rate limiting:
+The local login endpoint permits 10 attempts per IP per 15-minute window.
+The set-password endpoint permits 5 attempts per IP per 15-minute window.
+The Host permits 6 unauthenticated forced metadata refreshes per IP per
+15-minute window, shared by `/web/meta?force=1` and `/api/meta?force=1`.
+Authenticated or valid Bearer-token refreshes and non-forced reads are unchanged.
+Each limiter tracks at most 4,096 active address windows. At capacity, new
+addresses receive HTTP 429 until a window expires; existing addresses keep
+their original limits so rotating IPs cannot unlock a throttled address.
 
-```toml
-[WebUI]
-# Max requests per minute per IP
-RateLimit = 60
-
-# Burst allowance
-RateLimitBurst = 10
-```
+These built-in limits apply to authentication and forced metadata refreshes,
+not all WebUI requests. For broader abuse protection on exposed installations,
+configure rate limiting at your trusted reverse proxy as well.
 
 ---
 
@@ -1215,7 +1224,6 @@ The WebUI supports full keyboard navigation:
 
 ### Community Support
 
-- **GitHub Discussions** - [Ask questions, share tips](https://github.com/Feramance/Torrentarr/discussions)
 - **GitHub Issues** - [Report bugs, request features](https://github.com/Feramance/Torrentarr/issues)
 - **Discord** - Real-time community chat
 
@@ -1232,7 +1240,7 @@ When reporting WebUI issues, include:
 
 ### Feature Requests
 
-Have an idea for the WebUI? [Open a discussion](https://github.com/Feramance/Torrentarr/discussions/categories/ideas) with:
+Have an idea for the WebUI? [Open a feature request](https://github.com/Feramance/Torrentarr/issues/new/choose) with:
 
 - **Use Case** - Why is this feature needed?
 - **Proposed Solution** - How should it work?

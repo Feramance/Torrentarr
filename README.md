@@ -1,6 +1,6 @@
 # Torrentarr
 
-**Automated qBittorrent management for the *Arr stack** — Hit & Run protection, free space control, quality upgrades, and import triggering. C# port of qBitrr with direct upgrades from qBitrr configuration and a compatible database schema.
+**Automated qBittorrent management for the *Arr stack** — Hit & Run protection, free space control, quality upgrades, and import triggering. C# port of qBitrr with automatic configuration migration and compatible logical media data.
 
 [![Build Status](https://img.shields.io/badge/build-passing-brightgreen)]()
 [![vs qBitrr](https://img.shields.io/badge/vs_qBitrr-%2B1_major-blue)]()
@@ -8,7 +8,7 @@
 [![Documentation](https://img.shields.io/badge/docs-feramance.github.io%2FTorrentarr-blue)](https://feramance.github.io/Torrentarr/)
 [![Docker Pulls](https://img.shields.io/docker/pulls/feramance/torrentarr.svg)](https://hub.docker.com/r/feramance/torrentarr)
 
-> A high-performance C# port of [qBitrr](https://github.com/Feramance/qBitrr) — intelligent automation for qBittorrent and the *Arr ecosystem (Radarr, Sonarr, Lidarr, Readarr). Same `config.toml` format and SQLite schema as qBitrr; database file is `torrentarr.db` (not `qbitrr.db`). **Releases use a major version one higher than qBitrr’s** (e.g. qBitrr 5.x → Torrentarr 6.x) so the two products stay clearly distinct.
+> A high-performance C# port of [qBitrr](https://github.com/Feramance/qBitrr) — intelligent automation for qBittorrent and the *Arr ecosystem (Radarr, Sonarr, Lidarr, Readarr). Migrates qBitrr `config.toml` automatically to Torrentarr’s canonical format. The database uses compatible logical media tables but is not an identical schema; its file is `torrentarr.db` (not `qbitrr.db`). For rollback, restore the pre-migration configuration and matched database backup. **Releases use a major version one higher than qBitrr’s** (e.g. qBitrr 5.x → Torrentarr 6.x) so the two products stay clearly distinct.
 
 ## Documentation
 
@@ -66,7 +66,7 @@ cd Torrentarr
 # or: build.bat  # Windows
 # Or manually: cd webui && npm run build && cd .. && dotnet restore && dotnet build
 
-# Run (creates ~/config/config.toml on first run)
+# Run (creates .config/config.toml in the working directory on first run)
 dotnet run --project src/Torrentarr.Host/Torrentarr.Host.csproj
 ```
 
@@ -74,7 +74,7 @@ Access the WebUI at `http://<host>:6969/ui` after startup.
 
 ## Key Features
 
-- **Manage** – Configure and run all ten recovery, organization, and storage tools in one workspace. Compact cards keep advanced settings out of the client configuration dialog. [Maintenance guide](docs/features/torrent-maintenance.md) and [worked examples](docs/features/maintenance-examples.md).
+- **Manage** – Configure and run all recovery, organization, and storage tools in one workspace. Compact cards keep advanced settings out of the client configuration dialog. [Maintenance guide](docs/features/torrent-maintenance.md) and [worked examples](docs/features/maintenance-examples.md).
 - **Radarr v3 through v7 support** – All versions use `/api/v3`; no configuration changes. [Radarr configuration](docs/configuration/arr/radarr.md).
 - **Sonarr v3, v4, and v5 support** – Automatic API version detection with the same configuration format. [Sonarr configuration](docs/configuration/arr/sonarr.md).
 - **Multi-qBittorrent Support** – Manage torrents across multiple qBittorrent instances for load balancing, redundancy, and VPN isolation
@@ -86,14 +86,14 @@ Access the WebUI at `http://<host>:6969/ui` after startup.
 - **Disk Space Management** – Auto-pause when low on space, configurable thresholds
 - **Modern WebUI** – Live process monitoring, log viewer, Arr insights
 - **WebUI authentication** – Optional login (local or OIDC), API token, and secure set-password
-- **Config & schema compatible** – Same `config.toml` format as qBitrr; SQLite schema matches (same tables). Database file is `torrentarr.db` in the config directory, not `qbitrr.db`.
+- **Automatic qBitrr migration** – Existing `config.toml` inputs migrate to Torrentarr client sections; preserve your old config for rollback. SQLite uses matching logical media tables. Database file is `torrentarr.db` in the config directory, not `qbitrr.db`.
 - **Process Isolation** – WebUI stays online even if a worker crashes
 
 ## Essential Configuration
 
-1. **Configure qBittorrent** in `~/config/config.toml`:
+1. **Configure qBittorrent** in the resolved configuration file (`.config/config.toml` by default for native first run; `/config/config.toml` in Docker):
    ```toml
-   [qBit]
+   [TorrentClient.qBit]
    Host = "localhost"
    Port = 8080
    UserName = "admin"
@@ -110,7 +110,7 @@ Access the WebUI at `http://<host>:6969/ui` after startup.
 
 3. **Set the client download path and optional space monitor**:
    ```toml
-   [qBit]
+   [TorrentClient.qBit]
    DownloadPath = "/path/to/completed"
    FreeSpace = [{ Path = "/path/to/completed", Enabled = true, Limit = "10G" }]
    ```
@@ -120,13 +120,13 @@ Access the WebUI at `http://<host>:6969/ui` after startup.
 Manage torrents across multiple qBittorrent instances:
 
 ```toml
-[qBit]  # Default instance (required)
+[TorrentClient.qBit]  # Example client instance (all clients are peers)
 Host = "localhost"
 Port = 8080
 UserName = "admin"
 Password = "password"
 
-[qBit-seedbox]  # Additional instance (optional)
+[TorrentClient.qBit-seedbox]  # Another client instance
 Host = "192.168.1.100"
 Port = 8080
 UserName = "admin"
@@ -139,13 +139,14 @@ See [config.example.toml](https://github.com/Feramance/Torrentarr/blob/master/co
 
 ```
 Torrentarr.Host (orchestrator)
-├── Hosts Torrentarr.WebUI (always online, port 6969)
-├── Manages free space globally (across ALL qBit instances)
+├── Hosts Torrentarr.WebUI independently of Arr workers (default port 6969, configurable)
+├── Coordinates free space per shared filesystem
 ├── Handles special categories (failed, recheck)
 └── Spawns per-Arr Worker processes
     ├── Radarr Worker (Torrentarr.Workers)
     ├── Sonarr Worker (Torrentarr.Workers)
-    └── Lidarr Worker (Torrentarr.Workers)
+    ├── Lidarr Worker (Torrentarr.Workers)
+    └── Readarr Worker (Torrentarr.Workers)
 ```
 
 ## Resources
@@ -172,12 +173,9 @@ npm run build   # Production bundle
 
 | Feature | qBitrr (Python) | Torrentarr (C#) |
 |---------|-----------------|-----------------|
-| **Config Format** | TOML | TOML (same file) |
+| **Config Format** | TOML | TOML (automatically migrates qBitrr configuration) |
 | **Database** | SQLite (Peewee) | SQLite (EF Core) |
 | **Web Framework** | Flask | ASP.NET Core |
-| **Performance** | Good | Excellent |
-| **Memory Usage** | ~100MB | ~80MB |
-| **Startup Time** | ~2s | ~0.5s |
 | **Process Isolation** | Single process | Multi-process |
 | **Health Checks** | Custom | Built-in |
 | **Upstream alignment** | qBitrr master | C# port [tracked in the parity matrix](docs/parity/full-parity-matrix.md) and [path report](docs/parity/full-parity-path-report.md) (not a fixed %) |
@@ -185,7 +183,6 @@ npm run build   # Production bundle
 ## Issues & Support
 
 - **Report Bugs:** [GitHub Issues](https://github.com/Feramance/Torrentarr/issues)
-- **Discussions:** [GitHub Discussions](https://github.com/Feramance/Torrentarr/discussions)
 
 ## Contributing
 

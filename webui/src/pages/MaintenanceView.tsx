@@ -4,12 +4,20 @@ import type { MaintenanceSection } from "../config/settingsSections";
 import { BreakdownBar } from "../components/Statistics";
 import { CopyButton } from "../components/CopyButton";
 import { requestNavigateTab } from "../utils/navigateTab";
-import { useCallback, useEffect, useRef, useState, type JSX } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type JSX,
+} from "react";
 import equal from "fast-deep-equal";
 import { get, set } from "lodash-es";
 import {
   ConfigApiError,
   applyMaintenance,
+  cancelMaintenanceRun,
   getConfig,
   getConfigSchema,
   updateConfig,
@@ -35,11 +43,13 @@ import {
   maintenanceToolForPath,
 } from "../config/maintenanceOperations";
 import { useInterval } from "../hooks/useInterval";
-import { FieldGroup } from "./config/configFieldComponents";
+import { ConfigFieldsLock, FieldGroup } from "./config/configFieldComponents";
 import { SettingsCardStatus } from "./config/ConfigOverviewCard";
 import { configureConfigFields, getClientFields } from "./config/configFields";
+import { maintenanceSharedGroups } from "./config/configGroups";
 import {
   buildSectionChanges,
+  editableClientId,
   focusFirstValidationError,
   getValue,
   parseFieldValue,
@@ -91,6 +101,7 @@ export function MaintenanceView({
   const [errors, setErrors] = useState<ValidationError[]>([]);
   const validationFocus = useRef<ValidationError | undefined>(undefined);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [error, setError] = useState("");
   const [loadError, setLoadError] = useState("");
   const [reload, setReload] = useState(0);
@@ -100,6 +111,11 @@ export function MaintenanceView({
   const [page, setPage] = useState(0);
   const [now, setNow] = useState(Date.now);
   const pendingClient = useRef(requestedClient?.id);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const selectedClient = useRef(clientId);
+  const refreshRequest = useRef<AbortController | null>(null);
+  const settingsRequest = useRef<AbortController | null>(null);
   useEffect(() => {
     const receive = (event: Event) => {
       const next = (event as CustomEvent<ConfigurationApplicationStatus>)
@@ -125,9 +141,10 @@ export function MaintenanceView({
     onDirtyChange?.(loaded && dirty);
   }, [dirty, loaded, onDirtyChange]);
   function clientPath(id: string): string[] {
-    return Object.hasOwn(config, id) ? [id] : ["TorrentClient", id];
+    return ["TorrentClient", id];
   }
   function selectClient(id: string, source = config) {
+    if (busyRef.current) return;
     if (
       dirtyRef.current &&
       !window.confirm(
@@ -135,7 +152,8 @@ export function MaintenanceView({
       )
     )
       return;
-    const path = Object.hasOwn(source, id) ? [id] : ["TorrentClient", id];
+    const path = clientPath(id);
+    selectedClient.current = id;
     setClientId(id);
     setDraft(structuredClone(get(source, path, {}) as ConfigDocument));
     setPlan(undefined);
@@ -143,30 +161,62 @@ export function MaintenanceView({
     setPage(0);
     setNotice("");
   }
-  const refresh = useCallback(async () => {
-    const [nextClients, nextStatus, nextHistory] = await Promise.all([
-      getTorrentClients(),
-      getMaintenanceStatus(),
-      getMaintenanceHistory(),
-    ]);
-    setClients(nextClients);
-    setStatus(nextStatus);
-    setHistory(nextHistory);
-    setNow(Date.now());
-    setPlan((current) =>
-      current &&
-      nextStatus.configurationFingerprint &&
-      current.configurationFingerprint !== nextStatus.configurationFingerprint
-        ? undefined
-        : current,
-    );
+  const cancelRefresh = useCallback(() => {
+    refreshRequest.current?.abort();
+    refreshRequest.current = null;
   }, []);
+  const refresh = useCallback(
+    async (replace = false) => {
+      if (!activeRef.current || (refreshRequest.current && !replace)) return;
+      cancelRefresh();
+      const request = new AbortController();
+      refreshRequest.current = request;
+      const currentRequest = () =>
+        activeRef.current &&
+        refreshRequest.current === request &&
+        !request.signal.aborted;
+      try {
+        const [nextClients, nextStatus, nextHistory] = await Promise.all([
+          getTorrentClients(request.signal),
+          getMaintenanceStatus(request.signal),
+          getMaintenanceHistory(request.signal),
+        ]);
+        if (!currentRequest()) return;
+        setClients(nextClients);
+        setStatus(nextStatus);
+        setHistory(nextHistory);
+        setNow(Date.now());
+        setPlan((current) =>
+          current &&
+          nextStatus.configurationFingerprint &&
+          current.configurationFingerprint !==
+            nextStatus.configurationFingerprint
+            ? undefined
+            : current,
+        );
+      } catch (e) {
+        if (currentRequest()) {
+          setError(String(e));
+          request.abort();
+        }
+      } finally {
+        if (refreshRequest.current === request) refreshRequest.current = null;
+      }
+    },
+    [cancelRefresh],
+  );
   useEffect(() => {
     if (!active) return;
-    let cancelled = false;
-    void Promise.all([getConfig(), getConfigSchema()])
+    activeRef.current = true;
+    const request = new AbortController();
+    settingsRequest.current = request;
+    void Promise.all([
+      getConfig(request.signal),
+      getConfigSchema(request.signal),
+    ])
       .then(([document, schema]) => {
-        if (cancelled || dirtyRef.current) return;
+        if (request.signal.aborted || !activeRef.current || dirtyRef.current)
+          return;
         setLoadError("");
         configureConfigFields(schema);
         setFields(
@@ -176,10 +226,9 @@ export function MaintenanceView({
         );
         setConfig(document);
         setLoaded(true);
-        const ids = [
-          ...Object.keys(document).filter((key) => /^qBit(-.*)?$/i.test(key)),
-          ...Object.keys((document.TorrentClient as ConfigDocument) ?? {}),
-        ];
+        const ids = Object.keys(
+          (document.TorrentClient as ConfigDocument) ?? {},
+        );
         const selected =
           pendingClient.current && ids.includes(pendingClient.current)
             ? pendingClient.current
@@ -187,35 +236,35 @@ export function MaintenanceView({
               ? clientId
               : ids[0] ?? "";
         pendingClient.current = undefined;
-        const path = Object.hasOwn(document, selected)
-          ? [selected]
-          : ["TorrentClient", selected];
+        const path = clientPath(selected);
+        selectedClient.current = selected;
         setClientId(selected);
         setDraft(structuredClone(get(document, path, {}) as ConfigDocument));
       })
       .catch((e) => {
-        if (!cancelled) setLoadError(String(e));
+        if (!request.signal.aborted && activeRef.current)
+          setLoadError(String(e));
       });
-    void refresh().catch((e) => setError(String(e)));
+    void refresh(true);
     return () => {
-      cancelled = true;
+      activeRef.current = false;
+      request.abort();
+      cancelRefresh();
     };
     // Reload saved settings when returning, while preserving a pending draft.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, refresh, reload]);
+  }, [active, cancelRefresh, refresh, reload]);
   useEffect(() => {
     pendingClient.current = requestedClient?.id;
-    if (
-      loaded &&
-      requestedClient &&
-      get(config, clientPath(requestedClient.id))
-    ) {
-      pendingClient.current = undefined;
-      if (requestedClient.id !== clientId) selectClient(requestedClient.id);
-    }
-    // The requested identity changes only on explicit navigation.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requestedClient]);
+  useEffect(() => {
+    const id = pendingClient.current;
+    if (busy || !loaded || !id || !get(config, clientPath(id))) return;
+    pendingClient.current = undefined;
+    if (id !== clientId) selectClient(id);
+    // The pending identity changes only on explicit navigation or deferred completion.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requestedClient, busy, loaded]);
   useEffect(() => {
     const beforeUnload = (event: BeforeUnloadEvent) => {
       if (dirtyRef.current) {
@@ -228,20 +277,24 @@ export function MaintenanceView({
   }, []);
   useInterval(
     () => {
-      if (active) void refresh().catch((e) => setError(String(e)));
+      void refresh();
     },
-    status?.running || busy ? 1000 : 10000,
+    active ? (status?.running || busy ? 1000 : 10000) : null,
   );
   const act = async (work: () => Promise<void>) => {
+    if (busyRef.current) return;
+    cancelRefresh();
+    busyRef.current = true;
     setBusy(true);
     setError("");
     setNotice("");
     try {
       await work();
-      await refresh();
+      await refresh(true);
     } catch (e) {
       setError(String(e));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -262,6 +315,7 @@ export function MaintenanceView({
     }
   }, [active, section, errors]);
   const save = async () => {
+    if (busyRef.current || !editableClientId(clientId)) return;
     const path = clientPath(clientId);
     const validation: ValidationError[] = [];
     validateFieldGroup(validation, fields, draft, path, {
@@ -273,6 +327,9 @@ export function MaintenanceView({
       revealErrors(validation);
       return;
     }
+    cancelRefresh();
+    settingsRequest.current?.abort();
+    busyRef.current = true;
     setBusy(true);
     setError("");
     setNotice("");
@@ -288,6 +345,8 @@ export function MaintenanceView({
       if (!Object.keys(changes).length) return;
       const result = await updateConfig({ changes });
       setApplication(result.application);
+      // A load started before this save cannot restore the old document after dirty clears.
+      settingsRequest.current?.abort();
       const saved = await getConfig();
       setConfig(saved);
       setDraft(structuredClone(get(saved, path, {}) as ConfigDocument));
@@ -307,16 +366,18 @@ export function MaintenanceView({
           detail: { path, maintenance: get(saved, [...path, "Maintenance"]) },
         }),
       );
-      await refresh();
+      await refresh(true);
     } catch (e) {
       if (e instanceof ConfigApiError && e.validationErrors.length)
         revealErrors(validationErrorsFromApi(e.validationErrors));
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
   const edit = (path: string[], field: FieldDefinition, value: unknown) => {
+    if (busyRef.current) return;
     setDraft((previous) => {
       const next = structuredClone(previous);
       setValue(next, path, parseFieldValue(field, value));
@@ -328,15 +389,17 @@ export function MaintenanceView({
   };
   const renderFields = (selected: FieldDefinition[], title: string | null) =>
     selected.length ? (
-      <FieldGroup
-        title={title}
-        fields={selected}
-        state={draft}
-        basePath={[]}
-        sectionKey={clientPath(clientId).join(".")}
-        onChange={edit}
-        validationErrors={errors}
-      />
+      <ConfigFieldsLock disabled={busy || !editableClientId(clientId)}>
+        <FieldGroup
+          title={title}
+          fields={selected}
+          state={draft}
+          basePath={[]}
+          sectionKey={clientPath(clientId).join(".")}
+          onChange={edit}
+          validationErrors={errors}
+        />
+      </ConfigFieldsLock>
     ) : null;
   const shared = fields.filter(
     (field) => !maintenanceToolForPath(field.path ?? []),
@@ -353,26 +416,39 @@ export function MaintenanceView({
     (a) => a.kind === "DeleteOrphanFile",
   );
   const toDelete = candidateActions.filter((a) => a.kind === "DeleteContent");
+  const duplicateRecords = candidateActions.filter(
+    (a) => a.kind === "RemoveDuplicateEntry",
+  );
   const toPurge = candidateActions.filter(
     (a) => a.kind === "DeleteExpiredRecycleItem",
   );
   const selectedHistory = history.filter((run) =>
     run.clientInstanceIds.includes(clientId),
   );
-  const running = status?.running || false;
+  const currentRuns =
+    status?.currentRuns ?? (status?.currentRun ? [status.currentRun] : []);
+  const clientRunning = currentRuns.some((run) =>
+    run.clientInstanceIds.includes(clientId),
+  );
+  const continueInspection =
+    !!plan?.canContinueInspection && plan.actions.length === 0;
   const ready =
     !!plan &&
     !expired &&
     !plan.isDraft &&
     !plan.criticalErrors.length &&
-    candidateActions.length > 0 &&
+    (candidateActions.length > 0 || continueInspection) &&
     !dirty;
   const preview = (operation: MaintenanceOperation) =>
     void act(async () => {
       setPlan(undefined);
       setPage(0);
       setPreviewSection(section);
-      setPlan(await previewMaintenance([clientId], [operation]));
+      const reviewed = await previewMaintenance([clientId], [operation]);
+      // A status poll begun while previewing may still describe the earlier configuration.
+      cancelRefresh();
+      if (activeRef.current && selectedClient.current === clientId)
+        setPlan(reviewed);
     });
   return (
     <section aria-label="Maintenance" className="maintenance-workspace">
@@ -398,7 +474,14 @@ export function MaintenanceView({
             <>
               <button
                 className="btn primary"
-                disabled={!loaded || !clientId || !dirty || busy || running}
+                disabled={
+                  !loaded ||
+                  !clientId ||
+                  !editableClientId(clientId) ||
+                  !dirty ||
+                  busy ||
+                  clientRunning
+                }
                 onClick={() => void save()}
               >
                 Save
@@ -421,6 +504,13 @@ export function MaintenanceView({
             </>
           )}
         </div>
+        {clientId &&
+          !editableClientId(clientId) &&
+          section !== "Recent Runs" && (
+            <p role="status">
+              This client ID requires editing config.toml directly.
+            </p>
+          )}
         {dirty && section !== "Recent Runs" && (
           <p role="status">
             Unsaved settings. Save before checking or running tools.
@@ -447,7 +537,7 @@ export function MaintenanceView({
           <p role="status">
             {application.error ??
               (application.state === "pending"
-                ? "Configuration saved; waiting for active operations to finish"
+                ? "Configuration saved; synchronising configuration with workers"
                 : "Configuration could not be applied completely")}
             {Object.entries(application.components ?? {})
               .filter(([, component]) => component.error)
@@ -484,30 +574,11 @@ export function MaintenanceView({
                   saved schedule, including after restart. Saving enables future
                   scheduled runs and never executes a tool immediately.
                 </p>
-                {renderFields(
-                  shared.filter((field) =>
-                    ["Enabled", "Scope", "PathMappings"].includes(
-                      field.path?.[1] ?? "",
-                    ),
-                  ),
-                  "Shared configuration",
-                )}
-                {renderFields(
-                  shared.filter((field) => field.path?.[1] === "RecycleBin"),
-                  "Recycle bin",
-                )}
-                {renderFields(
-                  shared.filter(
-                    (field) =>
-                      ![
-                        "Enabled",
-                        "Scope",
-                        "PathMappings",
-                        "RecycleBin",
-                      ].includes(field.path?.[1] ?? ""),
-                  ),
-                  "Advanced",
-                )}
+                {maintenanceSharedGroups(shared).map((group) => (
+                  <Fragment key={group.title}>
+                    {renderFields(group.fields, group.title)}
+                  </Fragment>
+                ))}
               </div>
             )}
             {maintenanceCategories
@@ -571,10 +642,7 @@ export function MaintenanceView({
                             result.operation === tool.operation,
                         );
                       const latest = selectedHistory.find(includesTool);
-                      const toolRunning =
-                        running &&
-                        status?.currentRun &&
-                        includesTool(status.currentRun);
+                      const toolRunning = currentRuns.some(includesTool);
                       return (
                         <section
                           className="config-section manage-tool"
@@ -661,7 +729,7 @@ export function MaintenanceView({
                                 disabled={
                                   dirty ||
                                   busy ||
-                                  running ||
+                                  toolRunning ||
                                   !operationStatus?.enabled
                                 }
                                 onClick={() => preview(tool.operation)}
@@ -673,7 +741,7 @@ export function MaintenanceView({
                                   "automatic" && (
                                   <button
                                     className="btn"
-                                    disabled={dirty || busy || running}
+                                    disabled={dirty || busy || toolRunning}
                                     onClick={() =>
                                       void act(async () => {
                                         const result =
@@ -700,23 +768,26 @@ export function MaintenanceView({
               ))}
           </>
         )}
-        {running && (
-          <p role="status">
-            Run in progress: {status?.currentRun?.applied ?? 0} applied,{" "}
-            {status?.currentRun?.failed ?? 0} failed. An action already sent may
-            finish after cancellation.{" "}
+        {currentRuns.map((run) => (
+          <p role="status" key={run.runId}>
+            Run in progress ({run.clientInstanceIds.join(", ")}): {run.applied}{" "}
+            applied, {run.failed} failed. An action already sent may finish
+            after cancellation.{" "}
             <button
               className="btn"
-              onClick={() =>
-                void act(async () => {
-                  await maintenanceCommand("cancel");
-                })
-              }
+              onClick={() => {
+                cancelRefresh();
+                void cancelMaintenanceRun(run.runId)
+                  .then(() => refresh(true))
+                  .catch((e) => {
+                    if (activeRef.current) setError(String(e));
+                  });
+              }}
             >
               Cancel run
             </button>
           </p>
-        )}
+        ))}
         {previewSection === section && (
           <section className="config-section">
             <h2 className="config-section__heading">
@@ -752,8 +823,9 @@ export function MaintenanceView({
                     {bytes(orphanDeletes.reduce((sum, a) => sum + a.bytes, 0))}
                     ). Remove empty orphan folders: {emptyOrphanFolders.length}.
                     Permanently delete through client: {toDelete.length}{" "}
-                    torrents (recycling disabled). Blocked candidate actions:{" "}
-                    {plan.blockedCount}. Blocked operations:{" "}
+                    torrents (recycling disabled). Remove duplicate records:{" "}
+                    {duplicateRecords.length} (files preserved). Blocked
+                    candidate actions: {plan.blockedCount}. Blocked operations:{" "}
                     {plan.operationResults?.filter((r) => r.state === "blocked")
                       .length ?? 0}
                     .
@@ -762,9 +834,9 @@ export function MaintenanceView({
                     {plan.operationResults?.map((result) => (
                       <li key={result.operation}>
                         <strong>
-                          {result.operation === "OrphanScan"
-                            ? "Orphan files"
-                            : "Recycle retention"}
+                          {maintenanceOperations.find(
+                            (tool) => tool.operation === result.operation,
+                          )?.title ?? result.operation}
                           :{" "}
                         </strong>
                         {result.state === "disabled"
@@ -798,7 +870,7 @@ export function MaintenanceView({
                         <thead>
                           <tr>
                             <th>Change</th>
-                            <th>Path</th>
+                            <th>Target / path</th>
                             <th>Reason</th>
                           </tr>
                         </thead>
@@ -808,7 +880,28 @@ export function MaintenanceView({
                             .map((action) => (
                               <tr key={action.id}>
                                 <td>{maintenanceActionTitle(action)}</td>
-                                <td className="cleanup-path">{action.path}</td>
+                                <td className="cleanup-path">
+                                  {action.kind === "RemoveDuplicateEntry" ? (
+                                    <>
+                                      <div>
+                                        Remove record:{" "}
+                                        {action.torrentName ||
+                                          action.torrentHash}{" "}
+                                        · {action.clientInstanceId} (
+                                        {action.torrentHash})
+                                      </div>
+                                      <div>
+                                        Retain record:{" "}
+                                        {action.arguments?.survivorClient} (
+                                        {action.arguments?.survivorHash})
+                                      </div>
+                                    </>
+                                  ) : (
+                                    action.path ||
+                                    action.torrentName ||
+                                    action.torrentHash
+                                  )}
+                                </td>
                                 <td>{action.blockedReason ?? action.reason}</td>
                               </tr>
                             ))}
@@ -837,9 +930,15 @@ export function MaintenanceView({
                   )}
                 </>
               )}
+              {continueInspection && (
+                <p>
+                  No file changes in this batch. Record inspection progress,
+                  then check again to continue.
+                </p>
+              )}
               <button
                 className="btn primary"
-                disabled={!ready || busy || running}
+                disabled={!ready || busy || clientRunning}
                 onClick={() =>
                   void act(async () => {
                     const reviewed = plan!;
@@ -849,12 +948,16 @@ export function MaintenanceView({
                       true,
                     );
                     setNotice(
-                      `${result.result}: ${result.applied} changes applied. Recycled ${bytes(result.bytesMoved)}; reclaimed ${bytes(result.bytesReclaimed ?? 0)}.`,
+                      continueInspection
+                        ? `${result.result}: no file changes applied. Check again to continue inspection.`
+                        : `${result.result}: ${result.applied} changes applied. Recycled ${bytes(result.bytesMoved)}; reclaimed ${bytes(result.bytesReclaimed ?? 0)}.`,
                     );
                   })
                 }
               >
-                Apply reviewed changes
+                {continueInspection
+                  ? "Record inspection progress"
+                  : "Apply reviewed changes"}
                 {candidateActions.length ? ` (${candidateActions.length})` : ""}
               </button>
             </div>

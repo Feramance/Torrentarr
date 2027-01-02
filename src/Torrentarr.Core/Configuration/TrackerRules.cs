@@ -22,13 +22,25 @@ public static class TrackerRules
         if (string.IsNullOrEmpty(address)) return "";
         if (!address.Contains("://", StringComparison.Ordinal)) address = "https://" + address;
         if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https" or "udp")) return "";
-        var host = uri.IdnHost.TrimEnd('.').ToLowerInvariant();
-        return host == "tleechreload.org" || host.EndsWith(".tleechreload.org", StringComparison.Ordinal)
-            ? host[..^"tleechreload.org".Length] + "torrentleech.org" : host;
+        try { return uri.IdnHost.TrimEnd('.').ToLowerInvariant(); }
+        catch (UriFormatException) { return ""; }
+    }
+
+    internal static string CanonicalAlias(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value) || Uri.CheckHostName(value.Trim().TrimEnd('.')) == UriHostNameType.Unknown) return "";
+        var host = Host(value);
+        return host.Contains(':') ? $"[{host}]" : host;
     }
 
     public static bool HostMatches(string host, string configuredHost) =>
         configuredHost.Length > 0 && (host == configuredHost || host.EndsWith("." + configuredHost, StringComparison.Ordinal));
+
+    public static IEnumerable<string> Hosts(TrackerConfig rule) => new[] { Host(rule.Uri) }
+        .Concat((rule.Aliases ?? []).Select(Host)).Where(host => host.Length > 0).Distinct(StringComparer.Ordinal);
+
+    public static bool Matches(TrackerConfig rule, string host) => HostMatches(host, Host(rule.Uri))
+        || host.Length > 0 && (rule.Aliases ?? []).Any(alias => Host(alias) == host);
 
     public static List<ScopedTrackerConfig> ReadJson(JToken? value)
     {
@@ -39,10 +51,10 @@ public static class TrackerRules
         {
             if (row is not JObject rule)
                 throw new ArgumentException("Each tracker rule must be an object.");
-            foreach (var key in new[] { "ClientIds", "ArrInstances" })
+            foreach (var key in new[] { "ClientIds", "ArrInstances", "Aliases" })
                 if (rule.TryGetValue(key, StringComparison.OrdinalIgnoreCase, out var scope) &&
                     (scope is not JArray ids || ids.Any(id => id.Type != JTokenType.String)))
-                    throw new ArgumentException($"Tracker {key} must be an array of IDs.");
+                    throw new ArgumentException($"Tracker {key} must be an array of strings.");
         }
         return rows.ToObject<List<ScopedTrackerConfig>>()!;
     }
@@ -67,6 +79,9 @@ public static class TrackerRules
                 if (!configured.Contains(id))
                     return $"{label} references unknown instance '{id}'. Reassign or remove the reference in Trackers.";
             if (Host(rule.Uri).Length == 0) return $"{label}: URI must identify an HTTP, HTTPS, or UDP tracker host.";
+            if (rule.Aliases == null || rule.Aliases.Any(alias => CanonicalAlias(alias).Length == 0)
+                || Hosts(rule).Count() != rule.Aliases.Count + 1)
+                return $"{label}: Aliases must contain unique tracker hostnames distinct from URI.";
             if (rule.AddTrackerIfMissing && (!Uri.TryCreate(rule.Uri, UriKind.Absolute, out var announce) ||
                 announce.AbsolutePath.Length <= 1))
                 return $"{label}: URI must be a complete announce URL to add a tracker.";
@@ -88,9 +103,7 @@ public static class TrackerRules
             {
                 if (!(rule.AddTrackerIfMissing && other.RemoveIfExists || rule.RemoveIfExists && other.AddTrackerIfMissing))
                     continue;
-                var host = Host(rule.Uri);
-                var otherHost = Host(other.Uri);
-                if (!HostMatches(host, otherHost) && !HostMatches(otherHost, host)) continue;
+                if (!Hosts(rule).Any(host => Matches(other, host)) && !Hosts(other).Any(host => Matches(rule, host))) continue;
                 var overlaps = rule.ClientIds != null && other.ClientIds != null
                     ? rule.ClientIds.Intersect(other.ClientIds, IdComparer).Any()
                     : rule.ArrInstances != null && other.ArrInstances != null
@@ -156,7 +169,7 @@ public static class TrackerRules
 
     public static IEnumerable<TrackerConfig> ForTorrent(TorrentarrConfig config, TorrentInfo torrent) =>
         ForClient(config, torrent.ClientInstanceId).Concat(config.ArrInstances
-            .Where(pair => CategoryOwnershipHelper.ArrOwnsTorrent(config, pair.Value, torrent))
+            .Where(pair => CategoryRoutingHelper.MatchesArrProcessingRoute(config, pair.Value, torrent))
             .SelectMany(pair => ForIntegration(config, pair.Key, pair.Value)));
 
     public static IEnumerable<TrackerConfig> All(TorrentarrConfig config) =>

@@ -1,5 +1,7 @@
 ﻿# Instant Imports
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
+
 Torrentarr's instant import feature triggers media imports in your Arr instances immediately upon download completion, eliminating the wait for periodic scans.
 
 ---
@@ -17,10 +19,9 @@ With Torrentarr's instant imports:
 
 1. qBittorrent finishes downloading
 2. **Torrentarr detects completion instantly** (within seconds)
-3. Torrentarr triggers Arr import (`Downloaded*Scan`)
-4. If `Torrent.AutoDelete` is on, FFprobe probes allowlisted files after import
-4. **Torrentarr tells Arr to import immediately**
-5. Media appears in library within seconds
+3. Torrentarr classifies the native torrent files and probes completed audio/video payloads once per torrent incarnation.
+4. Torrentarr submits only eligible, verified files through Arr’s per-file `ManualImport` command. Valid siblings are preserved; invalid files are omitted, and inconclusive files remain pending.
+5. If all eligible media definitively fail validation, no import is submitted. With `Torrent.AutoDelete`, this can trigger protected cleanup after checking current native, Arr and tracker evidence; unavailable evidence never authorizes removal.
 
 ---
 
@@ -33,14 +34,13 @@ graph TD
     A[qBittorrent completes download] --> B{Torrentarr Loop Check}
     B -->|Every 5s default| C[Torrent status = Complete]
     C --> D{Managed by Arr?}
-    D -->|Yes| E{FFprobe enabled?}
-    D -->|No| Z[Skip]
-    E -->|Yes| F[Validate media files]
-    E -->|No| G[Trigger import command]
-    F -->|Valid| G
-    F -->|Invalid| H[Mark as failed]
-    G --> I[Arr imports immediately]
-    H --> J[Re-search if enabled]
+    D -->|Yes| E[Reuse or complete native content scan]
+    D -->|No| Z[No Arr import]
+    E --> H{Media evidence}
+    H -->|Valid eligible files| G[Submit per-file ManualImport]
+    G --> I[Arr imports valid files]
+    H -->|All eligible files definitively invalid and AutoDelete| J[Protected cleanup]
+    H -->|Unknown or cleanup disabled| K[Preserve payload]
 ```
 
 ---
@@ -65,9 +65,9 @@ Torrent is considered complete when:
 - Not in a special category (`failed`, `recheck`)
 - Files are accessible
 
-**3. File Validation (Optional)**
+**3. Durable content validation**
 
-If `Torrent.AutoDelete` is on, Torrentarr probes allowlisted files after Arr import:
+Torrentarr records extension and filename filtering and the probe result for each completed native media file in SQLite. An unchanged torrent incarnation is not probed again after a restart. Changed file selection or policy is reconciled using stored evidence; only newly completed or changed files require a probe.
 
 ```toml
 [Settings]
@@ -76,10 +76,10 @@ FFprobeAutoUpdate = true
 
 **Validation checks:**
 
-- File is playable
-- Codecs are valid
-- Duration is reasonable
-- No corruption detected
+- Expected audio/video stream is present, with video dimensions and codec metadata
+- Video cover art alone does not count as a video stream
+- Incomplete files and unavailable or indeterminate probes remain pending
+- This is metadata inspection, not a full playback/decode or checksum test
 
 **4. Import Trigger**
 
@@ -154,6 +154,7 @@ Instant imports are **automatic** when Torrentarr manages an Arr instance. No sp
 ```toml
 [Radarr-Movies]
 # Enable Torrentarr management
+
 Managed = true
 
 # Connection details
@@ -231,7 +232,7 @@ ImportMode = "Copy"
 
 ### FFprobe Validation
 
-Enable pre-import file validation:
+FFprobe is used for pre-import media validation. The updater setting controls binary updates, not whether validation is required:
 
 ```toml
 [Settings]
@@ -239,19 +240,7 @@ Enable pre-import file validation:
 FFprobeAutoUpdate = true
 ```
 
-**When enabled:**
-
-- Torrentarr validates media files before triggering import
-- Invalid/corrupt files are rejected
-- Automatic re-search for valid releases
-
-**When disabled:**
-
-- Files imported without validation
-- Faster imports (no validation delay)
-- Risk of importing fake/corrupt files
-
-**Recommendation:** Keep enabled for quality assurance.
+Torrentarr validates completed eligible audio/video files before submitting them. Binary unavailability, incomplete data and inconclusive probe results defer import instead of proving invalid content. For supported partial single-file torrents, Torrentarr may recognize media earlier using a bounded, piece-hash-verified native prefix. The preliminary recognition result appears in History; it neither marks the lifetime scan complete nor authorizes rejection. Definitive rejection requires completed native evidence; valid siblings are not rejected.
 
 ---
 
@@ -592,13 +581,13 @@ Monitor imports in log files:
 
 ```bash
 # Main log
-tail -f ~/logs/Main.log
+tail -f "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log
 
 # Specific Arr instance
-tail -f ~/logs/Radarr-Movies.log
+tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log
 
 # Filter for import events
-grep -i "import" ~/logs/Radarr-Movies.log
+grep -i "import" "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log
 ```
 
 **Example log output:**
@@ -643,7 +632,7 @@ grep -i "import" ~/logs/Radarr-Movies.log
 
 4. **Review logs:**
    ```bash
-   grep -i "import\|complete" ~/logs/Radarr-Movies.log
+   grep -i "import\|complete" "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log
    ```
 
 ---
@@ -783,7 +772,7 @@ networks:
 [Radarr-Movies]
 URI = "http://radarr:7878"  # Container name, not localhost
 
-[qBit]
+[TorrentClient.qBit]
 Host = "qbittorrent"  # Container name
 ```
 
@@ -940,7 +929,7 @@ ImportMode = "Auto"
 Watch logs for the first few days to ensure imports work correctly:
 
 ```bash
-tail -f ~/logs/Main.log ~/logs/Radarr-Movies.log ~/logs/Sonarr-TV.log
+tail -f "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log "$LOG_DIR"/worker-Sonarr-TV-$(date +%Y%m%d)*.log
 ```
 
 ---

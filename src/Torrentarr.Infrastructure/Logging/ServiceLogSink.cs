@@ -1,20 +1,27 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using Serilog;
 using Serilog.Core;
 using Serilog.Events;
 using Serilog.Formatting;
 using Torrentarr.Core;
+using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Services;
 
 namespace Torrentarr.Infrastructure.Logging;
 
 /// <summary>Shared daily files for every process, with an aggregate and one service destination.</summary>
-public class ServiceLogSink(string logsPath, string processType) : ILogEventSink, IDisposable
+public class ServiceLogSink(string logsPath, string processType, bool waitForConfiguration = false) : ILogEventSink, IDisposable
 {
     internal const long FileSizeLimit = 128L * 1024 * 1024;
     internal const int RetainedFileCount = 8;
+    private static readonly TimeSpan RetentionAge = TimeSpan.FromDays(7);
+    private static readonly Regex OwnedDatedLog = new(
+        @"^(?:all|torrentarr|webui|freespace|worker-[\p{L}\p{N}_-]+)-(?<date>[0-9]{8})(?:_[0-9]{3,})?\.log\z",
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+    private DateTime _nextIdlePrune;
 
     static ServiceLogSink() => Serilog.Debugging.SelfLog.Enable(message => Console.Error.WriteLine(DiagnosticText.Safe(message)));
 
@@ -24,6 +31,9 @@ public class ServiceLogSink(string logsPath, string processType) : ILogEventSink
 
     private readonly Dictionary<string, Logger> _writers = new(StringComparer.Ordinal);
     private readonly object _gate = new();
+    private volatile TorrentarrConfig? _config;
+
+    public void AttachConfiguration(TorrentarrConfig config) => _config = config;
 
     public static string SafeName(string name)
     {
@@ -34,25 +44,69 @@ public class ServiceLogSink(string logsPath, string processType) : ILogEventSink
 
     public void Emit(LogEvent logEvent)
     {
+        // Read the published settings, not the snapshot held by an in-flight operation.
+        if (!(_config?.GetLatestFileLogging() ?? !waitForConfiguration)) return;
         var instance = logEvent.Properties.TryGetValue("ProcessInstance", out var property)
             ? (property as ScalarValue)?.Value?.ToString() : InstanceContext.Current;
         if (string.IsNullOrEmpty(instance))
         {
-            var match = System.Text.RegularExpressions.Regex.Match(logEvent.RenderMessage(),
-                "Worker starting:\\s*\"(?<instance>[^\"]+)\"|Started updating database for \\w+ instance \"(?<instance>[^\"]+)\"|on instance \"(?<instance>[^\"]+)\"|^\\[(?<instance>\\w+)\\]",
-                System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.NonBacktracking);
-            if (match.Success) instance = match.Groups["instance"].Value;
+            var template = logEvent.MessageTemplate.Text;
+            if (logEvent.Properties.TryGetValue("Instance", out var instanceProperty)
+                && instanceProperty is ScalarValue { Value: string name }
+                && (template.StartsWith("[{Instance}]", StringComparison.Ordinal)
+                    || template == "Started updating database for {Instance}"
+                    || template.Contains(" on instance '{Instance}'", StringComparison.Ordinal)))
+                instance = name;
+            else
+            {
+                var match = System.Text.RegularExpressions.Regex.Match(template,
+                    "Worker starting:\\s*\"(?<instance>[^\"]+)\"|Started updating database for \\w+ instance \"(?<instance>[^\"]+)\"|on instance \"(?<instance>[^\"]+)\"|^\\[(?<instance>\\w+)\\]",
+                    System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.NonBacktracking);
+                if (match.Success) instance = match.Groups["instance"].Value;
+            }
         }
         var source = string.IsNullOrEmpty(instance) ? processType == "WebUI" ? "Torrentarr.WebUI" : "Torrentarr" : $"Torrentarr.{instance}";
         logEvent.AddPropertyIfAbsent(new LogEventProperty("LogSource", new ScalarValue(source)));
-        var service = logEvent.RenderMessage().Contains("FreeSpace:", StringComparison.Ordinal) ? "freespace"
+        var service = logEvent.MessageTemplate.Text.Contains("FreeSpace:", StringComparison.Ordinal) ? "freespace"
             : !string.IsNullOrEmpty(instance) ? "worker-" + SafeName(instance)
             : processType == "WebUI" ? "webui" : "torrentarr";
         lock (_gate)
         {
+            PruneExpiredIdleLogs();
             Writer("all").Write(logEvent);
             Writer(service).Write(logEvent);
         }
+    }
+
+    // Per-stream rolling sinks cannot expire files for renamed or removed workers.
+    // The Host (or standalone WebUI) checks owned dated files even when their writer is idle.
+    private void PruneExpiredIdleLogs()
+    {
+        if (processType is not ("Host" or "WebUI")) return;
+        var now = DateTime.UtcNow;
+        if (now < _nextIdlePrune) return;
+        _nextIdlePrune = now.AddHours(1);
+        try
+        {
+            if (!Directory.Exists(logsPath)) return;
+            foreach (var path in Directory.EnumerateFiles(logsPath, "*.log"))
+            {
+                var match = OwnedDatedLog.Match(Path.GetFileName(path));
+                if (!match.Success || !DateTime.TryParseExact(match.Groups["date"].Value, "yyyyMMdd",
+                        CultureInfo.InvariantCulture, DateTimeStyles.None, out var date)
+                    || date > now.ToLocalTime().Date - RetentionAge) continue;
+                try
+                {
+                    var info = new FileInfo(path);
+                    if (info.Exists && !info.Attributes.HasFlag(FileAttributes.ReparsePoint) && now - info.LastWriteTimeUtc >= RetentionAge)
+                        info.Delete();
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                { Serilog.Debugging.SelfLog.WriteLine("Idle log file cleanup deferred ({0})", ex.GetType().Name); }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        { Serilog.Debugging.SelfLog.WriteLine("Idle log cleanup deferred ({0})", ex.GetType().Name); }
     }
 
     private Logger Writer(string service)
@@ -62,7 +116,7 @@ public class ServiceLogSink(string logsPath, string processType) : ILogEventSink
         writer = new LoggerConfiguration().MinimumLevel.Verbose()
             .WriteTo.File(new ServiceLogFormatter(), Path.Combine(logsPath, service + "-.log"),
                 rollingInterval: RollingInterval.Day, shared: true, retainedFileCountLimit: RetainedFileCount,
-                fileSizeLimitBytes: _fileSizeLimit, rollOnFileSizeLimit: true, retainedFileTimeLimit: TimeSpan.FromDays(7))
+                fileSizeLimitBytes: _fileSizeLimit, rollOnFileSizeLimit: true, retainedFileTimeLimit: RetentionAge)
             .CreateLogger();
         _writers.Add(service, writer);
         return writer;

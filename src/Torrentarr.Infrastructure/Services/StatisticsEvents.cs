@@ -15,6 +15,7 @@ namespace Torrentarr.Infrastructure.Services;
 public sealed class StatisticsEvents(IServiceScopeFactory scopes, ILogger<StatisticsEvents> logger) : BackgroundService
 {
     private readonly ConcurrentDictionary<Guid, Channel<long>> _subscribers = new();
+    private readonly Channel<bool> _subscriptionSignal = Channel.CreateBounded<bool>(1);
     private long _revision;
     public long Revision => Interlocked.Read(ref _revision);
     public (Guid Id, ChannelReader<long> Reader) Subscribe()
@@ -23,6 +24,7 @@ public sealed class StatisticsEvents(IServiceScopeFactory scopes, ILogger<Statis
         var id = Guid.NewGuid();
         _subscribers[id] = channel;
         channel.Writer.TryWrite(Revision);
+        _subscriptionSignal.Writer.TryWrite(true);
         return (id, channel.Reader);
     }
     public void Unsubscribe(Guid id)
@@ -40,6 +42,9 @@ public sealed class StatisticsEvents(IServiceScopeFactory scopes, ILogger<Statis
         {
             try
             {
+                // No stream consumes these invalidations while idle. The first subscriber
+                // wakes observation and receives the existing immediate revision.
+                while (_subscribers.IsEmpty) await _subscriptionSignal.Reader.ReadAsync(stoppingToken);
                 using var scope = scopes.CreateScope();
                 var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
                 await using var connection = new SqliteConnection(db.Database.GetConnectionString());
@@ -49,7 +54,7 @@ public sealed class StatisticsEvents(IServiceScopeFactory scopes, ILogger<Statis
                 var previousVersion = Convert.ToInt64(await command.ExecuteScalarAsync(stoppingToken));
                 string? previousRuntime = null;
                 using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
-                while (await timer.WaitForNextTickAsync(stoppingToken))
+                while (await timer.WaitForNextTickAsync(stoppingToken) && !_subscribers.IsEmpty)
                 {
                     var version = Convert.ToInt64(await command.ExecuteScalarAsync(stoppingToken));
                     var workers = scope.ServiceProvider.GetService<WorkerProcessSupervisor>();

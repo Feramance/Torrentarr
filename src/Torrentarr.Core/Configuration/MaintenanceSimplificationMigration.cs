@@ -1,4 +1,7 @@
+using Tomlyn;
 using Tomlyn.Model;
+using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
 
 namespace Torrentarr.Core.Configuration;
 
@@ -19,17 +22,87 @@ public static class MaintenanceSimplificationMigration
         return changed;
     }
 
+    // A nullable enablement was only a compatibility alias, not inheritance from another policy.
+    // Copy changed clients so a candidate save cannot change an active worker snapshot.
+    public static TorrentarrConfig Normalize(TorrentarrConfig config)
+    {
+        var clients = NormalizeClients(config.TorrentClients);
+        if (ReferenceEquals(clients, config.TorrentClients)) return config;
+        return new()
+        {
+            Settings = config.Settings,
+            WebUI = config.WebUI,
+            ArrInstances = config.ArrInstances,
+            Trackers = config.Trackers,
+            TorrentClients = clients
+        };
+    }
+
+    private static Dictionary<string, TorrentClientInstanceConfig> NormalizeClients(Dictionary<string, TorrentClientInstanceConfig> clients)
+    {
+        Dictionary<string, TorrentClientInstanceConfig>? normalized = null;
+        foreach (var (id, client) in clients)
+        {
+            var config = client.Maintenance;
+            Dictionary<string, MaintenanceOperationPolicy>? policies = null;
+            foreach (var operation in Enum.GetValues<MaintenanceOperation>())
+            {
+                var existing = MaintenancePolicies.Get(config, operation);
+                if (existing?.Enabled.HasValue == true) continue;
+                policies ??= new(config.Operations, config.Operations.Comparer);
+                policies[operation.ToString()] = ExplicitPolicy(config, operation);
+            }
+            if (policies == null && !config.HasLegacyEnablement) continue;
+            normalized ??= new(clients, clients.Comparer);
+            normalized[id] = client.WithMaintenance(config.WithOperations(policies ?? config.Operations));
+        }
+        return normalized ?? clients;
+    }
+
+    private static MaintenanceOperationPolicy ExplicitPolicy(MaintenanceConfig config, MaintenanceOperation operation)
+    {
+        var existing = MaintenancePolicies.Get(config, operation);
+        var policy = existing ?? new()
+        {
+            Schedule = operation == MaintenanceOperation.ErrorRecovery ? MaintenancePolicies.SuggestedSchedule(operation) : ""
+        };
+        return policy.WithEnabled(MaintenanceRequirements.PolicyEnabled(operation, config));
+    }
+
     private static bool ConvertAndSimplifyModes(TomlTable client)
     {
         var changed = ConvertClient(client);
-        if (client.TryGetValue("Maintenance", out var value) && value is TomlTable maintenance
-            && maintenance.TryGetValue("Operations", out var operations) && operations is TomlTable policies)
+        if (client.TryGetValue("Maintenance", out var value) && value is TomlTable maintenance)
+        {
+            changed |= maintenance.Remove("SharePolicies");
+            changed |= maintenance.Remove("Notifications");
+            var policies = Table(maintenance, "Operations");
             foreach (var policy in policies.Values.OfType<TomlTable>())
                 if (policy.TryGetValue("ExecutionMode", out var mode) && mode is string text && text == "session")
                 {
                     policy["ExecutionMode"] = "manual";
                     changed = true;
                 }
+
+            // Persist each existing fallback's effective policy before dropping legacy input from normal operation.
+            var model = TomlSerializer.Deserialize<MaintenanceConfig>(TomlSerializer.Serialize(maintenance)) ?? new();
+            foreach (var operation in Enum.GetValues<MaintenanceOperation>())
+            {
+                var name = operation.ToString();
+                var hadPolicy = policies.ContainsKey(name);
+                var policy = Table(policies, name);
+                if (policy.ContainsKey("Enabled")) continue;
+                var explicitPolicy = ExplicitPolicy(model, operation);
+                policy["Enabled"] = explicitPolicy.Enabled!.Value;
+                if (!hadPolicy && operation == MaintenanceOperation.ErrorRecovery)
+                    policy["Schedule"] = explicitPolicy.Schedule;
+                changed = true;
+            }
+
+            foreach (var section in new[] { "Orphans", "Hardlinks", "Unregistered", "Repair", "AutomaticManagement", "ErrorRecovery" })
+                if (maintenance.TryGetValue(section, out var settings) && settings is TomlTable feature)
+                    changed |= feature.Remove("Enabled");
+        }
         return changed;
     }
 

@@ -40,7 +40,7 @@ public static partial class DiagnosticText
         return "No verified lower-level network diagnosis is available.";
     }
 
-    [GeneratedRegex(@"https?://[^\s\""'<>]+", RegexOptions.IgnoreCase | RegexOptions.NonBacktracking)]
+    [GeneratedRegex(@"(?:https?|udp)://[^\s\""'<>]+", RegexOptions.IgnoreCase | RegexOptions.NonBacktracking)]
     private static partial Regex Url();
     [GeneratedRegex(@"\b(password|passwd|token|apikey|api_key|passkey|authorization|cookie|secret)[\""']?\s*[=:]\s*(?:\""[^\""\r\n]*\""|'[^'\r\n]*'|[^\s;,]+)(?:\s+[^\s;,]+)?", RegexOptions.IgnoreCase | RegexOptions.NonBacktracking)]
     private static partial Regex Secret();

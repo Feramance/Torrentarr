@@ -44,3 +44,39 @@ it("offers independent destinations and identifies Arr-managed categories", asyn
     { Client: "local", Category: "parked" },
   ]);
 });
+
+it("edits only the exact destination when Unicode client IDs have the same JS lowercase", async () => {
+  const first = "qBit-İ";
+  const second = "qBit-i\u0307";
+  vi.mocked(getFailedTorrentDestinations).mockResolvedValue(
+    [first, second].map((client) => ({
+      client,
+      available: true,
+      categories: ["old", "new"].map((name) => ({
+        name,
+        arrOwner: null,
+        unavailableReason: null,
+      })),
+    })),
+  );
+  const onChange = vi.fn();
+  render(
+    <FailedTorrentDestinations
+      category="movies"
+      value={[{ Client: first, Category: "old" }]}
+      onChange={onChange}
+    />,
+  );
+  await userEvent.click(await screen.findByText(`${second} → No destination`));
+  fireEvent.change(
+    screen.getByRole("combobox", {
+      name: `Destination on ${second}`,
+      exact: true,
+    }),
+    { target: { value: "new" } },
+  );
+  expect(onChange).toHaveBeenCalledWith([
+    { Client: first, Category: "old" },
+    { Client: second, Category: "new" },
+  ]);
+});

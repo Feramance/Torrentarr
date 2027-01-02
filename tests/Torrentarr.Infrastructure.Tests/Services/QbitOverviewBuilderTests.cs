@@ -9,8 +9,71 @@ using Xunit;
 
 namespace Torrentarr.Infrastructure.Tests.Services;
 
-public class QbitOverviewBuilderTests
+public class QbitOverviewBuilderTests : IDisposable
 {
+    private readonly StatisticsSnapshotFixture _fixture = new();
+    public void Dispose() => _fixture.Dispose();
+
+    [Fact]
+    public async Task CaseDistinctNativeCategoriesHaveSeparateCountsOwnersAndPages()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["one"] = new() { Host = "fixture", ManagedCategories = [" movies ", "movies"] };
+        config.ArrInstances["Radarr"] = new() { Category = "Movies" };
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Hash = "upper", Name = "upper", Category = "Movies", Size = 10 },
+                new() { Hash = "lower", Name = "lower", Category = "movies", Size = 20 },
+                new() { Hash = "unmanaged", Name = "unmanaged", Category = " movies ", Size = 100 }]);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("one")).Returns(client.Object);
+        var snapshots = _fixture.Snapshots;
+        var overview = JObject.FromObject(await QbitOverviewBuilder.BuildAsync(config, registry.Object, "ONE", snapshots: snapshots));
+        var categories = (JArray)overview["categories"]!;
+        categories.Count.Should().Be(2);
+        overview["summaries"]!.Single()["torrentCount"]!.Value<int>().Should().Be(2);
+        foreach (var (category, owner, hash, size) in new[]
+        {
+            ("Movies", "arr", "upper", 10L), ("movies", "qbit", "lower", 20L)
+        })
+        {
+            var row = categories.Single(c => c["category"]!.Value<string>() == category);
+            row["torrentCount"]!.Value<int>().Should().Be(1);
+            row["managedBy"]!.Value<string>().Should().Be(owner);
+            ((string?)row["arrName"]).Should().Be(owner == "arr" ? "Radarr" : null);
+            row["totalSize"]!.Value<long>().Should().Be(size);
+            row["torrents"]!.Single()["hash"]!.Value<string>().Should().Be(hash);
+            var page = JObject.FromObject((await QbitOverviewBuilder.BuildTorrentPageAsync(config, registry.Object,
+                snapshots, "ONE", category, 0, 25, null, CancellationToken.None))!);
+            page["total"]!.Value<int>().Should().Be(1);
+            page["torrents"]!.Single()["hash"]!.Value<string>().Should().Be(hash);
+        }
+        var apiCategories = JArray.FromObject(await TorrentClientApiBuilder.CategoriesAsync(config, registry.Object));
+        apiCategories.Count.Should().Be(2);
+        apiCategories.Single(c => c["category"]!.Value<string>() == "Movies")["managedBy"]!.Value<string>().Should().Be("arr");
+        apiCategories.Single(c => c["category"]!.Value<string>() == "movies")["managedBy"]!.Value<string>().Should().Be("qbit");
+        apiCategories.Select(c => c["torrentCount"]!.Value<int>()).Should().OnlyContain(count => count == 1);
+    }
+
+    [Theory]
+    [InlineData(60, 60)]
+    [InlineData(-1, -1)]
+    public async Task OverviewAndCategorySummariesExcludeUnknownNativeSeedTime(long otherTime, double expected)
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["one"] = new() { Host = "fixture", ManagedCategories = ["movies"] };
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Hash = "unknown", Category = "movies", SeedingTime = -1, State = "uploading" },
+                new() { Hash = "known", Category = "movies", SeedingTime = otherTime, State = "uploading" }]);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("one")).Returns(client.Object);
+        var overview = JObject.FromObject(await QbitOverviewBuilder.BuildAsync(config, registry.Object, null));
+        overview["categories"]!.Single()["avgSeedingTime"]!.Value<double>().Should().Be(expected);
+        var rows = JArray.FromObject(await TorrentClientApiBuilder.CategoriesAsync(config, registry.Object));
+        rows.Single()["avgSeedingTime"]!.Value<double>().Should().Be(expected);
+    }
+
     [Theory]
     [InlineData(true, false, 2)]
     [InlineData(false, true, 1)]
@@ -52,7 +115,7 @@ public class QbitOverviewBuilderTests
         summary["stopped"]!.Value<int>().Should().Be(50);
     }
     [Fact]
-    public async Task Overview_DisconnectedClientRetainsLastInventoryWithError()
+    public async Task Overview_DisconnectedClientReportsUnknownInsteadOfRetainingNativeInventory()
     {
         var config = new TorrentarrConfig();
         config.TorrentClients["one"] = new() { Host = "fixture", ManagedCategories = ["movies"] };
@@ -61,11 +124,12 @@ public class QbitOverviewBuilderTests
             .ReturnsAsync([new() { Hash = "hash", Category = "movies", Size = 10, State = "seeding" }]);
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("one")).Returns(client.Object);
-        var snapshots = new TorrentStatisticsSnapshots();
+        var snapshots = _fixture.Snapshots;
         await QbitOverviewBuilder.BuildAsync(config, registry.Object, null, snapshots: snapshots);
         registry.Setup(r => r.GetClient("one")).Returns((ITorrentClient?)null);
         var result = JObject.FromObject(await QbitOverviewBuilder.BuildAsync(config, registry.Object, null, snapshots: snapshots));
-        result["summaries"]!.Single()["torrentCount"]!.Value<int>().Should().Be(1);
+        result["summaries"]!.Should().BeEmpty();
+        result["observations"]!["one"]!["ObservedAt"]!.Type.Should().Be(JTokenType.Null);
         result["observations"]!["one"]!["Error"]!.Value<string>().Should().Be("Client is disconnected.");
     }
 

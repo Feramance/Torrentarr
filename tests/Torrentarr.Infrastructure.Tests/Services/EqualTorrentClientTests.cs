@@ -8,6 +8,7 @@ using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
 
@@ -51,6 +52,7 @@ public class EqualTorrentClientTests
         client.Setup(c => c.AddTrackersAsync(It.IsAny<string>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         client.Setup(c => c.SetSuperSeedingAsync(It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(torrents.ToList());
+        client.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((string hash, CancellationToken _) => torrents.FirstOrDefault(t => t.Hash == hash));
         return client;
     }
 
@@ -75,10 +77,10 @@ public class EqualTorrentClientTests
     [InlineData("super-seed-rejected")]
     public async Task SeedingMaintenanceCollectsFailuresWithoutSkippingIndependentWork(string failure)
     {
-        var bad = new TorrentInfo { Hash = "bad", Category = "movies", Progress = 1 };
-        var after = new TorrentInfo { Hash = "after", Category = "movies", Progress = 1 };
+        var bad = new TorrentInfo { Hash = "bad", Category = "movies", Progress = 1, AddedOn = 1 };
+        var after = new TorrentInfo { Hash = "after", Category = "movies", Progress = 1, AddedOn = 1 };
         var first = Client("one", bad, after);
-        var healthy = Client("two", new TorrentInfo { Hash = "healthy", Category = "movies", Progress = 1 });
+        var healthy = Client("two", new TorrentInfo { Hash = "healthy", Category = "movies", Progress = 1, AddedOn = 1 });
         if (failure == "inventory") first.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException());
         if (failure == "tag-exception") first.Setup(c => c.AddTagsAsync(It.Is<List<string>>(h => h.Contains("bad")), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException());
         if (failure == "tag-rejected") first.Setup(c => c.AddTagsAsync(It.Is<List<string>>(h => h.Contains("bad")), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(false);
@@ -96,8 +98,8 @@ public class EqualTorrentClientTests
         if (failure == "super-seed-rejected") first.Setup(c => c.SetSuperSeedingAsync("bad", true, It.IsAny<CancellationToken>())).ReturnsAsync(false);
         var registry = Registry(("one", first), ("two", healthy));
         var config = new TorrentarrConfig();
-        config.TorrentClients["one"] = new() { Host = "fixture", Trackers = [new() { Uri = "https://tracker.example/announce", AddTags = ["tracker-tag"], AddTrackerIfMissing = failure == "tracker-add-rejected", SuperSeedMode = failure == "super-seed-rejected" ? true : null }] };
-        config.TorrentClients["two"] = new() { Host = "fixture" };
+        config.TorrentClients["one"] = new() { ManagedCategories = ["movies"], Host = "fixture", Trackers = [new() { Uri = "https://tracker.example/announce", AddTags = ["tracker-tag"], AddTrackerIfMissing = failure == "tracker-add-rejected", SuperSeedMode = failure == "super-seed-rejected" ? true : null }] };
+        config.TorrentClients["two"] = new() { ManagedCategories = ["movies"], Host = "fixture" };
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         var seeding = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
         await FluentActions.Awaiting(() => seeding.UpdateSeedingTagsAsync("movies")).Should().ThrowAsync<AggregateException>();
@@ -138,7 +140,17 @@ public class EqualTorrentClientTests
         var first = Client(id, new TorrentInfo { Hash = "abc", Category = "movies/4k", Ratio = 4, State = "uploading", Size = 10 });
         var second = Client("other", new TorrentInfo { Hash = "abc", Category = "movies", Ratio = 5, State = "uploading", Size = 20 });
         var registry = Registry((id, first), ("other", second));
-        var status = JsonSerializer.SerializeToElement(await TorrentClientApiBuilder.StatusAsync(config, registry.Object));
+        var factory = new Mock<ITorrentClientFactory>();
+        factory.SetupGet(f => f.Type).Returns("qbittorrent");
+        factory.Setup(f => f.Create(It.IsAny<string>(), It.IsAny<TorrentClientInstanceConfig>()))
+            .Returns((string name, TorrentClientInstanceConfig _) => name == id ? first.Object : second.Object);
+        first.Setup(c => c.LoginAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        second.Setup(c => c.LoginAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        using var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance, [factory.Object], config);
+        (await manager.EnsureAllConnectedAsync(config.GetAllTorrentClients())).Should().Be(2);
+        var status = JsonSerializer.SerializeToElement(TorrentClientApiBuilder.Status(config, manager));
+        first.Verify(c => c.GetVersionAsync(It.IsAny<CancellationToken>()), Times.Once);
+        second.Verify(c => c.GetVersionAsync(It.IsAny<CancellationToken>()), Times.Once);
         status.GetProperty(id).GetProperty("version").GetString().Should().Be(id + "-version");
         status.GetProperty("other").GetProperty("port").GetInt32().Should().Be(9090);
         status.GetProperty("disabled").GetProperty("alive").GetBoolean().Should().BeFalse();
@@ -176,7 +188,7 @@ public class EqualTorrentClientTests
         // Empty healthy inventory isolates the collection failure boundary from lifecycle processing.
         healthy.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new DatabaseRestartCoordinator(), seedingService: processorSeeding.Object);
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), seedingService: processorSeeding.Object);
         await processor.ProcessTorrentsAsync("movies");
         processorSeeding.Verify(s => s.UpdateSeedingTagsAsync("movies", It.IsAny<CancellationToken>()), Times.Once);
     }
@@ -186,16 +198,16 @@ public class EqualTorrentClientTests
     [InlineData(false)]
     public async Task SeedingTags_UseOwningClientWhenOtherClientFailsOrHasSameHash(bool offline)
     {
-        var first = Client("one", new TorrentInfo { Hash = "abc", Category = "movies", Progress = 1 });
-        var second = Client("two", new TorrentInfo { Hash = "abc", Category = "movies", Progress = 1 });
+        var first = Client("one", new TorrentInfo { Hash = "abc", Category = "movies", Progress = 1, AddedOn = 1 });
+        var second = Client("two", new TorrentInfo { Hash = "abc", Category = "movies", Progress = 1, AddedOn = 1 });
         if (offline)
             second.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
                 .ThrowsAsync(new HttpRequestException());
         var registry = Registry(("two", second), ("one", first));
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         var config = new TorrentarrConfig();
-        config.TorrentClients["one"] = new() { Host = "fixture" };
-        config.TorrentClients["two"] = new() { Host = "fixture" };
+        config.TorrentClients["one"] = new() { ManagedCategories = ["movies"], Host = "fixture" };
+        config.TorrentClients["two"] = new() { ManagedCategories = ["movies"], Host = "fixture" };
         var seeding = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
         if (offline) await FluentActions.Awaiting(() => seeding.UpdateSeedingTagsAsync("movies")).Should().ThrowAsync<AggregateException>();
         else await seeding.UpdateSeedingTagsAsync("movies");
@@ -214,12 +226,12 @@ public class EqualTorrentClientTests
         var client = Client("named");
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent with { Tags = tagless });
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(() => [new TorrentInfo { Hash = "abc", Category = "movies", Progress = 1 }]);
+            .ReturnsAsync(() => [new TorrentInfo { Hash = "abc", Category = "movies", Progress = 1, AddedOn = 1 }]);
         client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
         var registry = Registry(("named", client));
         var config = new TorrentarrConfig();
         config.Settings.Tagless = tagless;
-        config.TorrentClients["named"] = new() { Host = "fixture" };
+        config.TorrentClients["named"] = new() { ManagedCategories = ["movies"], Host = "fixture" };
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync();
         await db.Database.EnsureCreatedAsync();
@@ -244,6 +256,27 @@ public class EqualTorrentClientTests
         first.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
         await FluentActions.Awaiting(() => TorrentClientLookup.FindAsync(registry.Object, "abc", null, NullLogger.Instance, default))
             .Should().ThrowAsync<InvalidOperationException>().WithMessage("*specify an instance*");
+    }
+
+    [Fact]
+    public async Task NamedLookupDistinguishesFailedReadFromVerifiedAbsenceAndRetirement()
+    {
+        var first = Client("one");
+        var second = Client("two", new TorrentInfo { Hash = "abc" });
+        var registry = Registry(("one", first), ("two", second));
+        (await TorrentClientLookup.FindAsync(registry.Object, "abc", "one", NullLogger.Instance, default)).Should().BeNull();
+        var error = new HttpRequestException("fixture unavailable", null, System.Net.HttpStatusCode.ServiceUnavailable);
+        first.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ThrowsAsync(error);
+        (await FluentActions.Awaiting(() => TorrentClientLookup.FindAsync(registry.Object, "abc", "one", NullLogger.Instance, default))
+            .Should().ThrowAsync<HttpRequestException>()).Which.Should().BeSameAs(error);
+        await FluentActions.Awaiting(() => TorrentClientLookup.FindAsync(registry.Object, "abc", "missing", NullLogger.Instance, default))
+            .Should().ThrowAsync<HttpRequestException>();
+        first.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new RetiredTorrentClientException());
+        var deferred = (await FluentActions.Awaiting(() => TorrentClientLookup.FindObservedAsync(registry.Object, "abc", "one", NullLogger.Instance, default, deferRetired: true))
+            .Should().ThrowAsync<TorrentProcessingDeferredException>()).Which;
+        deferred.RetiredClientIds.Should().Equal("one");
+        second.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]

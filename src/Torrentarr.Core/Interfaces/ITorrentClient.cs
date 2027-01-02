@@ -39,10 +39,14 @@ public interface ITorrentClient
     Task<List<TorrentTracker>> GetTorrentTrackersAsync(string hash, CancellationToken ct = default);
     Task<TorrentPropertiesRecord?> GetTorrentPropertiesAsync(string hash, CancellationToken ct = default);
     Task<List<TorrentFileRecord>> GetTorrentFilesAsync(string hash, CancellationToken ct = default);
+    Task<TorrentPieceEvidence?> GetTorrentPieceEvidenceAsync(string hash, CancellationToken ct = default) => Task.FromResult<TorrentPieceEvidence?>(null);
     Task<bool> ReannounceTorrentsAsync(List<string> hashes, CancellationToken ct = default) => Task.FromResult(false);
     Task<bool> RecheckTorrentsAsync(List<string> hashes, CancellationToken ct = default);
     Task<bool> SetShareLimitsAsync(string hash, double ratioLimit, long seedingTimeLimit, CancellationToken ct = default);
     Task<bool> SetShareLimitsAsync(string hash, double ratioLimit, long seedingTimeLimit, long inactiveSeedingTimeLimit, CancellationToken ct = default) => Task.FromResult(false);
+    // Adapters must bind the mutation to a fresh observation of this exact torrent.
+    Task<bool> SetShareLimitsAsync(TorrentInfo expected, double ratioLimit, long seedingTimeLimit, long? inactiveSeedingTimeLimit, CancellationToken ct = default)
+        => Task.FromResult(false);
     Task<bool> SetDownloadLimitAsync(string hash, long limit, CancellationToken ct = default);
     Task<bool> SetUploadLimitAsync(string hash, long limit, CancellationToken ct = default);
     Task<bool> SetSuperSeedingAsync(string hash, bool enabled, CancellationToken ct = default);
@@ -55,9 +59,9 @@ public interface ITorrentClient
     Task<bool> EditCategoryAsync(string name, string savePath, CancellationToken ct = default);
     Task<bool> DeleteCategoryAsync(string name, CancellationToken ct = default);
     Task<TorrentTransferRecord?> GetTransferInfoAsync(CancellationToken ct = default);
+    Task<NativeFileStorageLayout?> GetNativeFileStorageLayoutAsync(CancellationToken ct = default) => Task.FromResult<NativeFileStorageLayout?>(null);
     Task<NativeShareLimits?> GetGlobalShareLimitsAsync(CancellationToken ct = default) => Task.FromResult<NativeShareLimits?>(null);
     Task<bool?> GetAlternateSpeedLimitsStateAsync(CancellationToken ct = default) => Task.FromResult<bool?>(null);
-    Task<TorrentClientSnapshot?> GetMainDataAsync(long? revision = null, CancellationToken ct = default);
     Task<IReadOnlyDictionary<string, byte[]>> ExportResumeDataAsync(string hash, CancellationToken ct = default);
 }
 

@@ -13,6 +13,122 @@ public sealed class TrackerScopeTests : IDisposable
     public void Dispose() => Directory.Delete(_directory, recursive: true);
 
     [Fact]
+    public void AlternateTrackerHostsRoundTripAndMatchOnlyConfiguredScope()
+    {
+        var loader = new ConfigurationLoader(ConfigPath);
+        var config = new TorrentarrConfig();
+        config.TorrentClients["seedbox"] = new();
+        config.Trackers = [new() { ClientIds = ["seedbox"], Uri = "tracker.example", Aliases = ["alternate.example"] }];
+        loader.SaveConfig(config);
+        var rule = loader.Load().Trackers.Single();
+        rule.Aliases.Should().Equal("alternate.example");
+        TrackerRules.Matches(rule, "alternate.example").Should().BeTrue();
+        TrackerRules.Matches(rule, "sub.tracker.example").Should().BeTrue();
+        TrackerRules.Matches(rule, "sub.alternate.example").Should().BeFalse();
+        TrackerRules.Matches(rule, "notalternate.example").Should().BeFalse();
+        config.Trackers[0].Aliases = ["tracker.example"];
+        TrackerRules.Validate(config).Should().Contain("Aliases");
+    }
+
+    [Fact]
+    public void AlternateHostsArePersistedAsCanonicalAsciiWithoutChangingPrimaryUri()
+    {
+        var loader = new ConfigurationLoader(ConfigPath);
+        var config = new TorrentarrConfig();
+        config.TorrentClients["seedbox"] = new();
+        config.Trackers = [new() { ClientIds = ["seedbox"], Uri = "https://tracker.example/announce", Aliases = ["faß.example", "[2001:0db8::1]"] }];
+        loader.SaveConfig(config);
+        var loaded = loader.Load().Trackers.Single();
+        loaded.Uri.Should().Be(config.Trackers[0].Uri);
+        loaded.Aliases.Should().Equal("xn--fa-hia.example", "[2001:db8::1]");
+        File.ReadAllText(ConfigPath).Should().NotContain("faß.example");
+        File.WriteAllText(ConfigPath, File.ReadAllText(ConfigPath).Replace("xn--fa-hia.example", "faß.example"));
+        loader.Load().Trackers.Single().Aliases.Should().Contain("xn--fa-hia.example");
+        File.ReadAllText(ConfigPath).Should().NotContain("faß.example");
+    }
+
+    [Theory]
+    [InlineData("bücher.example", "xn--bcher-kva.example")]
+    [InlineData("faß.example", "xn--fa-hia.example")]
+    [InlineData("ＦＯＯ.example", "foo.example")]
+    [InlineData("例え。テスト", "xn--r8jz45g.xn--zckzah")]
+    [InlineData("[2001:0db8::1]", "2001:db8::1")]
+    [InlineData("[::ffff:192.0.2.1]", "::ffff:192.0.2.1")]
+    [InlineData("127.1", "127.0.0.1")]
+    [InlineData("ΟΣ.example", "xn--0xai.example")]
+    [InlineData("Ος.example", "xn--0xag.example")]
+    [InlineData("foo｡example", "foo.example")]
+    [InlineData("[fe80::1%25ETH0]", "fe80::1%25eth0")]
+    public void AlternateHostNormalizationMatchesRecoveryScript(string raw, string canonical)
+    {
+        TrackerRules.Host(raw).Should().Be(canonical);
+        TrackerRules.Matches(new() { Uri = "tracker.example", Aliases = [raw] }, canonical).Should().BeTrue();
+        TrackerRules.Matches(new() { Uri = "tracker.example", Aliases = [raw] }, "sub." + canonical).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("media")]
+    [InlineData("MEDIA")]
+    public void CompetingArrOwnersRejectConfigBeforePersistingMigration(string otherCategory)
+    {
+        var original = $"""
+            [Settings]
+            ConfigVersion = '5.14.5'
+            [Radarr-One]
+            Category = 'media'
+            [Sonarr-Two]
+            Category = '{otherCategory}'
+            """;
+        File.WriteAllText(ConfigPath, original);
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Radarr-One"] = new() { Category = "media" };
+        config.ArrInstances["Sonarr-Two"] = new() { Category = otherCategory };
+        ConfigValidationHelper.ValidateArrCategoryPaths(config).Ok.Should().BeFalse();
+        CategoryRoutingHelper.FindArrForProcessingCategory(config, " / media / ").Should().BeNull();
+        CategoryRoutingHelper.MatchesArrProcessingRoute(config, config.ArrInstances["Radarr-One"],
+            new TorrentInfo { Category = "media" }).Should().BeFalse();
+        var loader = new ConfigurationLoader(ConfigPath);
+        var load = () => loader.Load();
+        load.Should().Throw<InvalidDataException>().WithMessage("*same Arr category*");
+        File.ReadAllText(ConfigPath).Should().Be(original);
+        File.Exists(ConfigPath + ".bak").Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("qBit.Trackers")]
+    [InlineData("TorrentClient.seedbox.Trackers")]
+    [InlineData("Sonarr-TV.Torrent.Trackers")]
+    public void MigrationPreservesInterleavedLegacyTrackerRules(string trackerTable)
+    {
+        var original = $$"""
+            [Settings]
+            ConfigVersion = '5.14.5'
+            [qBit]
+            Host = 'fixture'
+            [TorrentClient.seedbox]
+            Host = 'fixture'
+            [Sonarr-TV]
+            Category = 'tv'
+            [[{{trackerTable}}]]
+            Name = 'First'
+            URI = 'https://first.example'
+            [{{trackerTable}}.Protection]
+            CompletionMode = 'time'
+            MinimumSeedHours = 36
+            [WebUI]
+            AuthDisabled = false
+            [[{{trackerTable}}]]
+            Name = 'Second'
+            URI = 'https://second.example'
+            """;
+        File.WriteAllText(ConfigPath, original);
+        var config = new ConfigurationLoader(ConfigPath).Load();
+        config.Trackers.Select(rule => rule.Name).Should().Equal("First", "Second");
+        config.Trackers[0].Protection!.MinimumSeedHours.Should().Be(36);
+        File.ReadAllText(ConfigPath + ".bak").Should().Be(original);
+    }
+
+    [Fact]
     public void SavePreservesOmittedAndExplicitRemovalAndMessageSettings()
     {
         var loader = new ConfigurationLoader(ConfigPath);
@@ -38,6 +154,56 @@ public sealed class TrackerScopeTests : IDisposable
         loaded.Settings.TrackerRules.Should().BeEquivalentTo(config.Settings.TrackerRules);
     }
 
+    [Theory]
+    [InlineData("onlyencodes", true, "time", 48, true)]
+    [InlineData("onlyencodes", false, "time", 48, true)]
+    [InlineData("torrentleech-power", true, "or", 192, false)]
+    [InlineData("torrentleech-power", false, "or", 192, false)]
+    public void LegacyPresetsBecomeExplicitAndBackUpTheOriginal(string preset, bool scoped,
+        string mode, double hours, bool activeGrace)
+    {
+        var version = ConfigurationLoader.ExpectedConfigVersion;
+        var section = scoped ? "[[Trackers]]\nClientIds = ['qBit']" : "[[qBit.Trackers]]";
+        var original = $"[Settings]\nConfigVersion = '{version}'\n[qBit]\nHost = 'localhost'\n{section}\nURI = 'tracker.example'\nProtection = {{ Policy = '{preset}', MinimumSeedHours = 36.0, AllowClientRatioClearance = true, AccountingGraceMinutes = 75, FulfillmentHours = 200.0 }}\n";
+        File.WriteAllText(ConfigPath, original);
+        var loader = new ConfigurationLoader(ConfigPath);
+
+        var readOnly = TrackerRules.All(loader.Load(persistMigrations: false)).Single().Protection!.Resolve();
+        readOnly.CompletionMode.Should().Be(mode);
+        File.ReadAllText(ConfigPath).Should().Be(original);
+        File.Exists(ConfigPath + ".bak").Should().BeFalse();
+
+        var migrated = loader.Load().Trackers.Single();
+        migrated.ClientIds.Should().Equal("qBit");
+        var policy = migrated.Protection!.Resolve();
+        policy.Policy.Should().Be("custom");
+        policy.CompletionMode.Should().Be(mode);
+        policy.MinimumSeedHours.Should().Be(hours);
+        policy.DownloadThresholdPercent.Should().Be(10);
+        policy.FulfillmentHours.Should().Be(200);
+        policy.AccountingGraceMinutes.Should().Be(75);
+        policy.RequireActiveSeedingDuringGrace.Should().Be(activeGrace);
+        policy.AllowClientRatioClearance.Should().Be(!activeGrace);
+        File.ReadAllText(ConfigPath + ".bak").Should().Be(original);
+
+        var persisted = File.ReadAllText(ConfigPath);
+        persisted.Should().NotContain(preset);
+        TrackerRules.All(loader.Load()).Single().Protection!.Resolve().Should().Be(policy);
+        File.ReadAllText(ConfigPath).Should().Be(persisted);
+        File.ReadAllText(ConfigPath + ".bak").Should().Be(original);
+    }
+
+    [Fact]
+    public void UnknownProtectionPolicyStillFailsWithoutRewritingConfig()
+    {
+        var original = $"[Settings]\nConfigVersion = '{ConfigurationLoader.ExpectedConfigVersion}'\n[qBit]\nHost = 'localhost'\n[[Trackers]]\nClientIds = ['qBit']\nURI = 'tracker.example'\nProtection = {{ Policy = 'unrecognized' }}\n";
+        File.WriteAllText(ConfigPath, original);
+        var activate = () => new ConfigurationLoader(ConfigPath).Load();
+        activate.Should().Throw<Exception>().WithMessage("*presets are no longer supported*");
+        File.ReadAllText(ConfigPath).Should().Be(original);
+        File.Exists(ConfigPath + ".bak").Should().BeFalse();
+    }
+
     [Fact]
     public void MixedConfigPreservesRulesAndScopesThroughMigrationAndSave()
     {
@@ -56,10 +222,6 @@ public sealed class TrackerScopeTests : IDisposable
             ClientIds = ['qBit', 'seedbox']
             URI = 'https://tracker.example'
             Priority = 1
-            [[Trackers]]
-            ArrInstances = ['Sonarr-TV', 'Radarr-Movies']
-            URI = 'https://other.example'
-            Priority = 6
             [[qBit.Trackers]]
             URI = 'https://tracker.example'
             Priority = 2
@@ -69,11 +231,15 @@ public sealed class TrackerScopeTests : IDisposable
             [[TorrentClient.seedbox.Trackers]]
             URI = 'https://tracker.example'
             Priority = 4
+            [["Tr\u0061ckers"]]
+            ArrInstances = ['Sonarr-TV', 'Radarr-Movies']
+            URI = 'https://other.example'
+            Priority = 6
             [[Sonarr-TV.Torrent.Trackers]]
             URI = 'https://tracker.example'
             Priority = 5
             [Sonarr-TV.Torrent.Trackers.Protection]
-            Policy = 'onlyencodes'
+            CompletionMode = 'time'
             AdditionalSeedHours = 8
             """;
         File.WriteAllText(ConfigPath, original);
@@ -214,8 +380,8 @@ public sealed class TrackerScopeTests : IDisposable
 
         var loader = new ConfigurationLoader(ConfigPath);
         var config = loader.LoadOrCreate().Config;
-        config.QBitInstances["qBit"].CategorySeeding.StalledDelay.Should().Be(0);
-        config.QBitInstances["qBit"].TorrentScanIntervalSeconds.Should().Be(30);
+        config.TorrentClients["qBit"].CategorySeeding.StalledDelay.Should().Be(0);
+        config.TorrentClients["qBit"].TorrentScanIntervalSeconds.Should().Be(30);
         config.Trackers.Single().Protection!.CompletionMode.Should().Be("or");
         ConfigurationLoader.ValidateConfigVersion(config).Message.Should().BeNull();
 
@@ -246,7 +412,7 @@ public sealed class TrackerScopeTests : IDisposable
             URI = 'explicit.example.test'
             HitAndRunMode = 'or'
             [Trackers.Protection]
-            Policy = 'onlyencodes'
+            CompletionMode = 'time'
             """;
         File.WriteAllText(ConfigPath, original);
         var loader = new ConfigurationLoader(ConfigPath);
@@ -257,7 +423,7 @@ public sealed class TrackerScopeTests : IDisposable
         rule.Protection.MinimumSeedHours.Should().Be(48);
         rule.Protection.DownloadThresholdPercent.Should().Be(20);
         if (mode == "disabled") rule.Protection.Enabled.Should().BeFalse();
-        config.Trackers[1].Protection!.Resolve().Should().BeEquivalentTo(new TrackerProtectionConfig { Policy = "onlyencodes" });
+        config.Trackers[1].Protection!.Resolve().Should().BeEquivalentTo(new TrackerProtectionConfig { CompletionMode = "time" });
 
         var migrated = File.ReadAllText(ConfigPath);
         loader.Load().Trackers.Should().BeEquivalentTo(config.Trackers);

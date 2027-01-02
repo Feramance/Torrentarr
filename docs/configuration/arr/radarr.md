@@ -41,10 +41,11 @@ RssSyncTimer = 1
 RefreshDownloadsTimer = 1
 
 # Error messages to automatically blacklist
+ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "Not an upgrade for existing movie file(s)",
-  "Not a preferred word upgrade for existing movie file(s)",
-  "Unable to determine if file is a sample"
+  "arr-rule:movie-quality",
+  "arr-rule:custom-format-upgrade",
+  "arr-rule:sample-indeterminate"
 ]
 ```
 
@@ -179,10 +180,11 @@ Tells Radarr to update its download queue, ensuring it stays in sync with qBitto
 ### Arr Error Codes to Blacklist
 
 ```toml
+ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "Not an upgrade for existing movie file(s)",
-  "Not a preferred word upgrade for existing movie file(s)",
-  "Unable to determine if file is a sample"
+  "arr-rule:movie-quality",
+  "arr-rule:custom-format-upgrade",
+  "arr-rule:sample-indeterminate"
 ]
 ```
 
@@ -195,10 +197,12 @@ When Radarr encounters these error messages during import, Torrentarr will:
 
 **Common error codes to add:**
 
-- `"Not an upgrade for existing movie file(s)"` – Prevents re-downloading lower quality
-- `"Unable to determine if file is a sample"` – Blocks sample/fake files
-- `"Not a preferred word upgrade for existing movie file(s)"` – Enforces preferred words
+- `"arr-rule:movie-quality"` – Prevents re-downloading lower quality
+- `"arr-rule:sample-indeterminate"` – Blocks sample/fake files
+- `"arr-rule:custom-format-upgrade"` – Rejects imports that are not a custom-format upgrade
 - `"This file is a Proper and ReEncodes are not configured as preferred"` – Blocks re-encodes
+
+Select messages using the checkbox dropdown. See [Arr rejection rules](blocklist-rules.md) for rule IDs, supported wording, exact legacy matching and safety checks.
 
 **Disable error handling:**
 
@@ -228,7 +232,7 @@ SearchLimit = 5
 # Order searches by movie release year
 SearchByYear = true
 
-# Reverse search order (true = oldest first, false = newest first)
+# Search year order (false = oldest first, true = newest first)
 SearchInReverse = false
 
 # Delay between searches in seconds
@@ -371,7 +375,7 @@ ApprovedOnly = true
 ```
 
 !!! warning "Overseerr vs. Ombi"
-    If both `SearchOverseerrRequests` and `SearchOmbiRequests` are enabled, **Ombi will be ignored**. Choose one or the other.
+    When both `SearchOverseerrRequests` and `SearchOmbiRequests` are enabled, Torrentarr combines the verified requests from both providers.
 
 ---
 
@@ -475,9 +479,10 @@ ReSearch = true
 ImportMode = "Auto"
 RssSyncTimer = 1
 RefreshDownloadsTimer = 1
+ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "Not an upgrade for existing movie file(s)",
-  "Unable to determine if file is a sample"
+  "arr-rule:movie-quality",
+  "arr-rule:sample-indeterminate"
 ]
 
 [Radarr-Movies.Search]
@@ -542,7 +547,8 @@ ReSearch = true
 ImportMode = "Copy"  # Copy mode to preserve seeding
 RssSyncTimer = 5
 RefreshDownloadsTimer = 5
-ArrErrorCodesToBlocklist = ["Not an upgrade for existing movie file(s)"]
+ArrBlocklistSelectionsVersion = 1
+ArrErrorCodesToBlocklist = ["arr-rule:movie-quality"]
 
 [Radarr-4K.Search]
 SearchMissing = true
@@ -578,7 +584,7 @@ RemoveTorrent = 4  # Remove only when both ratio AND time met
 2. ✅ Check `Managed = true` in config
 3. ✅ Ensure Radarr's qBittorrent download client is tagging torrents
 4. ✅ Enable debug logging: `ConsoleLevel = "DEBUG"` in `[Settings]`
-5. ✅ Check category-specific log: `~/logs/Radarr-Movies.log`
+5. ✅ Check category-specific log: `logs/worker-Radarr-Movies-YYYYMMDD.log`
 
 ---
 

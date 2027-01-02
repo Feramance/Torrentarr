@@ -17,6 +17,83 @@ public sealed class StorageMigrationTests : IDisposable
     }
 
     [Theory]
+    [InlineData("TORRENTARR_SETTINGS_", "COMPLETED_DOWNLOAD_FOLDER")]
+    [InlineData("QBITRR_SETTINGS_", "COMPLETED_DOWNLOAD_FOLDER")]
+    [InlineData("TORRENTARR_SETTINGS_", "FREE_SPACE")]
+    [InlineData("QBITRR_SETTINGS_", "FREE_SPACE")]
+    [InlineData("TORRENTARR_SETTINGS_", "FREE_SPACE_FOLDER")]
+    [InlineData("QBITRR_SETTINGS_", "FREE_SPACE_FOLDER")]
+    [InlineData("TORRENTARR_SETTINGS_", "AUTO_PAUSE_RESUME")]
+    [InlineData("QBITRR_SETTINGS_", "AUTO_PAUSE_RESUME")]
+    public void ActiveLegacyStorageEnvironmentCannotPersistTemporaryMonitorOrPathState(string prefix, string suffix)
+    {
+        var root = Path.GetTempPath().Replace('\\', '/').TrimEnd('/');
+        var primary = "TORRENTARR_SETTINGS_" + suffix;
+        var alias = "QBITRR_SETTINGS_" + suffix;
+        var priorPrimary = Environment.GetEnvironmentVariable(primary);
+        var priorAlias = Environment.GetEnvironmentVariable(alias);
+        try
+        {
+            Environment.SetEnvironmentVariable(primary, null);
+            Environment.SetEnvironmentVariable(alias, null);
+            Load($$"""
+                [Settings]
+                ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+                [TorrentClient.qBit]
+                Host = "file.example"
+                AutoResume = true
+                DownloadPath = "/remote/file"
+                FreeSpace = [{ Path = '{{root}}/file', Enabled = true, Limit = "10G" }]
+                [[TorrentClient.qBit.Maintenance.PathMappings]]
+                ClientPath = "/remote"
+                LocalPath = '{{root}}'
+                """);
+            var before = File.ReadAllText(_file);
+            var variable = prefix + suffix;
+            var runtimeValue = suffix switch
+            {
+                "AUTO_PAUSE_RESUME" => "false",
+                "FREE_SPACE" => "0",
+                _ => root + "/private-runtime-path"
+            };
+            Environment.SetEnvironmentVariable(variable, runtimeValue);
+            var loader = new ConfigurationLoader(_file);
+            var candidate = loader.Load();
+            File.ReadAllText(_file).Should().Be(before);
+            var effective = candidate.TorrentClients["qBit"];
+            if (suffix == "AUTO_PAUSE_RESUME") effective.AutoResume.Should().BeFalse();
+            if (suffix is "AUTO_PAUSE_RESUME" or "FREE_SPACE") effective.FreeSpace.Single().Enabled.Should().BeFalse();
+            if (suffix is "COMPLETED_DOWNLOAD_FOLDER" or "FREE_SPACE_FOLDER")
+                effective.FreeSpace.Single().Path.Should().Be(root + "/private-runtime-path");
+            candidate.Settings.Logging = false;
+            ConfigValidationHelper.ValidateTorrentClients(candidate).Ok.Should().BeTrue();
+            ConfigurationLoader.LegacyStorageEnvironmentSaveError().Should().Contain(variable).And.Contain("DownloadPath, FreeSpace and AutoResume");
+            var rejected = FluentActions.Invoking(() => loader.SaveConfig(candidate)).Should().Throw<InvalidDataException>();
+            rejected.Which.Message.Should().Contain(variable).And.NotContain("private-runtime-path");
+            File.ReadAllText(_file).Should().Be(before);
+            // Startup's token-only persistence is safe while a raw config has runtime storage overrides.
+            loader.PersistGeneratedApiToken("fixture-generated-token").Should().Be("fixture-generated-token");
+            File.ReadAllText(_file).Should().Contain("fixture-generated-token").And.NotContain("private-runtime-path");
+            loader.PersistGeneratedApiToken("second-token").Should().Be("fixture-generated-token");
+
+            Environment.SetEnvironmentVariable(variable, null);
+            var reloaded = loader.Load();
+            var restored = reloaded.TorrentClients["qBit"];
+            restored.DownloadPath.Should().Be("/remote/file");
+            restored.AutoResume.Should().BeTrue();
+            restored.FreeSpace.Single().Enabled.Should().BeTrue();
+            restored.FreeSpace.Single().Limit.Should().Be("10G");
+            restored.FreeSpace.Single().Path.Should().Be(root + "/file");
+            loader.SaveConfig(reloaded);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(primary, priorPrimary);
+            Environment.SetEnvironmentVariable(alias, priorAlias);
+        }
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void LegacyDurationsSurviveStorageMigrationAndRuntimeOverrides(bool withEnvironment)
@@ -61,7 +138,7 @@ public sealed class StorageMigrationTests : IDisposable
             for (var pass = 0; pass < 2; pass++)
             {
                 var config = loader.Load();
-                var client = config.QBitInstances["qBit"];
+                var client = config.TorrentClients["qBit"];
                 client.CategorySeeding.MaxSeedingTime.Should().Be(1209600);
                 config.Trackers.Should().HaveCount(3).And.OnlyContain(t => t.MaxSeedingTime == 1209600);
                 client.DownloadPath.Should().Be(withEnvironment ? "/remote/runtime" : "/remote/file");
@@ -74,8 +151,8 @@ public sealed class StorageMigrationTests : IDisposable
                 if (migrated != null) persisted.Should().Be(migrated);
                 migrated = persisted;
                 var configTable = TomlSerializer.Deserialize<TomlTable>(persisted)!;
-                var table = (TomlTable)configTable["qBit"];
-                ((TomlTable)table["CategorySeeding"])["MaxSeedingTime"].Should().Be("2w");
+                var table = (TomlTable)((TomlTable)configTable["TorrentClient"])["qBit"];
+                ((TomlTable)table["CategorySeeding"])["MaxSeedingTime"].Should().Be(1209600L);
                 ((TomlTableArray)configTable["Trackers"]).Should().HaveCount(3)
                     .And.OnlyContain(t => (string)t["MaxSeedingTime"] == "2w");
                 persisted.Should().NotContain("42G").And.NotContain(root + "/runtime");
@@ -110,8 +187,9 @@ public sealed class StorageMigrationTests : IDisposable
             """;
         var config = Load(original);
         config.Settings.ConfigVersion.Should().Be(ConfigurationLoader.ExpectedConfigVersion);
-        config.QBitInstances["qBit"].DownloadPath.Should().Be(root);
-        var monitor = config.QBitInstances["qBit"].FreeSpace.Single();
+        config.TorrentClients["qBit"].DownloadPath.Should().Be(root);
+        var monitor = config.TorrentClients["qBit"].FreeSpace.Single();
+        config.TorrentClients["qBit"].AutoResume.Should().Be(auto);
         monitor.Path.Should().Be(root); monitor.Enabled.Should().Be(enabled);
         if (limit != "-1") monitor.Limit.Should().Be(limit);
         File.ReadAllText(_file + ".bak").Should().Be(original);
@@ -120,6 +198,52 @@ public sealed class StorageMigrationTests : IDisposable
         new ConfigurationLoader(_file).Load();
         File.ReadAllText(_file).Should().Be(migrated);
         File.ReadAllText(_file + ".bak").Should().Be(original);
+    }
+
+    [Fact]
+    public void AutoResumeDefaultsOnAndRemainsIndependentOfFreeSpaceAcrossRoundTrip()
+    {
+        var config = Load($"""
+            [Settings]
+            ConfigVersion = "{ConfigurationLoader.ExpectedConfigVersion}"
+            [qBit]
+            Host = "localhost"
+            FreeSpace = []
+            [TorrentClient.named]
+            Type = "qbittorrent"
+            Host = "localhost"
+            AutoResume = false
+            FreeSpace = []
+            """);
+        config.TorrentClients["qBit"].AutoResume.Should().BeTrue();
+        config.TorrentClients["named"].AutoResume.Should().BeFalse();
+        var loader = new ConfigurationLoader(_file);
+        loader.SaveConfig(config);
+        var reloaded = loader.Load();
+        reloaded.TorrentClients["qBit"].AutoResume.Should().BeTrue();
+        reloaded.TorrentClients["named"].AutoResume.Should().BeFalse();
+        reloaded.TorrentClients["qBit"].FreeSpace.Should().BeEmpty();
+        reloaded.TorrentClients["named"].FreeSpace.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void ExplicitLegacyAutoResumePolicySurvivesExistingMonitorAndNewClientOverride()
+    {
+        var config = Load($"""
+            [Settings]
+            ConfigVersion = "6.18.0"
+            AutoPauseResume = false
+            [qBit]
+            Host = "localhost"
+            FreeSpace = []
+            [TorrentClient.named]
+            Type = "qbittorrent"
+            Host = "localhost"
+            AutoResume = true
+            FreeSpace = []
+            """);
+        config.TorrentClients["qBit"].AutoResume.Should().BeFalse();
+        config.TorrentClients["named"].AutoResume.Should().BeTrue();
     }
 
     [Fact]
@@ -141,11 +265,11 @@ public sealed class StorageMigrationTests : IDisposable
                 ClientPath = "/remote"
                 LocalPath = '{root}'
                 """);
-            config.QBitInstances["qBit"].Migration.EnvironmentDownloadPathFailed.Should().BeTrue();
-            config.QBitInstances["qBit"].Migration.Notices.Should().Contain(StorageConfigMigration.DownloadPathNotice);
+            config.TorrentClients["qBit"].Migration.EnvironmentDownloadPathFailed.Should().BeTrue();
+            config.TorrentClients["qBit"].Migration.Notices.Should().Contain(StorageConfigMigration.DownloadPathNotice);
             File.ReadAllText(_file).Should().NotContain("EnvironmentDownloadPathFailed").And.NotContain("Migration.Notices");
             Environment.SetEnvironmentVariable(key, root + "/completed");
-            var corrected = new ConfigurationLoader(_file).Load().QBitInstances["qBit"];
+            var corrected = new ConfigurationLoader(_file).Load().TorrentClients["qBit"];
             corrected.DownloadPath.Should().Be("/remote/completed");
             corrected.Migration.EnvironmentDownloadPathFailed.Should().BeFalse();
         }
@@ -202,11 +326,11 @@ public sealed class StorageMigrationTests : IDisposable
             [TorrentClient.two]
             Host = "localhost"
             """);
-        config.QBitInstances["qBit-one"].FreeSpace.Single().Path.Should().Be(first);
-        config.QBitInstances["qBit-one"].FreeSpace.Single().Enabled.Should().BeTrue();
+        config.TorrentClients["qBit-one"].FreeSpace.Single().Path.Should().Be(first);
+        config.TorrentClients["qBit-one"].FreeSpace.Single().Enabled.Should().BeTrue();
         config.TorrentClients["two"].DownloadPath.Should().BeNull();
         config.TorrentClients["two"].FreeSpace.Should().OnlyContain(m => !m.Enabled);
-        config.QBitInstances["qBit-one"].Migration.Notices.Should().BeEmpty();
+        config.TorrentClients["qBit-one"].Migration.Notices.Should().BeEmpty();
         config.TorrentClients["two"].Migration.Notices.Should().ContainSingle().Which.Should().Contain("ambiguous");
         var persisted = File.ReadAllText(_file);
         var loader = new ConfigurationLoader(_file);
@@ -258,14 +382,21 @@ public sealed class StorageMigrationTests : IDisposable
                 """);
             config.GetAllTorrentClients().Values.Single().Migration.EnvironmentDownloadPathFailed.Should().BeTrue();
             var loader = new ConfigurationLoader(_file);
-            loader.SaveConfig(config);
-            File.ReadAllText(_file).Should().NotContain("EnvironmentDownloadPathFailed");
+            var before = File.ReadAllText(_file);
+            FluentActions.Invoking(() => loader.SaveConfig(config)).Should().Throw<InvalidDataException>();
+            File.ReadAllText(_file).Should().Be(before).And.NotContain("EnvironmentDownloadPathFailed");
 
             Environment.SetEnvironmentVariable(key, root + "/corrected");
             var client = loader.Load().GetAllTorrentClients().Values.Single();
             client.DownloadPath.Should().Be("/remote/corrected");
             client.Migration.EnvironmentDownloadPathFailed.Should().BeFalse();
             client.Migration.Notices.Should().Contain(StorageConfigMigration.EnvironmentDownloadPathNotice);
+
+            Environment.SetEnvironmentVariable(key, null);
+            var restored = loader.Load();
+            restored.GetAllTorrentClients().Values.Single().DownloadPath.Should().Be("/remote/working");
+            loader.SaveConfig(restored);
+            File.ReadAllText(_file).Should().NotContain("EnvironmentDownloadPathFailed").And.NotContain("/remote/corrected");
         }
         finally
         {
@@ -339,6 +470,110 @@ public sealed class StorageMigrationTests : IDisposable
         var path = Path.GetTempPath();
         StorageConfigMigration.Validate(new() { FreeSpace = [new() { Path = path }, new() { Path = path.TrimEnd(Path.DirectorySeparatorChar) }] })
             .Should().Contain("duplicate");
+    }
+
+
+    [Fact]
+    public void LocalContainmentAndMonitorValidationRespectNativePathIdentity()
+    {
+        var root = Path.GetTempPath();
+        var ordinary = Path.Combine(root, "A", "B");
+        StorageConfigMigration.Contains(ordinary, Path.Combine(ordinary, "file")).Should().BeTrue();
+        if (OperatingSystem.IsWindows())
+        {
+            StorageConfigMigration.Contains(ordinary.ToUpperInvariant(), ordinary.ToLowerInvariant()).Should().BeTrue();
+            StorageConfigMigration.Contains(@"\\server\share\", @"\\SERVER\SHARE").Should().BeTrue();
+            StorageConfigMigration.Validate(new() { FreeSpace = [new() { Path = @"\\server\share\" }, new() { Path = @"\\SERVER\SHARE" }] })
+                .Should().Contain("duplicate");
+            return;
+        }
+        var literal = Path.Combine(root, @"A\B");
+        StorageConfigMigration.Contains(ordinary, Path.Combine(literal, "file")).Should().BeFalse();
+        StorageConfigMigration.Contains(literal, Path.Combine(literal, "file")).Should().BeTrue();
+        StorageConfigMigration.Contains(Path.Combine(root, "Movies"), Path.Combine(root, "movies", "file")).Should().BeFalse();
+        StorageConfigMigration.Validate(new() { FreeSpace = [new() { Path = ordinary }, new() { Path = literal }] }).Should().BeNull();
+        // A backslash followed by two dots is just a name on POSIX, not traversal.
+        StorageConfigMigration.Validate(new() { FreeSpace = [new() { Path = Path.Combine(root, @"A\..") }] }).Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(@"C:\Downloads\Movie", "c:/downloads/")]
+    [InlineData(@"\\server\share\Downloads\Movie", "//SERVER/SHARE/downloads")]
+    [InlineData("/downloads/Movie", "/downloads")]
+    public void LocalDownloadPathMapsVerifiedNativePrefix(string remote, string prefix)
+    {
+        var root = Path.GetTempPath();
+        var client = new TorrentClientInstanceConfig { DownloadPath = remote };
+        client.Maintenance.PathMappings = [new() { ClientPath = prefix, LocalPath = root }];
+        StorageConfigMigration.LocalDownloadPath(client).Should().Be(Path.Combine(root, "Movie"));
+    }
+
+    [Fact]
+    public void LocalDownloadPathSelectsExactPosixMappingInsteadOfSlashAlias()
+    {
+        var ordinary = Path.Combine(Path.GetTempPath(), "ordinary");
+        var literal = Path.Combine(Path.GetTempPath(), "literal");
+        var client = new TorrentClientInstanceConfig { DownloadPath = @"/downloads/A\B/Movie" };
+        client.Maintenance.PathMappings =
+        [
+            new() { ClientPath = "/downloads/A/B", LocalPath = ordinary },
+            new() { ClientPath = @"/downloads/A\B", LocalPath = literal }
+        ];
+        StorageConfigMigration.LocalDownloadPath(client).Should().Be(Path.Combine(literal, "Movie"));
+        client.Maintenance.PathMappings.RemoveAt(1);
+        StorageConfigMigration.LocalDownloadPath(client).Should().BeNull();
+        client.Maintenance.PathMappings = [new() { ClientPath = "/downloads", LocalPath = literal }];
+        StorageConfigMigration.LocalDownloadPath(client).Should().Be(OperatingSystem.IsWindows() ? null : Path.Combine(literal, @"A\B", "Movie"));
+    }
+
+    [Fact]
+    public void LegacyReverseMappingDoesNotGuessWhenOnlySlashAliasExists()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = Path.GetTempPath();
+        var local = Path.Combine(root, @"A\B", "Movie");
+        var mapped = Path.Combine(root, "A", "B");
+        var config = Load($"""
+            [Settings]
+            CompletedDownloadFolder = '{local}'
+            FreeSpace = "10G"
+            [qBit]
+            Host = "localhost"
+            [[qBit.Maintenance.PathMappings]]
+            ClientPath = "/remote"
+            LocalPath = '{mapped}'
+            """);
+        var client = config.TorrentClients["qBit"];
+        client.DownloadPath.Should().BeNull();
+        client.FreeSpace.Single().Path.Should().Be(local);
+        client.FreeSpace.Single().Enabled.Should().BeFalse();
+        client.Migration.Notices.Should().Contain(StorageConfigMigration.DownloadPathNotice);
+        client.Migration.Notices.Should().Contain(notice => StorageConfigMigration.IsFreeSpaceNotice(notice));
+        new ConfigurationLoader(_file).Load().TorrentClients["qBit"].Migration.Notices.Should().Equal(client.Migration.Notices);
+    }
+
+    [Fact]
+    public void LegacyPosixReverseMappingPreservesLiteralBackslashAndRejectsWindowsAlias()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = Path.GetTempPath();
+        var local = Path.Combine(root, @"A\B", "Movie");
+        foreach (var target in new[] { "/remote", "C:/remote" })
+        {
+            var config = Load($"""
+                [Settings]
+                CompletedDownloadFolder = '{local}'
+                FreeSpace = "10G"
+                [qBit]
+                Host = "localhost"
+                [[qBit.Maintenance.PathMappings]]
+                ClientPath = '{target}'
+                LocalPath = '{root}'
+                """);
+            var client = config.TorrentClients["qBit"];
+            client.DownloadPath.Should().Be(target == "/remote" ? @"/remote/A\B/Movie" : null);
+            client.FreeSpace.Single().Enabled.Should().Be(target == "/remote");
+        }
     }
 
     public void Dispose()

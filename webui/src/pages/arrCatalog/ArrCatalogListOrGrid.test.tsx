@@ -1,6 +1,6 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { LegacyColumnDef } from "@tanstack/react-table/legacy";
+import type { AppColumnDef } from "../../tableCore";
 import type { Hashable } from "../../utils/dataSync";
 import type { RowsStore } from "../../utils/rowsStore";
 import {
@@ -12,11 +12,9 @@ import {
 
 vi.mock("../../components/StableTable", () => ({
   StableTable: ({
-    data,
     rowOrder,
     rowsStore,
   }: {
-    data?: Array<{ id: string; title: string }>;
     rowOrder: string[];
     rowsStore: {
       getSnapshot: () => {
@@ -25,13 +23,13 @@ vi.mock("../../components/StableTable", () => ({
     };
   }) => (
     <div data-testid="stable-table">
-      {(
-        data ?? rowOrder.map((id) => rowsStore.getSnapshot().rowsById.get(id)!)
-      ).map((row) => (
-        <button key={row.id} type="button">
-          {row.id}
-        </button>
-      ))}
+      {rowOrder
+        .map((id) => rowsStore.getSnapshot().rowsById.get(id)!)
+        .map((row) => (
+          <button key={row.id} type="button">
+            {row.id}
+          </button>
+        ))}
     </div>
   ),
 }));
@@ -62,7 +60,7 @@ function makeStore(rows: TestRow[]): RowsStore<TestRow> {
   } as unknown as RowsStore<TestRow>;
 }
 
-const columns: LegacyColumnDef<TestRow, unknown>[] = [
+const columns: AppColumnDef<TestRow, unknown>[] = [
   { accessorKey: "title", header: "Title" },
 ];
 const sampleRows: TestRow[] = [

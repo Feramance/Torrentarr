@@ -1,3 +1,4 @@
+import { normalizeCategory } from "../config/categoryPaths";
 import { EmptyState } from "../components/EmptyState";
 import {
   LoadingState,
@@ -203,13 +204,12 @@ function ActivityRow({
       }
     >
       <div className="process-activity__heading">
-        <span
-          className={`process-status__dot process-status__dot--${item.alive && !/error|timed out/i.test(state) ? "ok" : "bad"}`}
-          aria-label={state}
-          title={state}
-        />
         <strong>{kind === "search" ? "Search" : "Torrents"}</strong>
-        <span className="hint">{state}</span>
+        <span
+          className={`process-activity__state process-status--${item.alive && !/error|timed out/i.test(state) ? "ok" : "bad"}`}
+        >
+          {state}
+        </span>
       </div>
       <div className="process-activity__counts">
         {kind === "search" ? (
@@ -322,16 +322,29 @@ function ProcessActivity({
   );
 }
 
+function observedClientAlive(
+  status?: StatusResponse["qbitInstances"][string],
+): boolean | null {
+  return status?.health === "unknown" || status?.health === "unconfigured"
+    ? null
+    : status?.alive ?? null;
+}
+
 function QbitCategoryChip({
   cat,
   instanceAlive,
   onOpen,
 }: {
   cat: QbitCategory;
-  instanceAlive: boolean;
+  instanceAlive: boolean | null;
   onOpen: () => void;
 }): JSX.Element {
-  const aliveLabel = instanceAlive ? "Online" : "Offline";
+  const aliveLabel =
+    instanceAlive == null
+      ? "Status unavailable"
+      : instanceAlive
+        ? "Online"
+        : "Offline";
   const parts = [`${cat.torrentCount.toLocaleString()} torrents`];
   if (cat.seedingCount > 0) {
     parts.push(`${cat.seedingCount.toLocaleString()} seeding`);
@@ -347,9 +360,11 @@ function QbitCategoryChip({
       <div className="process-chip__row">
         <span
           className={`process-status__dot ${
-            instanceAlive
-              ? "process-status__dot--ok"
-              : "process-status__dot--bad"
+            instanceAlive == null
+              ? ""
+              : instanceAlive
+                ? "process-status__dot--ok"
+                : "process-status__dot--bad"
           }`}
           title={aliveLabel}
           aria-label={aliveLabel}
@@ -638,21 +653,20 @@ export function ProcessesView({ active }: ProcessesViewProps): JSX.Element {
         arr?.category ||
         items.find((item) => item.kind === "worker" || item.kind === "torrent")
           ?.category;
+      const configuredCategory = normalizeCategory(category);
       const matchingClients = [
         ...new Set(
           qbitCategories
-            .filter(
-              (cat) => cat.category.toLowerCase() === category?.toLowerCase(),
-            )
+            .filter((cat) => cat.category === configuredCategory)
             .map((cat) => cat.instance),
         ),
       ];
       const openTorrents =
-        arr && category
+        arr && configuredCategory
           ? () =>
               requestNavigateTab({
                 tab: "qbittorrent",
-                qbitCategory: category,
+                qbitCategory: configuredCategory,
                 qbitInstance:
                   matchingClients.length === 1 ? matchingClients[0] : undefined,
               })
@@ -660,10 +674,11 @@ export function ProcessesView({ active }: ProcessesViewProps): JSX.Element {
       const runningCount = items.filter((item) => item.alive).length;
       const totalCount = items.length;
       const qbitInstanceKey = app === "Torrent Clients" ? instanceName : null;
-      const qbitInstanceAlive =
-        qbitInstanceKey != null
-          ? statusData?.qbitInstances?.[qbitInstanceKey]?.alive ?? false
-          : null;
+      const qbitInstanceAlive = observedClientAlive(
+        qbitInstanceKey == null
+          ? undefined
+          : statusData?.qbitInstances?.[qbitInstanceKey],
+      );
 
       const tone: StatusTone =
         totalCount === 0 && qbitInstanceAlive !== null
@@ -684,7 +699,9 @@ export function ProcessesView({ active }: ProcessesViewProps): JSX.Element {
             ? "Instance running"
             : "Instance stopped"
           : totalCount === 0
-            ? "No processes"
+            ? qbitInstanceKey == null
+              ? "No processes"
+              : "Status unavailable"
             : runningCount === totalCount
               ? "All running"
               : runningCount === 0
@@ -885,9 +902,9 @@ export function ProcessesView({ active }: ProcessesViewProps): JSX.Element {
               <QbitCategoryChip
                 key={`cat:${cat.instance}:${cat.category}`}
                 cat={cat}
-                instanceAlive={
-                  statusData?.qbitInstances?.[cat.instance]?.alive ?? false
-                }
+                instanceAlive={observedClientAlive(
+                  statusData?.qbitInstances?.[cat.instance],
+                )}
                 onOpen={() =>
                   requestNavigateTab({
                     tab: "qbittorrent",

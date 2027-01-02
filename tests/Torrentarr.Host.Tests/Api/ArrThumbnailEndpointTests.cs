@@ -45,7 +45,7 @@ public class ArrThumbnailEndpointTests : IClassFixture<ArrCatalogWebApplicationF
 
         var cacheDir = Path.Combine(ConfigurationLoader.GetDataDirectoryPath(), "cache", "thumbnails");
         Directory.CreateDirectory(cacheDir);
-        var cacheKey = "radarr:radarr:1";
+        var cacheKey = "v2:radarr:http://radarr:7878:101:0:Available";
         var cachePath = Path.Combine(cacheDir, Sha256Hex(cacheKey)[..40] + ".bin");
         await File.WriteAllBytesAsync(cachePath, [0xFF, 0xD8, 0xFF, 0xD9]);
 
@@ -65,7 +65,12 @@ public class ArrThumbnailEndpointTests : IClassFixture<ArrCatalogWebApplicationF
         _factory.SetConfigEnv();
         var cacheDir = Path.Combine(ConfigurationLoader.GetDataDirectoryPath(), "cache", "thumbnails");
         Directory.CreateDirectory(cacheDir);
-        var cacheKey = "readarr_author:readarr-books:9876";
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await CatalogTestDataSeeder.ClearCatalogDataAsync(db);
+        db.Authors.Add(new() { EntryId = 9876, ArrInstance = "Readarr-Books", ArrId = 701, Title = "Fixture Author" });
+        await db.SaveChangesAsync();
+        var cacheKey = "v2:readarr_author:http://readarr:8787:701:0:Fixture Author";
         var cachePath = Path.Combine(cacheDir, Sha256Hex(cacheKey)[..40] + ".bin");
         await File.WriteAllBytesAsync(cachePath, [0xFF, 0xD8, 0xFF, 0xD9]);
 

@@ -64,6 +64,19 @@ describe("configuration groups", () => {
       "APIKey",
       "SkipTLSVerify",
     ]);
+    expect(
+      groups
+        .find((group) => group.title === "File locations")
+        ?.fields.map((field) => field.path?.join(".")),
+    ).toEqual(["DownloadPath", "Maintenance.PathMappings"]);
+    expect(
+      groups
+        .find((group) => group.title === "Hit & Run protection")
+        ?.fields.every(
+          (field) =>
+            field.path?.slice(0, 2).join(".") === "CategorySeeding.Protection",
+        ),
+    ).toBe(true);
     for (const [title, definitions] of [
       ["general", SETTINGS_FIELDS],
       ["interface", WEB_SETTINGS_FIELDS],

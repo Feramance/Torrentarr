@@ -1,5 +1,11 @@
+using System.Net;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using RestSharp;
+using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Services;
+using Torrentarr.Infrastructure.Http;
+using Torrentarr.Infrastructure.Services;
 
 namespace Torrentarr.Infrastructure.ApiClients.Arr;
 
@@ -29,13 +35,10 @@ public partial class SonarrClient : IArrActivityClient
         var request = await CreateRequestAsync("series", Method.Get, ct);
         AddApiKeyHeader(request);
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        ArrClientResponse.EnsureSuccess(response, $"GET /{request.Resource}");
+        using var response = await ArrCatalogBody.FetchAsync(_client, request, $"GET /{request.Resource}", ct);
 
-        if (string.IsNullOrEmpty(response.Content))
-            return new List<SonarrSeries>();
-
-        return JsonConvert.DeserializeObject<List<SonarrSeries>>(response.Content) ?? new List<SonarrSeries>();
+        return ArrCatalogInventory.Read<SonarrSeries>(response, "series", "tvdbId", numericExternalId: true,
+            additionalEvidence: ArrCatalogInventory.ValidSeriesState, streamRows: true, ct: ct);
     }
 
     /// <summary>
@@ -60,12 +63,7 @@ public partial class SonarrClient : IArrActivityClient
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
 
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<SonarrSeries>(response.Content);
-        }
-
-        return null;
+        return ArrQualityProfilePut.ReadMedia<SonarrSeries>(response, seriesId, "tvdbId");
     }
 
     /// <summary>
@@ -73,70 +71,73 @@ public partial class SonarrClient : IArrActivityClient
     /// </summary>
     public async Task<List<SonarrEpisode>> GetEpisodesAsync(int seriesId, CancellationToken ct = default)
     {
-        var request = await CreateRequestAsync("episode", Method.Get, ct);
-        AddApiKeyHeader(request);
-        request.AddQueryParameter("seriesId", seriesId.ToString());
-        request.AddQueryParameter(request.Resource.Contains("/v5/") ? "includeSubresources" : "includeEpisodeFile",
-            request.Resource.Contains("/v5/") ? "episodeFile" : "true");
-
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        ArrClientResponse.EnsureSuccess(response, $"GET /{request.Resource}");
-
-        if (string.IsNullOrWhiteSpace(response.Content))
-            throw new IOException("Arr returned no episode inventory.");
-
-        return JsonConvert.DeserializeObject<List<SonarrEpisode>>(response.Content)
-            ?? throw new IOException("Arr returned an invalid episode inventory.");
+        async Task<RestResponse> ReadAsync(bool includeFiles)
+        {
+            var request = await CreateRequestAsync("episode", Method.Get, ct);
+            AddApiKeyHeader(request);
+            request.AddQueryParameter("seriesId", seriesId.ToString());
+            var v5 = request.Resource.Contains("/v5/");
+            if (v5 && includeFiles) request.AddQueryParameter("includeSubresources", "episodeFile");
+            else if (!v5) request.AddQueryParameter("includeEpisodeFile", includeFiles ? "true" : "false");
+            return await ArrClientResponse.ExecuteAsync(_client, request, ct, returnInternalServerError: includeFiles);
+        }
+        var response = await ReadAsync(includeFiles: true);
+        // A broken installed-file resource must not prevent reading episode IDs, monitoring and missing state.
+        var fallback = response.StatusCode == HttpStatusCode.InternalServerError;
+        if (fallback) response = await ReadAsync(includeFiles: false);
+        ArrClientResponse.EnsureSuccess(response, "GET Sonarr episode inventory");
+        var episodes = ArrCatalogInventory.Read<SonarrEpisode>(response.Content, "episode", parentId: "seriesId", expectedParent: seriesId,
+            additionalEvidence: ArrCatalogInventory.ValidEpisodeState);
+        if (fallback)
+            foreach (var episode in episodes) episode.FileMetadataUnavailable = episode.HasFile;
+        return episodes;
     }
 
     /// <summary>
     /// Trigger series search
     /// </summary>
-    public async Task<bool> SearchSeriesAsync(int seriesId, CancellationToken ct = default)
-    {
-        var request = await CreateRequestAsync("command", Method.Post, ct);
-        AddApiKeyHeader(request);
-
-        var command = new
-        {
-            name = "SeriesSearch",
-            seriesId
-        };
-
-        request.AddJsonBody(command);
-
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        return response.IsSuccessful;
-    }
+    public Task<bool> SearchSeriesAsync(int seriesId, CancellationToken ct = default)
+        => SubmitSearchAsync(new { name = "SeriesSearch", seriesId }, ct);
 
     /// <summary>Trigger a season search using Sonarr's release selection.</summary>
-    public async Task<bool> SearchSeasonAsync(int seriesId, int seasonNumber, CancellationToken ct = default)
-    {
-        var request = await CreateRequestAsync("command", Method.Post, ct);
-        AddApiKeyHeader(request);
-        request.AddJsonBody(new { name = "SeasonSearch", seriesId, seasonNumber });
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        return response.IsSuccessful;
-    }
+    public Task<bool> SearchSeasonAsync(int seriesId, int seasonNumber, CancellationToken ct = default)
+        => SubmitSearchAsync(new { name = "SeasonSearch", seriesId, seasonNumber }, ct);
 
-    /// <summary>
-    /// Trigger episode search
-    /// </summary>
-    public async Task<bool> SearchEpisodeAsync(List<int> episodeIds, CancellationToken ct = default)
-    {
-        var request = await CreateRequestAsync("command", Method.Post, ct);
-        AddApiKeyHeader(request);
+    /// <summary>Trigger episode search.</summary>
+    public Task<bool> SearchEpisodeAsync(List<int> episodeIds, CancellationToken ct = default)
+        => SubmitSearchAsync(new { name = "EpisodeSearch", episodeIds }, ct);
 
-        var command = new
+    private async Task<bool> SubmitSearchAsync(object command, CancellationToken ct)
+    {
+        RestRequest request;
+        try { request = await CreateRequestAsync("command", Method.Post, ct); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            name = "EpisodeSearch",
-            episodeIds
-        };
-
+            throw new MutationNotDispatchedException("Sonarr search was cancelled during discovery, before dispatch.");
+        }
+        catch (Exception ex) when (ex is ArrApiException or HttpRequestException or JsonException or OperationCanceledException)
+        {
+            throw new SonarrSearchPreflightException(FailureDiagnostics.FromException(ex, "Sonarr", "search API discovery"));
+        }
+        AddApiKeyHeader(request);
         request.AddJsonBody(command);
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        return response.IsSuccessful;
+        // A gateway can lose the response after Sonarr accepts the search. Do not replay the POST here.
+        var response = await ArrClientResponse.ExecuteOnceAsync(_client, request, ct);
+        if (response.IsSuccessful)
+        {
+            if (!ArrCommandReceipt.ReadId(response.Content).HasValue)
+                throw new SonarrSearchSubmissionUnknownException(FailureDiagnostics.Create("Sonarr", "search submission", "malformed-response"));
+            await ArrActivityTracking.RecordAcceptedAsync(request, response, ConfigMutationGuard.DispatchedActionToken(ct));
+            return true;
+        }
+
+        if ((int)response.StatusCode is >= 400 and < 500
+            && response.StatusCode is not (HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests))
+            return false;
+
+        ct.ThrowIfCancellationRequested();
+        throw new SonarrSearchSubmissionUnknownException(ResponseFailure.Diagnose(response, "Sonarr", "search submission"));
     }
 
     /// <summary>
@@ -197,10 +198,7 @@ public partial class SonarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, $"GET /{request.Resource}");
 
-        if (string.IsNullOrEmpty(response.Content))
-            return new SonarrQueueResponse();
-
-        var queue = JsonConvert.DeserializeObject<SonarrQueueResponse>(response.Content) ?? new SonarrQueueResponse();
+        var queue = ArrQueuePaging.ReadPage<SonarrQueueResponse>(response.Content, page);
         foreach (var item in queue.Records) item.NormalizeEpisodeIds();
         return queue;
     }
@@ -255,9 +253,7 @@ public partial class SonarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
 
         ArrClientResponse.EnsureSuccess(response, "GET commands");
-        if (string.IsNullOrWhiteSpace(response.Content)) throw new IOException("Arr returned no command inventory.");
-        return JsonConvert.DeserializeObject<List<CommandStatus>>(response.Content)
-            ?? throw new IOException("Arr returned an invalid command inventory.");
+        return ArrCommandInventory.ReadTyped(response.Content);
     }
 
     /// <summary>
@@ -304,12 +300,21 @@ public partial class SonarrClient : IArrActivityClient
         return response.IsSuccessful;
     }
 
+    private async Task<RestRequest> CreatePeriodicCommandRequestAsync(CancellationToken ct)
+    {
+        try { return await CreateRequestAsync("command", Method.Post, ct); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw new MutationNotDispatchedException("Sonarr periodic command was cancelled during discovery, before dispatch.");
+        }
+    }
+
     /// <summary>
     /// Trigger RSS sync
     /// </summary>
     public async Task<CommandResponse?> RssSyncAsync(CancellationToken ct = default)
     {
-        var request = await CreateRequestAsync("command", Method.Post, ct);
+        var request = await CreatePeriodicCommandRequestAsync(ct);
         AddApiKeyHeader(request);
 
         var command = new { name = "RssSync" };
@@ -330,7 +335,7 @@ public partial class SonarrClient : IArrActivityClient
     /// </summary>
     public async Task<CommandResponse?> RefreshMonitoredDownloadsAsync(CancellationToken ct = default)
     {
-        var request = await CreateRequestAsync("command", Method.Post, ct);
+        var request = await CreatePeriodicCommandRequestAsync(ct);
         AddApiKeyHeader(request);
 
         var command = new { name = "RefreshMonitoredDownloads" };
@@ -349,50 +354,86 @@ public partial class SonarrClient : IArrActivityClient
     /// <summary>
     /// Update series quality profile, preserving unmapped fields via a raw JSON round-trip.
     /// </summary>
-    public async Task<bool> UpdateSeriesQualityProfileAsync(int seriesId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null)
+    public async Task<bool> UpdateSeriesQualityProfileAsync(int seriesId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null, string? expectedMedia = null)
     {
         var request = await CreateRequestAsync($"series/{seriesId}", Method.Get, ct);
-        return await ArrQualityProfilePut.UpdateAsync(_client, _apiKey, request.Resource, qualityProfileId, ct, expectedProfileId);
+        return await ArrQualityProfilePut.UpdateAsync(_client, _apiKey, request.Resource, seriesId, "tvdbId", qualityProfileId, ct, expectedProfileId, singleSubmission: expectedMedia != null, expectedMedia: expectedMedia);
     }
 
     /// <summary>
     /// Get quality profiles
     /// </summary>
     public async Task<List<QualityProfile>> GetQualityProfilesAsync(CancellationToken ct = default)
+        => (await ReadQualityProfileInventoryAsync(ct)).RequireVerified();
+
+    internal async Task<ArrQualityProfileInventory> ReadQualityProfileInventoryAsync(CancellationToken ct)
     {
         var request = await CreateRequestAsync("qualityprofile", Method.Get, ct);
         AddApiKeyHeader(request);
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<List<QualityProfile>>(response.Content) ?? new List<QualityProfile>();
-        }
-
-        return new List<QualityProfile>();
+        ArrClientResponse.EnsureSuccess(response, "GET qualityprofile");
+        return ArrQualityProfileInventory.Read(response);
     }
 
-    public async Task<List<EpisodeFile>> GetEpisodeFilesAsync(int seriesId, CancellationToken ct = default)
+    public async Task<List<EpisodeFile>> GetEpisodeFilesAsync(int seriesId, CancellationToken ct = default, bool returnInternalServerError = false)
     {
-        var request = await CreateRequestAsync("episodefile", Method.Get, ct);
+        var info = await GetApiInfoAsync(ct);
+        var request = new RestRequest($"api/{info.ApiVersion}/episodefile", Method.Get);
         AddApiKeyHeader(request);
         request.AddQueryParameter("seriesId", seriesId.ToString());
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<List<EpisodeFile>>(response.Content) ?? new List<EpisodeFile>();
-        }
-
-        return new List<EpisodeFile>();
+        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct, returnInternalServerError);
+        if (returnInternalServerError) ArrClientResponse.EnsureSuccess(response, "GET Sonarr episode files");
+        return ReadEpisodeFileRows(response, info.IsLegacyApp);
     }
 
-    public async Task<List<SonarrEpisode>> GetEpisodesWithFilesAsync(int seriesId, CancellationToken ct = default)
+    internal async Task<List<EpisodeFile>> GetEpisodeFilesByIdsAsync(int[] ids, CancellationToken ct)
     {
-        var episodes = await GetEpisodesAsync(seriesId, ct);
-        return episodes;
+        var info = await GetApiInfoAsync(ct);
+        var request = new RestRequest($"api/{info.ApiVersion}/episodefile", Method.Get);
+        AddApiKeyHeader(request);
+        var values = ids.Select(id => id.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        if (info.IsLegacyApp)
+            request.AddQueryParameter("episodeFileIds", string.Join(",", values));
+        else
+            foreach (var value in values)
+                request.AddQueryParameter("episodeFileIds", value);
+        // Isolation already retries a failing batch by splitting it. Never replay a physical GET here.
+        var response = await WorkerHistory.ExecuteAsync(request, () => _client.ExecuteAsync(request, ct), ct: ct);
+        ct.ThrowIfCancellationRequested();
+        ArrClientResponse.EnsureSuccess(response, "GET Sonarr episode files by ID");
+        return ReadEpisodeFileRows(response, info.IsLegacyApp);
+    }
+
+    private static List<EpisodeFile> ReadEpisodeFileRows(RestResponse response, bool legacyApp)
+    {
+        if (!response.IsSuccessful || string.IsNullOrWhiteSpace(response.Content)) return [];
+        var rows = JArray.Parse(response.Content);
+        // Reject duplicate IDs even if only one of the conflicting copies is well-formed.
+        var identified = rows.OfType<JObject>()
+            .Select(row => (Row: row, Id: row["id"]?.Type == JTokenType.Integer && int.TryParse(row["id"]!.ToString(), out var id) ? id : 0))
+            .Where(item => item.Id > 0).GroupBy(item => item.Id);
+        var files = new List<EpisodeFile>();
+        foreach (var group in identified)
+        {
+            if (group.Count() != 1) continue;
+            var row = group.Single().Row;
+            if (row["seriesId"]?.Type != JTokenType.Integer
+                || row["quality"] is not JObject wrapper || wrapper["quality"] is not JObject quality
+                || quality["id"]?.Type != JTokenType.Integer
+                || row["qualityCutoffNotMet"]?.Type != JTokenType.Boolean
+                || (!legacyApp && (row["customFormatScore"]?.Type != JTokenType.Integer
+                    || row["customFormats"] is not JArray formats
+                    || formats.Any(format => format is not JObject item || item["name"]?.Type != JTokenType.String))))
+                continue;
+            try
+            {
+                if (row.ToObject<EpisodeFile>() is { } file) files.Add(file);
+            }
+            catch (JsonException) { /* One malformed file never invalidates its healthy siblings. */ }
+        }
+        return files;
     }
 
     /// <summary>§6.7: Trigger a full library rescan (RescanSeries command)</summary>
@@ -405,9 +446,12 @@ public partial class SonarrClient : IArrActivityClient
         return response.IsSuccessful;
     }
 
+    internal Task<SonarrApiInfo> GetApiInfoAsync(CancellationToken ct)
+        => SonarrApiDiscovery.ResolveAsync(_baseUrl, _apiKey, _skipTlsVerify, ct);
+
     private async Task<RestRequest> CreateRequestAsync(string path, Method method, CancellationToken ct)
     {
-        var info = await SonarrApiDiscovery.ResolveAsync(_baseUrl, _apiKey, _skipTlsVerify, ct);
+        var info = await GetApiInfoAsync(ct);
         // Sonarr v5 accepts multiple download IDs for a manual-import preview.
         if (info.ApiVersion == "v5" && path.StartsWith("manualimport?", StringComparison.Ordinal))
             path = path.Replace("?downloadId=", "?downloadIds=", StringComparison.Ordinal)
@@ -518,6 +562,9 @@ public class SonarrEpisode
 
     [JsonProperty("episodeFile")]
     public EpisodeFile? EpisodeFile { get; set; }
+
+    [JsonIgnore]
+    internal bool FileMetadataUnavailable { get; set; }
 
     [JsonProperty("qualityProfileId")]
     public int? QualityProfileId { get; set; }
@@ -665,7 +712,7 @@ public class EpisodeFile
     public int? CustomFormatScore { get; set; }
 
     [JsonProperty("qualityCutoffNotMet")]
-    public bool QualityCutoffNotMet { get; set; }
+    public bool? QualityCutoffNotMet { get; set; }
 
     [JsonProperty("episodeFileId")]
     public int? EpisodeFileId { get; set; }
@@ -678,3 +725,19 @@ public class EpisodeFile
 }
 
 // Note: CommandResponse and CommandStatus are shared from RadarrClient.cs
+
+internal sealed class SonarrSearchSubmissionUnknownException(FailureDiagnosis? diagnosis) : IOException(
+    diagnosis?.HttpStatus is >= 300 and < 400
+        ? "Sonarr redirected the search POST. Configure the final Sonarr URL; the redirect was not followed."
+        : "Sonarr search may have been accepted; its POST was not replayed. Check Sonarr command history."), IFailureDiagnostic
+{
+    public FailureDiagnosis Diagnosis { get; } = diagnosis ?? FailureDiagnostics.Create("Sonarr", "search submission", "unknown");
+    public string Remediation => Diagnosis.HttpStatus is >= 300 and < 400
+        ? "Configure Torrentarr with the final Sonarr URL. The search redirect was not followed."
+        : "Verify Sonarr command history before starting a manual search. The POST was not replayed within this submission.";
+}
+
+internal sealed class SonarrSearchPreflightException(FailureDiagnosis diagnosis) : IOException(diagnosis.Summary), IFailureDiagnostic
+{
+    public FailureDiagnosis Diagnosis { get; } = diagnosis;
+}

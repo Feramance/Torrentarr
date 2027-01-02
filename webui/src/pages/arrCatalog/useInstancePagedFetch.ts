@@ -303,7 +303,7 @@ export function useInstancePagedFetch<
         }
       }
     },
-    // `useDataSync` returns a new object each render; depend on stable callbacks only.
+    // Depend on stable row-store callbacks only.
     // eslint-disable-next-line react-hooks/exhaustive-deps -- stable sync helpers; avoid retrigger loops
     [adapter, syncPageRows, resetPageSync, roundPageSize],
   );

@@ -19,7 +19,7 @@ public class PeriodicWalCheckpointService : BackgroundService
     private DateTimeOffset _nextHealth;
     private int _backlogSamples;
     private long _previousRemaining;
-    private bool _backlogReported;
+    private bool? _backlogReported;
 
     public PeriodicWalCheckpointService(
         ILogger<PeriodicWalCheckpointService> logger,
@@ -66,7 +66,7 @@ public class PeriodicWalCheckpointService : BackgroundService
             if (sample.WalSizeBytes > WalWarningBytes && sample.RemainingFrames > 0)
             {
                 _backlogSamples = sample.RemainingFrames >= _previousRemaining ? Math.Min(3, _backlogSamples + 1) : 1;
-                if (_backlogSamples == 3 && !_backlogReported && _issues != null)
+                if (_backlogSamples == 3 && _backlogReported != true && _issues != null)
                 {
                     await _issues.ReportAsync(issue.WithEvidence($"WAL bytes={sample.WalSizeBytes}. Uncheckpointed frames={sample.RemainingFrames}."), ct);
                     _backlogReported = true;
@@ -75,7 +75,7 @@ public class PeriodicWalCheckpointService : BackgroundService
             else
             {
                 _backlogSamples = 0;
-                if (_backlogReported && _issues != null)
+                if (_backlogReported != false && _issues != null)
                 {
                     await _issues.ResolveAsync(issue, ct);
                     _backlogReported = false;

@@ -15,15 +15,18 @@ it("describes completion fractions as percentages", () => {
 it("explains mandatory completion-based protection without claiming legacy-off clearance", () => {
   const summary = getQbitTorrentHandlingSummary({
     CategorySeeding: { Protection: { Enabled: false } },
-    Trackers: [{ Name: "OnlyEncodes", Protection: { Policy: "onlyencodes" } }],
+    Trackers: [
+      { Name: "Configured tracker", Protection: { CompletionMode: "time" } },
+    ],
   });
   const tracker = getTrackerSummary({
-    Name: "OnlyEncodes",
-    Protection: { Policy: "onlyencodes" },
+    Name: "Configured tracker",
+    Protection: { CompletionMode: "time" },
   });
-  expect(tracker).toContain("48 mandatory completed seed hours");
-  expect(tracker).toContain("Ratio never replaces mandatory time");
-  expect(summary).not.toContain("OnlyEncodes");
+  expect(tracker).not.toContain("48 hours");
+  expect(tracker).toContain("Settings not specified here inherit");
+  expect(tracker).toContain("Ratio never replaces required seeding time");
+  expect(summary).not.toContain("Configured tracker");
   expect(summary).toContain("Other applicable tracker obligations still apply");
   expect(summary).not.toContain("may be removed as soon as");
 });
@@ -50,10 +53,11 @@ it("describes unified OR clearance and unconditional partial preservation", () =
       MinimumSeedHours: 192,
     },
   });
-  expect(summary).toContain("Completed clearance uses or requirements");
-  expect(summary).toContain("60 minutes of accounting grace");
+  expect(summary).toContain("Completed clearance: or");
+  expect(summary).toContain("Minimum completed seed time: 192 hours");
+  expect(summary).not.toContain("Accounting grace: 60 minutes");
   expect(summary).toContain(
-    "Incomplete torrents at or above 10% are always preserved",
+    "Incomplete torrents at or above the inherited threshold",
   );
 });
 

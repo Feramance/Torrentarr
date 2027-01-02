@@ -58,7 +58,7 @@ unchanged rows. On the first complete Lidarr sync after upgrading, legacy tracks
 without Arr IDs are replaced once. A failed or unsafe inventory leaves stored
 tracks intact.
 
-Excluded-file cleanup uses allowlist authorization while preserving H&R, ownership,
+Excluded-file cleanup uses allowlist authorization while preserving H&R, file-reference checks,
 protected-state and recovery checks. A cleanup denial keeps the import pending and
 includes its reason. A search-progress save failure is reported separately from Arr
 command rejection: a command may already have been accepted even though local
@@ -73,10 +73,11 @@ the resolved configuration data directory. Worker events also go to
 events to `freespace-YYYYMMDD.log`. File text is plain; console text can use ANSI
 colors. The message and context are the same.
 
-Files append across restarts and rotate at local midnight, retaining seven daily
-files per stream. There is no file size cap. TRACE can generate very large files on
-large libraries; retention limits days, not disk usage. `Settings.Logging = false`
-disables file logging while console output continues.
+Files append across restarts and rotate at local midnight or at 128 MiB.
+Each stream retains up to eight files and at most seven days of history; a single
+event can cross the size limit before rotation. On log activity, the Host or standalone WebUI checks idle dated streams hourly so renamed or removed workers’ expired logs are also retired. `Settings.Logging = false`
+stops new file writes at startup and on configuration reload. Console/Docker
+output continues, and existing log files remain available in the Logs view.
 
 For Docker the directory is normally `/config/logs`:
 

@@ -2,7 +2,7 @@
 
 The **Settings** sidebar group edits the running Host's TOML through its configuration API.
 Open **General**, **Interface & Access**, **Authentication**, **Torrent Clients**, **Integrations**, or **Trackers**. Integrations has separate Radarr, Sonarr, Lidarr, and Readarr sections,
-including empty types. Torrent Clients groups legacy and canonical entries by
+including empty types. Torrent Clients groups configured entries by
 configured type, with qBittorrent first. Each torrent-client section shows its
 instance count. Torrent Clients and Integrations each have one **Add Instance**
 button at the lower right. Torrent Clients adds qBittorrent directly when it is
@@ -77,8 +77,7 @@ queue sorting settings. Existing rules appear here automatically after upgrade.
 
 ## Torrent clients and storage
 
-All client instances are peers. Legacy qBit names and canonical TorrentClient
-sections share the same editor. qBittorrent is the shipped adapter; another product
+All client instances are peers. All clients use the same `[TorrentClient.<id>]` editor. Existing client IDs are unchanged by migration. qBittorrent is the shipped adapter; another product
 requires an installed client factory and its capabilities.
 
 DownloadPath is a client-visible default root. Existing category save paths are
@@ -120,6 +119,6 @@ occur. [Torrent configuration](../configuration/torrents.md#stallcheckavailabili
 
 Open **Maintenance** from the sidebar. The torrent-client editor shows a compact summary and an **Open Shared Settings** shortcut selecting that saved client. Save a new or renamed client before using it. The shortcut preserves other unsaved client edits.
 
-The ten tools are grouped under **Recovery**, **Organization**, and **Storage**. Tool settings and actions are visible on each category page. Preview results stay with the category that created them. **Shared Settings** holds scope, mappings, recycling, and safeguards. **Recent Runs** shows run history. Save and Discard affect only the selected client's maintenance settings.
+The maintenance tools are grouped under **Recovery**, **Organization**, and **Storage**. Tool settings and actions are visible on each category page. Preview results stay with the category that created them. **Shared Settings** holds scope, mappings, recycling, and safeguards. **Recent Runs** shows run history. Save and Discard affect only the selected client's maintenance settings.
 
 See [Maintenance configuration](../configuration/maintenance.md) and [workflow](../features/torrent-maintenance.md).

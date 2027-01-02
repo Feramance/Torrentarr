@@ -1,7 +1,55 @@
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+
 namespace Torrentarr.Infrastructure.ApiClients.Arr;
 
 internal static class ArrQueuePaging
 {
+    private const string InvalidQueue = "Arr queue response lacks complete valid evidence; preserving previous queue state.";
+    private static readonly string[] OptionalStrings =
+        ["downloadId", "downloadClient", "outputPath", "trackedDownloadState", "trackedDownloadStatus", "status"];
+
+    internal static T ReadPage<T>(string? content, int requestedPage) where T : class
+    {
+        try
+        {
+            return ValidatePage(ArrEvidenceJson.Read(content, DateParseHandling.None), requestedPage).ToObject<T>()
+                ?? throw new JsonSerializationException("Invalid queue payload.");
+        }
+        catch (Exception ex) when (ex is JsonException or OverflowException or InvalidCastException)
+        {
+            throw new IOException(InvalidQueue);
+        }
+    }
+
+    internal static JObject ValidatePage(JToken evidence, int requestedPage)
+    {
+        if (evidence is not JObject page || HasAmbiguousFields(page)
+            || !IsInteger(page["page"], 1) || page["page"]!.Value<int>() != requestedPage
+            || !IsInteger(page["pageSize"], 1) || !IsInteger(page["totalRecords"], 0)
+            || page["records"] is not JArray records)
+            throw new IOException(InvalidQueue);
+
+        var size = page["pageSize"]!.Value<int>();
+        var total = page["totalRecords"]!.Value<int>();
+        var remaining = Math.Max(0L, (long)total - (long)(requestedPage - 1) * size);
+        if (records.Count != Math.Min(size, remaining)
+            || records.Any(row => row is not JObject item || HasAmbiguousFields(item)
+                || !IsInteger(item["id"], 1) || OptionalStrings.Any(name =>
+                    item.Property(name, StringComparison.OrdinalIgnoreCase) is { } property
+                    && (property.Name != name || property.Value.Type is not (JTokenType.String or JTokenType.Null))))
+            || records.Select(row => row["id"]!.Value<int>()).Distinct().Count() != records.Count)
+            throw new IOException(InvalidQueue);
+
+        return page;
+    }
+
+    private static bool IsInteger(JToken? value, int minimum)
+        => value is JValue { Type: JTokenType.Integer, Value: long number } && number >= minimum && number <= int.MaxValue;
+
+    internal static bool HasAmbiguousFields(JObject value)
+        => value.Properties().Select(property => property.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != value.Count;
+
     internal static async Task<List<T>> ReadAllAsync<T>(Func<int, int, Task<(int Page, int PageSize, int Total, List<T> Records)>> fetch,
         Func<T, int> identity, CancellationToken ct)
     {
@@ -19,7 +67,10 @@ internal static class ArrQueuePaging
             total ??= response.Total;
             size = response.PageSize;
             foreach (var item in response.Records)
-                if (!seen.Add(identity(item))) throw new IOException("Arr queue page repeated an identity; snapshot is incomplete.");
+            {
+                var id = identity(item);
+                if (id <= 0 || !seen.Add(id)) throw new IOException("Arr queue page has an invalid or repeated identity; snapshot is incomplete.");
+            }
             items.AddRange(response.Records);
             if (items.Count == total) return items;
             if (items.Count > total || response.Records.Count == 0 || response.Records.Count < size)

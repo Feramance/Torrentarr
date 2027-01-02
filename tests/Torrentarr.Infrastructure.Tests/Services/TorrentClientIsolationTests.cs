@@ -1,3 +1,5 @@
+using Microsoft.EntityFrameworkCore;
+using Torrentarr.Infrastructure.Database;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
@@ -91,13 +93,28 @@ public sealed class TorrentClientIsolationTests
     }
 
     [Fact]
-    public void SameHashAndRemotePath_HaveIndependentScanState()
+    public async Task SameHashAndRemotePath_HaveIndependentDurableScanState()
     {
-        var tracker = new ImportPathTracker();
-        tracker.MarkScanned("one", "/downloads/movie", "abc");
-        tracker.IsHashAlreadyScanned("ONE", "ABC").Should().BeTrue();
-        tracker.IsHashAlreadyScanned("two", "abc").Should().BeFalse();
-        tracker.IsPathAlreadyScanned("two", "/downloads/movie").Should().BeFalse();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var path = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "fixture-movie"));
+        var binding = new string('A', 64);
+        db.TorrentLibrary.Add(new()
+        {
+            Hash = "abc",
+            QbitInstance = "one",
+            ClientEndpointBinding = binding,
+            TorrentAddedOn = 1,
+            ImportScanPath = ImportScanIdentity.PathKey(path),
+            ImportScanAtTicks = DateTimeOffset.UtcNow.UtcTicks
+        });
+        await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+        var one = new TorrentInfo { Hash = "ABC", ClientInstanceId = "ONE", AddedOn = 1, EndpointBinding = binding };
+        (await ImportScanIdentity.PathClaimsAsync(db, one, path, default)).Should().ContainSingle();
+        one.ClientInstanceId = "two";
+        (await ImportScanIdentity.PathClaimsAsync(db, one, path, default)).Should().BeEmpty();
+        one.ClientInstanceId = "one"; one.EndpointBinding = new string('B', 64);
+        (await ImportScanIdentity.PathClaimsAsync(db, one, path, default)).Should().BeEmpty();
     }
 
     [Fact]
@@ -116,27 +133,27 @@ public sealed class TorrentClientIsolationTests
     public void CanonicalAndLegacyCategories_ResolveTheSameSettings()
     {
         var cfg = new TorrentarrConfig();
-        var legacy = new QBitConfig
+        var legacy = new TorrentClientInstanceConfig
         {
             Host = "fixture",
             ManagedCategories = ["movies"],
             MatchSubcategories = true,
             CategorySeeding = new() { StalledDelay = 40, IgnoreTorrentsYoungerThan = 900 }
         };
-        cfg.QBitInstances["one"] = legacy;
-        var before = CategoryOwnershipHelper.GetQBitOnlyManagedCategories(cfg);
+        cfg.TorrentClients["one"] = legacy;
+        var before = CategoryRoutingHelper.GetQBitOnlyManagedCategories(cfg);
         var torrent = new TorrentInfo { ClientInstanceId = "one", Category = "movies/4k" };
         var settings = TorrentProcessor.ResolveStalledSettings(cfg, torrent, null);
-        cfg.QBitInstances.Remove("one"); cfg.TorrentClients["one"] = legacy;
-        CategoryOwnershipHelper.GetQBitOnlyManagedCategories(cfg).Should().BeEquivalentTo(before);
-        CategoryOwnershipHelper.ResolveOwningCategory(cfg, "movies/4k", "one").Should().Be("movies");
+        cfg.TorrentClients.Remove("one"); cfg.TorrentClients["one"] = legacy;
+        CategoryRoutingHelper.GetQBitOnlyManagedCategories(cfg).Should().BeEquivalentTo(before);
+        CategoryRoutingHelper.ResolveProcessingCategory(cfg, "movies/4k", "one").Should().Be("movies");
         TorrentProcessor.ResolveStalledSettings(cfg, torrent, null).Should().Be(settings);
     }
     [Fact]
     public void DisabledLegacyClient_DoesNotDisableCanonicalPolicy()
     {
         var cfg = new TorrentarrConfig();
-        cfg.QBitInstances["qBit"] = new() { Disabled = true };
+        cfg.TorrentClients["qBit"] = new() { Disabled = true };
         cfg.TorrentClients["other"] = new()
         {
             Host = "fixture",
@@ -166,15 +183,28 @@ public sealed class TorrentClientIsolationTests
         factory.Verify(f => f.Create(It.IsAny<string>(), It.IsAny<TorrentClientInstanceConfig>()), Times.Exactly(2));
     }
     [Fact]
-    public void Cleanup_OnlyRemovesAssociationsUnderItsRoot()
+    public async Task ExactScanRetirementDoesNotClearAnotherClientOrNewerReceipt()
     {
-        var root = Path.Combine(Path.GetTempPath(), "scan-cleanup-" + Guid.NewGuid().ToString("N"));
-        var tracker = new ImportPathTracker();
-        tracker.MarkScanned("one", Path.Combine(root, "one", "missing"), "abc");
-        tracker.MarkScanned("two", Path.Combine(root, "two", "missing"), "abc");
-        tracker.ClearIfFolderEmpty(Path.Combine(root, "one"));
-        tracker.IsHashAlreadyScanned("one", "abc").Should().BeFalse();
-        tracker.IsHashAlreadyScanned("two", "abc").Should().BeTrue();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var binding = new string('A', 64); var now = DateTimeOffset.UtcNow.UtcTicks;
+        foreach (var client in new[] { "one", "two" }) db.TorrentLibrary.Add(new()
+        {
+            Hash = "abc",
+            QbitInstance = client,
+            ClientEndpointBinding = binding,
+            TorrentAddedOn = 1,
+            ImportScanPath = "fixture-path",
+            ImportScanAtTicks = now
+        });
+        await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+        var old = await db.TorrentLibrary.AsNoTracking().SingleAsync(row => row.QbitInstance == "one");
+        await db.TorrentLibrary.Where(row => row.QbitInstance == "one").ExecuteUpdateAsync(setters => setters.SetProperty(row => row.ImportScanAtTicks, now + 1));
+        (await ImportScanIdentity.ClearExactAsync(db, old, true, default)).Should().BeFalse();
+        var current = await db.TorrentLibrary.AsNoTracking().SingleAsync(row => row.QbitInstance == "one");
+        (await ImportScanIdentity.ClearExactAsync(db, current, true, default)).Should().BeTrue();
+        (await db.TorrentLibrary.AsNoTracking().SingleAsync(row => row.QbitInstance == "one")).ImportScanAtTicks.Should().BeNull();
+        (await db.TorrentLibrary.AsNoTracking().SingleAsync(row => row.QbitInstance == "two")).ImportScanAtTicks.Should().Be(now);
     }
     [Theory]
     [InlineData(false)]
@@ -195,7 +225,7 @@ public sealed class TorrentClientIsolationTests
         await manager.ReconcileAsync([], connect: false);
         manager.GetClient("one").Should().BeNull();
         disposable.Verify(c => c.Dispose(), Times.Never);
-        await FluentActions.Awaiting(() => retained.DeleteTorrentsAsync(["abc"], true)).Should().ThrowAsync<ObjectDisposedException>();
+        await FluentActions.Awaiting(() => retained.DeleteTorrentsAsync(["abc"], true)).Should().ThrowAsync<Torrentarr.Infrastructure.Http.MutationNotDispatchedException>();
         client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
         if (requestFails)
         {

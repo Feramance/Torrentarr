@@ -24,6 +24,7 @@ export interface ChangelogModalProps {
   readonly installationType?: MetaResponse["installation_type"];
   readonly updateChannel?: MetaResponse["update_channel"];
   readonly autoUpdateSupported?: boolean;
+  readonly autoUpdateError?: string | null;
   readonly binaryDownloadUrl?: string | null;
   readonly binaryDownloadName?: string | null;
   readonly binaryDownloadSize?: number | null;
@@ -77,6 +78,7 @@ export function ChangelogModal({
   installationType,
   updateChannel = "latest",
   autoUpdateSupported,
+  autoUpdateError = null,
   binaryDownloadUrl = null,
   binaryDownloadName = null,
   binaryDownloadSize = null,
@@ -280,7 +282,10 @@ export function ChangelogModal({
                   className="btn primary"
                   type="button"
                   onClick={onUpdate}
-                  disabled={updateDisabled}
+                  disabled={
+                    updateDisabled ||
+                    Boolean(autoUpdateError || binaryDownloadError)
+                  }
                 >
                   <IconImage src={UpdateIcon} />
                   {updateDisabled ? "Updating..." : "Update Now"}
@@ -309,12 +314,12 @@ export function ChangelogModal({
                     ) : null}
                   </a>
                 ) : null}
-                {isBinaryInstall && binaryDownloadError ? (
+                {isBinaryInstall && (autoUpdateError || binaryDownloadError) ? (
                   <div
                     className="update-status text-danger"
                     style={{ marginTop: "0.5rem" }}
                   >
-                    {binaryDownloadError}
+                    {autoUpdateError || binaryDownloadError}
                   </div>
                 ) : null}
               </>

@@ -59,10 +59,11 @@ internal static class SearchPacing
     private static async Task<int?> ReadDownloadsAsync(TorrentarrConfig config, ArrInstanceConfig arr,
         ITorrentClientRegistry? registry, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(arr.Category)) return null;
+        var category = CategoryPathHelper.NormalizeCategory(arr.Category);
+        if (category.Length == 0) return null;
         var scoped = config.GetAllTorrentClients()
             .Where(pair => !pair.Value.Disabled && !string.IsNullOrWhiteSpace(pair.Value.Host) && pair.Value.Host != "CHANGE_ME"
-                && CategoryPathHelper.CategoryEquals(arr.Category, CategoryOwnershipHelper.ResolveOwningCategory(config, arr.Category, pair.Key)))
+                && CategoryRoutingHelper.MatchesArrCategoryRoute(config, arr, category, pair.Key))
             .Select(pair => (pair.Key, Client: registry?.GetClient(pair.Key))).ToArray();
         if (scoped.Length == 0 || scoped.Any(pair => pair.Client == null)) return null;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -82,10 +83,11 @@ internal static class SearchPacing
 
     internal static int? CountActive(TorrentarrConfig config, ArrInstanceConfig arr, string clientId, IEnumerable<TorrentInfo> torrents)
     {
+        if (CategoryPathHelper.NormalizeCategory(arr.Category).Length == 0) return null;
         var active = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var torrent in torrents)
         {
-            if (!CategoryPathHelper.CategoryEquals(arr.Category, CategoryOwnershipHelper.ResolveOwningCategory(config, torrent.Category, clientId)))
+            if (!CategoryRoutingHelper.MatchesArrCategoryRoute(config, arr, torrent.Category, clientId))
                 continue;
             var state = torrent.State?.ToLowerInvariant();
             if (state is not ("downloading" or "forceddl" or "forceddownloading" or "metadl" or "forcedmetadl"
@@ -109,33 +111,48 @@ internal static class SearchPacing
         try
         {
             var since = DateTimeOffset.FromUnixTimeSeconds(Math.Max(0, clock.GetUtcNow().ToUnixTimeSeconds() - arr.Search.RecentGrabCooldownMinutes * 60L));
-            var data = await ArrActivityCollector.ReadAsync(arr, $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType=1", timeout.Token);
-            return ReadGrabDates(arr.Type, data, clock.GetUtcNow().ToUnixTimeSeconds());
+            var field = GrabField(arr.Type);
+            if (field == null) return null;
+            var dates = new Dictionary<int, long>();
+            var invalid = false;
+            await ArrActivityCollector.ReadAsync(arr, $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType=1", timeout.Token,
+                row =>
+                {
+                    if (!invalid && !AddGrabDate(row, field, dates)) invalid = true;
+                    return false; // The complete history is validated, but no raw event survives the read.
+                });
+            var observedAt = clock.GetUtcNow().ToUnixTimeSeconds();
+            return invalid || dates.Values.Any(at => at > observedAt) ? null : dates;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception) { return null; }
     }
 
+    private static string? GrabField(string type) => type.ToLowerInvariant() switch
+    {
+        "radarr" => "movieId",
+        "sonarr" => "episodeId",
+        "lidarr" => "albumId",
+        "readarr" => "bookId",
+        _ => null
+    };
+
+    private static bool AddGrabDate(JObject entry, string field, Dictionary<int, long> dates, long latestAllowed = long.MaxValue)
+    {
+        if (entry["eventType"]?.Value<string>()?.ToLowerInvariant() is not ("grabbed" or "1")) return true;
+        var at = ArrActivityCollector.EvidenceTimestamp(entry["date"]);
+        if (!int.TryParse(entry[field]?.Value<string>(), out var id) || id <= 0 || at < 0 || at > latestAllowed) return false;
+        dates[id] = Math.Max(dates.GetValueOrDefault(id), at);
+        return true;
+    }
+
     internal static IReadOnlyDictionary<int, long>? ReadGrabDates(string type, JArray history, long now)
     {
-        var field = type.ToLowerInvariant() switch
-        {
-            "radarr" => "movieId",
-            "sonarr" => "episodeId",
-            "lidarr" => "albumId",
-            "readarr" => "bookId",
-            _ => null
-        };
+        var field = GrabField(type);
         if (field == null) return null;
         var dates = new Dictionary<int, long>();
         foreach (var token in history)
-        {
-            if (token is not JObject entry) return null;
-            if (entry["eventType"]?.Value<string>()?.ToLowerInvariant() is not ("grabbed" or "1")) continue;
-            var at = ArrActivityCollector.EvidenceTimestamp(entry["date"]);
-            if (!int.TryParse(entry[field]?.Value<string>(), out var id) || id <= 0 || at < 0 || at > now) return null;
-            dates[id] = Math.Max(dates.GetValueOrDefault(id), at);
-        }
+            if (token is not JObject entry || !AddGrabDate(entry, field, dates, now)) return null;
         return dates;
     }
 }

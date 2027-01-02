@@ -23,6 +23,8 @@ import ReactMarkdown from "react-markdown";
 import { get } from "lodash-es";
 import {
   testArrConnection,
+  getArrRejectionRules,
+  type ArrRejectionRulesResponse,
   sendIssueAlertTest,
   setPassword as apiSetPassword,
   type TestConnectionResponse,
@@ -38,10 +40,11 @@ import DeleteIcon from "../../icons/trash.svg";
 import SaveIcon from "../../icons/check-mark.svg";
 import RefreshIcon from "../../icons/refresh-arrow.svg";
 import { safeClick } from "../../utils/safeClick";
-import { getArrFieldSets, QBIT_FIELDS } from "./configFields";
+import { getArrFieldSets, getClientFields } from "./configFields";
 import {
   ArrTorrentSummary,
   CategoryOverlapAlert,
+  ConfigFieldsLock,
   FieldGroup,
 } from "./configFieldComponents";
 import {
@@ -140,6 +143,7 @@ function ConfigModalActions({
 }
 
 interface InstanceModalOptions {
+  saving?: boolean;
   editorRef?: React.Ref<HTMLDivElement>;
   fieldSearch?: React.ReactNode;
   onCancel?: () => void;
@@ -174,6 +178,7 @@ export function ArrInstanceModal({
   onSave,
   onDelete,
   overlapWarnings,
+  saving = false,
   saveDisabled = false,
   saveBlockedReason,
   editorRef,
@@ -192,6 +197,7 @@ export function ArrInstanceModal({
   } = getArrFieldSets(keyName);
   const [nameError, setNameError] = useState("");
   const [savingModal, setSavingModal] = useState(false);
+  const editorLocked = savingModal || saving;
   const uri = get(state, ["URI"]) as string | undefined;
   const apiKey = get(state, ["APIKey"]) as string | undefined;
   const skipTlsVerify = get(state, ["SkipTLSVerify"]) === true;
@@ -215,6 +221,59 @@ export function ArrInstanceModal({
   }>();
   const result = test?.connection === connection ? test.result : undefined;
   const testing = result === null;
+  const [rejectionRules, setRejectionRules] = useState<{
+    connection: typeof connection;
+    result: ArrRejectionRulesResponse | null;
+  }>();
+  const currentRules =
+    rejectionRules?.connection === connection
+      ? rejectionRules.result
+      : undefined;
+  // Separate from the normal connection test/save gate. Unknown versions never display a guessed catalogue.
+  useEffect(() => {
+    if (!uri?.trim() || !apiKey?.trim() || !arrType) return;
+    const controller = new AbortController();
+    const request = {
+      arrType,
+      uri,
+      skipTlsVerify,
+      ...(apiKey.trim() === REDACTED_PLACEHOLDER
+        ? { instanceKey: diskKey }
+        : { apiKey }),
+    };
+    let next: ReturnType<typeof setTimeout>;
+    async function refresh() {
+      setRejectionRules({ connection, result: null });
+      try {
+        const response = await getArrRejectionRules(request, controller.signal);
+        if (!controller.signal.aborted)
+          setRejectionRules({ connection, result: response });
+      } catch {
+        if (!controller.signal.aborted)
+          setRejectionRules({
+            connection,
+            result: { version: null, options: [] },
+          });
+      } finally {
+        if (!controller.signal.aborted) next = setTimeout(refresh, 30000);
+      }
+    }
+    next = setTimeout(refresh, 300);
+    return () => {
+      controller.abort();
+      clearTimeout(next);
+    };
+  }, [connection, uri, apiKey, arrType, skipTlsVerify, diskKey]);
+  const versionedGeneralFields = generalFields.map((field) =>
+    field.ruleOptions === undefined
+      ? field
+      : {
+          ...field,
+          ruleOptions: currentRules?.options ?? [],
+          ruleVersion: uri && apiKey ? currentRules?.version : null,
+          ruleStatus: currentRules?.message,
+        },
+  );
   const tempProfilesEnabled =
     get(state, ["EntrySearch", "UseTempForMissing"]) === true;
 
@@ -265,7 +324,7 @@ export function ArrInstanceModal({
         "Fix validation errors to save."
       : "");
   const handleSave = async () => {
-    if (savingModal || testing) return;
+    if (editorLocked || testing) return;
     if (blockedReason) {
       focusFirstValidationError(validationErrors);
       return;
@@ -291,7 +350,7 @@ export function ArrInstanceModal({
   return (
     <ConfigModalPortal
       onDismiss={() => {
-        if (!savingModal) onCancel();
+        if (!editorLocked) onCancel();
       }}
       returnFocus={returnFocus}
     >
@@ -313,77 +372,50 @@ export function ArrInstanceModal({
               className="btn ghost"
               type="button"
               onClick={safeClick(onCancel)}
-              disabled={savingModal}
+              disabled={editorLocked}
               aria-label="Close"
             >
               Close
             </button>
           </div>
           <div className="modal-body">
-            {fieldSearch}
-            <ArrTorrentSummary state={state} />
-            <CategoryOverlapAlert messages={overlapWarnings} />
-            {arrGeneralGroups(generalFields).map((group) => (
+            <ConfigFieldsLock disabled={editorLocked}>
+              {fieldSearch}
+              <ArrTorrentSummary state={state} />
+              <CategoryOverlapAlert messages={overlapWarnings} />
+              {arrGeneralGroups(versionedGeneralFields).map((group) => (
+                <FieldGroup
+                  key={group.title}
+                  title={group.title}
+                  fields={group.fields}
+                  state={state}
+                  basePath={[]}
+                  onChange={(path, def, value) =>
+                    onChange([keyName, ...path], def, value)
+                  }
+                  onRenameSection={onRename}
+                  onNameError={setNameError}
+                  sectionKey={keyName}
+                  validationErrors={validationErrors}
+                />
+              ))}
+              {arrSearchGroups(entryFields).map((group) => (
+                <FieldGroup
+                  key={group.title}
+                  title={group.title}
+                  fields={group.fields}
+                  state={state}
+                  basePath={[]}
+                  onChange={(path, def, value) =>
+                    onChange([keyName, ...path], def, value)
+                  }
+                  sectionKey={keyName}
+                  validationErrors={validationErrors}
+                />
+              ))}
               <FieldGroup
-                key={group.title}
-                title={group.title}
-                fields={group.fields}
-                state={state}
-                basePath={[]}
-                onChange={(path, def, value) =>
-                  onChange([keyName, ...path], def, value)
-                }
-                onRenameSection={onRename}
-                onNameError={setNameError}
-                sectionKey={keyName}
-                validationErrors={validationErrors}
-              />
-            ))}
-            {arrSearchGroups(entryFields).map((group) => (
-              <FieldGroup
-                key={group.title}
-                title={group.title}
-                fields={group.fields}
-                state={state}
-                basePath={[]}
-                onChange={(path, def, value) =>
-                  onChange([keyName, ...path], def, value)
-                }
-                sectionKey={keyName}
-                validationErrors={validationErrors}
-              />
-            ))}
-            <FieldGroup
-              title="Quality profiles"
-              fields={qualityFields}
-              state={state}
-              basePath={[]}
-              onChange={(path, def, value) =>
-                onChange([keyName, ...path], def, value)
-              }
-              sectionKey={keyName}
-              validationErrors={validationErrors}
-            />
-            {tempProfilesEnabled && (
-              <FieldGroup
-                title="Quality Profile Mappings"
-                fields={[]}
-                state={state}
-                basePath={[]}
-                onChange={(path, def, value) =>
-                  onChange([keyName, ...path], def, value)
-                }
-                sectionKey={keyName}
-                qualityProfiles={
-                  result?.success ? result.qualityProfiles : undefined
-                }
-                validationErrors={validationErrors}
-              />
-            )}
-            {entryOmbiFields.length > 0 && (
-              <FieldGroup
-                title="Ombi Integration"
-                fields={entryOmbiFields}
+                title="Quality profiles"
+                fields={qualityFields}
                 state={state}
                 basePath={[]}
                 onChange={(path, def, value) =>
@@ -392,12 +424,66 @@ export function ArrInstanceModal({
                 sectionKey={keyName}
                 validationErrors={validationErrors}
               />
-            )}
-            {entryOverseerrFields.length > 0 && (
+              {tempProfilesEnabled && (
+                <FieldGroup
+                  title="Quality Profile Mappings"
+                  fields={[]}
+                  state={state}
+                  basePath={[]}
+                  onChange={(path, def, value) =>
+                    onChange([keyName, ...path], def, value)
+                  }
+                  sectionKey={keyName}
+                  qualityProfiles={
+                    result?.success ? result.qualityProfiles : undefined
+                  }
+                  validationErrors={validationErrors}
+                />
+              )}
+              {entryOmbiFields.length > 0 && (
+                <FieldGroup
+                  title="Ombi Integration"
+                  fields={entryOmbiFields}
+                  state={state}
+                  basePath={[]}
+                  onChange={(path, def, value) =>
+                    onChange([keyName, ...path], def, value)
+                  }
+                  sectionKey={keyName}
+                  validationErrors={validationErrors}
+                />
+              )}
+              {entryOverseerrFields.length > 0 && (
+                <FieldGroup
+                  title="Seerr Integration"
+                  description="Supports the legacy Overseerr API and existing Overseerr configuration."
+                  fields={entryOverseerrFields}
+                  state={state}
+                  basePath={[]}
+                  onChange={(path, def, value) =>
+                    onChange([keyName, ...path], def, value)
+                  }
+                  sectionKey={keyName}
+                  validationErrors={validationErrors}
+                />
+              )}
+              {arrTorrentGroups(torrentFields).map((group) => (
+                <FieldGroup
+                  key={group.title}
+                  title={group.title}
+                  fields={group.fields}
+                  state={state}
+                  basePath={[]}
+                  onChange={(path, def, value) =>
+                    onChange([keyName, ...path], def, value)
+                  }
+                  sectionKey={keyName}
+                  validationErrors={validationErrors}
+                />
+              ))}
               <FieldGroup
-                title="Seerr Integration"
-                description="Supports the legacy Overseerr API and existing Overseerr configuration."
-                fields={entryOverseerrFields}
+                title="Seeding"
+                fields={seedingFields}
                 state={state}
                 basePath={[]}
                 onChange={(path, def, value) =>
@@ -406,32 +492,7 @@ export function ArrInstanceModal({
                 sectionKey={keyName}
                 validationErrors={validationErrors}
               />
-            )}
-            {arrTorrentGroups(torrentFields).map((group) => (
-              <FieldGroup
-                key={group.title}
-                title={group.title}
-                fields={group.fields}
-                state={state}
-                basePath={[]}
-                onChange={(path, def, value) =>
-                  onChange([keyName, ...path], def, value)
-                }
-                sectionKey={keyName}
-                validationErrors={validationErrors}
-              />
-            ))}
-            <FieldGroup
-              title="Seeding"
-              fields={seedingFields}
-              state={state}
-              basePath={[]}
-              onChange={(path, def, value) =>
-                onChange([keyName, ...path], def, value)
-              }
-              sectionKey={keyName}
-              validationErrors={validationErrors}
-            />
+            </ConfigFieldsLock>
           </div>
           {blockedReason ? (
             <div className="modal-footer-note" role="status">
@@ -460,7 +521,7 @@ export function ArrInstanceModal({
                 className="btn danger"
                 type="button"
                 onClick={safeClick(onDelete)}
-                disabled={savingModal}
+                disabled={editorLocked}
               >
                 <IconImage src={DeleteIcon} />
                 Delete
@@ -471,7 +532,7 @@ export function ArrInstanceModal({
                 className="btn secondary"
                 type="button"
                 onClick={() => void handleTestConnection()}
-                disabled={testing || savingModal}
+                disabled={testing || editorLocked}
               >
                 {testing ? (
                   <>
@@ -486,7 +547,7 @@ export function ArrInstanceModal({
                 className="btn ghost"
                 type="button"
                 onClick={safeClick(onCancel)}
-                disabled={savingModal}
+                disabled={editorLocked}
               >
                 Cancel
               </button>
@@ -494,11 +555,11 @@ export function ArrInstanceModal({
                 className="btn primary"
                 type="button"
                 onClick={() => void handleSave()}
-                disabled={savingModal || testing}
+                disabled={editorLocked || testing}
                 title={blockedReason || undefined}
               >
                 <IconImage src={SaveIcon} />
-                {savingModal ? "Saving..." : "Save"}
+                {editorLocked ? "Saving..." : "Save"}
               </button>
             </div>
           </div>
@@ -548,7 +609,7 @@ export function QbitInstanceModal({
   manageClientId,
   fieldPathPrefix,
   keyName,
-  fields = QBIT_FIELDS,
+  fields = getClientFields(),
   state,
   onChange,
   onRename,
@@ -558,6 +619,7 @@ export function QbitInstanceModal({
   onSave,
   onDelete,
   overlapWarnings,
+  saving = false,
   saveDisabled = false,
   saveBlockedReason,
   editorRef,
@@ -567,6 +629,7 @@ export function QbitInstanceModal({
 }: QbitInstanceModalProps): JSX.Element {
   const [nameError, setNameError] = useState("");
   const [savingModal, setSavingModal] = useState(false);
+  const editorLocked = savingModal || saving;
   const monitors: unknown = get(state, "FreeSpace");
   const migrationNotices: unknown = get(state, "Migration.Notices");
   const canKeepProtectionOff =
@@ -588,7 +651,7 @@ export function QbitInstanceModal({
         "Fix validation errors to save."
       : "");
   const handleDone = async (keepProtectionOff = false) => {
-    if (savingModal) return;
+    if (editorLocked) return;
     if (blockedReason) {
       focusFirstValidationError(validationErrors);
       return;
@@ -605,7 +668,7 @@ export function QbitInstanceModal({
   return (
     <ConfigModalPortal
       onDismiss={() => {
-        if (!savingModal) onCancel();
+        if (!editorLocked) onCancel();
       }}
       returnFocus={returnFocus}
     >
@@ -627,103 +690,107 @@ export function QbitInstanceModal({
               className="btn ghost"
               type="button"
               onClick={safeClick(onCancel)}
-              disabled={savingModal}
+              disabled={editorLocked}
               aria-label="Close"
             >
               Close
             </button>
           </div>
           <div className="modal-body config-modal__client-layout">
-            <aside
-              className="config-modal__summary"
-              aria-label="How torrents are handled"
-              tabIndex={0}
-            >
-              <QbitTorrentSummary state={state} />
-            </aside>
-            <div className="config-modal__fields">
-              {fieldSearch}
-              <CategoryOverlapAlert messages={overlapWarnings} />
-              {clientGroups(fields)
-                .filter(
-                  (group) =>
-                    !["Manage", "Storage", "Torrent automation"].includes(
-                      group.title,
-                    ),
-                )
-                .map((group) => (
-                  <React.Fragment key={group.title}>
-                    <FieldGroup
-                      title={
-                        group.fields.length === 1 &&
-                        group.fields[0]?.type === "collection"
-                          ? null
-                          : group.title
-                      }
-                      fields={group.fields}
-                      state={state}
-                      basePath={[]}
-                      onChange={(path, def, value) =>
-                        onChange([keyName, ...path], def, value)
-                      }
-                      onRenameSection={onRename}
-                      onNameError={setNameError}
-                      sectionKey={fieldPathPrefix ?? keyName}
-                      validationErrors={validationErrors}
-                    />
-                    {group.fields[0]?.path?.at(-1) === "FreeSpace" &&
-                      canKeepProtectionOff && (
-                        <button
-                          type="button"
-                          className="btn"
-                          disabled={
-                            savingModal ||
-                            saveDisabled ||
-                            validationErrors.length > 0
-                          }
-                          onClick={() => void handleDone(true)}
-                        >
-                          Keep free-space protection off
-                        </button>
-                      )}
-                  </React.Fragment>
-                ))}
-              <div className="config-section">
-                <h3>Maintenance</h3>
-                <p>
-                  Configure recovery, organization, and storage tools under
-                  Settings.
-                </p>
-                <p>
-                  {(state as ConfigDocument)?.Maintenance &&
-                  ((state as ConfigDocument).Maintenance as ConfigDocument)
-                    .Enabled
-                    ? "Maintenance enabled"
-                    : "Maintenance disabled"}
-                </p>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={!manageClientId}
-                  onClick={() => {
-                    onClose();
-                    requestNavigateTab({
-                      tab: "maintenance",
-                      manageClientId,
-                      preserveConfigDraft: true,
-                    });
-                  }}
-                >
-                  Open Shared Settings
-                </button>
-                {!manageClientId && (
+            <ConfigFieldsLock disabled={editorLocked}>
+              <aside
+                className="config-modal__summary"
+                aria-label="How torrents are handled"
+                tabIndex={0}
+              >
+                <QbitTorrentSummary state={state} />
+              </aside>
+              <div className="config-modal__fields">
+                {fieldSearch}
+                <CategoryOverlapAlert messages={overlapWarnings} />
+                {clientGroups(fields)
+                  .filter(
+                    (group) =>
+                      !["Manage", "Storage", "Torrent automation"].includes(
+                        group.title,
+                      ),
+                  )
+                  .map((group) => (
+                    <React.Fragment key={group.title}>
+                      <FieldGroup
+                        title={
+                          group.fields.length === 1 &&
+                          group.fields[0]?.type === "collection"
+                            ? null
+                            : group.title
+                        }
+                        fields={group.fields}
+                        state={state}
+                        basePath={[]}
+                        onChange={(path, def, value) =>
+                          onChange([keyName, ...path], def, value)
+                        }
+                        onRenameSection={onRename}
+                        onNameError={setNameError}
+                        sectionKey={
+                          fieldPathPrefix ?? `TorrentClient.${keyName}`
+                        }
+                        validationErrors={validationErrors}
+                      />
+                      {group.fields[0]?.path?.at(-1) === "FreeSpace" &&
+                        canKeepProtectionOff && (
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={
+                              editorLocked ||
+                              saveDisabled ||
+                              validationErrors.length > 0
+                            }
+                            onClick={() => void handleDone(true)}
+                          >
+                            Keep free-space protection off
+                          </button>
+                        )}
+                    </React.Fragment>
+                  ))}
+                <div className="config-section">
+                  <h3>Maintenance</h3>
                   <p>
-                    Save this client and its name before opening Shared
+                    Configure recovery, organization, and storage tools under
                     Settings.
                   </p>
-                )}
+                  <p>
+                    {(state as ConfigDocument)?.Maintenance &&
+                    ((state as ConfigDocument).Maintenance as ConfigDocument)
+                      .Enabled
+                      ? "Maintenance enabled"
+                      : "Maintenance disabled"}
+                  </p>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!manageClientId}
+                    onClick={() => {
+                      onClose();
+                      requestNavigateTab({
+                        tab: "maintenance",
+                        manageClientId,
+                        preserveConfigDraft: true,
+                      });
+                    }}
+                  >
+                    Open Shared Settings
+                  </button>
+                  {!manageClientId && (
+                    <p>
+                      Save this client and its name before opening Shared
+                      Settings.
+                    </p>
+                  )}
+                </div>
               </div>
-            </div>
+            </ConfigFieldsLock>
           </div>
           {blockedReason ? (
             <div className="modal-footer-note" role="status">
@@ -741,7 +808,7 @@ export function QbitInstanceModal({
                 className="btn danger"
                 type="button"
                 onClick={safeClick(onDelete)}
-                disabled={savingModal}
+                disabled={editorLocked}
               >
                 <IconImage src={DeleteIcon} />
                 Delete
@@ -751,7 +818,7 @@ export function QbitInstanceModal({
               className="btn ghost"
               type="button"
               onClick={safeClick(onCancel)}
-              disabled={savingModal}
+              disabled={editorLocked}
             >
               Cancel
             </button>
@@ -759,11 +826,11 @@ export function QbitInstanceModal({
               className="btn primary"
               type="button"
               onClick={() => void handleDone()}
-              disabled={savingModal}
+              disabled={editorLocked}
               title={blockedReason || undefined}
             >
               <IconImage src={SaveIcon} />
-              {savingModal ? "Saving..." : "Save"}
+              {editorLocked ? "Saving..." : "Save"}
             </button>
           </div>
         </div>
@@ -773,6 +840,7 @@ export function QbitInstanceModal({
 }
 
 export interface SimpleConfigModalProps {
+  saving?: boolean;
   inline?: boolean;
   title: string;
   section: SimpleConfigSection;
@@ -800,6 +868,7 @@ export function SimpleConfigModal({
   onSave,
   showLiveSettings = false,
   onSetPassword,
+  saving = false,
   saveDisabled = false,
   saveBlockedReason,
   inline = false,
@@ -808,6 +877,7 @@ export function SimpleConfigModal({
   const webUI = useWebUI();
   const { push } = useToast();
   const [savingModal, setSavingModal] = useState(false);
+  const editorLocked = savingModal || saving;
   const [testingAlerts, setTestingAlerts] = useState(false);
 
   async function testAlerts() {
@@ -832,7 +902,7 @@ export function SimpleConfigModal({
         "Fix validation errors to save."
       : "";
   const handleSave = async () => {
-    if (!onSave || savingModal) return;
+    if (!onSave || editorLocked) return;
     if (blockedReason) {
       focusFirstValidationError(validationErrors);
       return;
@@ -865,114 +935,126 @@ export function SimpleConfigModal({
           {onClose && (
             <div className="modal-header">
               <h2 id={`${title.replace(/\s+/g, "-")}-modal-title`}>{title}</h2>
-              <button type="button" className="btn ghost" onClick={onClose}>
+              <button
+                type="button"
+                className="btn ghost"
+                disabled={editorLocked}
+                onClick={onClose}
+              >
                 <IconImage src={CloseIcon} />
                 Close
               </button>
             </div>
           )}
           <div className={`modal-body${inline ? " section-stack" : ""}`}>
-            {simpleGroups(section, fields).map((group) => (
-              <FieldGroup
-                key={group.title}
-                title={group.title}
-                fields={
-                  showLiveSettings
-                    ? group.fields.filter(
-                        (field) =>
-                          !["WebUI.Theme", "WebUI.LiveArr"].includes(
-                            field.path?.join(".") ?? "",
-                          ),
-                      )
-                    : group.fields
-                }
-                state={state}
-                basePath={basePath}
-                onChange={onChange}
-                validationErrors={validationErrors}
-              >
-                {group.title === "Issue alerts" && (
-                  <div className="field--full-width">
-                    <button
-                      className="btn ghost small"
-                      type="button"
-                      disabled={testingAlerts}
-                      onClick={() => void testAlerts()}
-                    >
-                      {testingAlerts ? "Sending test…" : "Send test"}
-                    </button>
-                    <p className="hint">Uses the saved webhook destination.</p>
-                  </div>
-                )}
-                {group.title === "Appearance and live display" && (
-                  <div className="field--full-width">
-                    {showLiveSettings && webUI && (
-                      <div className="field-group">
-                        <h3 className="field-group-title">Live Settings</h3>
-                        <div className="field-group-content">
-                          <div className="field">
-                            <LiveSwitch
-                              label="Live Arr queries"
-                              checked={webUI.liveArr}
-                              onChange={webUI.setLiveArr}
-                            />
-                            <p className="field-description">
-                              Query Arr services directly. Local statistics
-                              refresh independently.
-                            </p>
-                          </div>
-                          <div className="field">
-                            <label>Theme</label>
-                            <select
-                              value={webUI.theme}
-                              onChange={(e) =>
-                                webUI.setTheme(themeFromValue(e.target.value))
-                              }
-                            >
-                              {THEME_OPTIONS.map((option) => (
-                                <option key={option.value} value={option.value}>
-                                  {option.label}
-                                </option>
-                              ))}
-                            </select>
-                            <p className="field-description">
-                              WebUI theme (System, Light, Dark, or Midnight)
-                            </p>
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-                {group.title === "Local login" && (
-                  <div className="field--full-width">
-                    {onSetPassword && (
-                      <div className="field-group">
-                        <h3 className="field-group-title">
-                          Password Management
-                        </h3>
-                        <div className="field-group-content">
-                          <div className="field">
-                            <p className="field-description">
-                              Set or change the login password for local auth.
-                              The password hash is stored securely in config and
-                              never exposed via the API.
-                            </p>
-                            <button
-                              className="btn primary"
-                              type="button"
-                              onClick={onSetPassword}
-                            >
-                              Set Password
-                            </button>
+            <ConfigFieldsLock disabled={editorLocked}>
+              {simpleGroups(section, fields).map((group) => (
+                <FieldGroup
+                  key={group.title}
+                  title={group.title}
+                  fields={
+                    showLiveSettings
+                      ? group.fields.filter(
+                          (field) =>
+                            !["WebUI.Theme", "WebUI.LiveArr"].includes(
+                              field.path?.join(".") ?? "",
+                            ),
+                        )
+                      : group.fields
+                  }
+                  state={state}
+                  basePath={basePath}
+                  onChange={onChange}
+                  validationErrors={validationErrors}
+                >
+                  {group.title === "Issue alerts" && (
+                    <div className="field--full-width">
+                      <button
+                        className="btn ghost small"
+                        type="button"
+                        disabled={testingAlerts}
+                        onClick={() => void testAlerts()}
+                      >
+                        {testingAlerts ? "Sending test…" : "Send test"}
+                      </button>
+                      <p className="hint">
+                        Uses the saved webhook destination.
+                      </p>
+                    </div>
+                  )}
+                  {group.title === "Appearance and live display" && (
+                    <div className="field--full-width">
+                      {showLiveSettings && webUI && (
+                        <div className="field-group">
+                          <h3 className="field-group-title">Live Settings</h3>
+                          <div className="field-group-content">
+                            <div className="field">
+                              <LiveSwitch
+                                label="Live Arr queries"
+                                checked={webUI.liveArr}
+                                onChange={webUI.setLiveArr}
+                              />
+                              <p className="field-description">
+                                Query Arr services directly. Local statistics
+                                refresh independently.
+                              </p>
+                            </div>
+                            <div className="field">
+                              <label>Theme</label>
+                              <select
+                                value={webUI.theme}
+                                onChange={(e) =>
+                                  webUI.setTheme(themeFromValue(e.target.value))
+                                }
+                              >
+                                {THEME_OPTIONS.map((option) => (
+                                  <option
+                                    key={option.value}
+                                    value={option.value}
+                                  >
+                                    {option.label}
+                                  </option>
+                                ))}
+                              </select>
+                              <p className="field-description">
+                                WebUI theme (System, Light, Dark, or Midnight)
+                              </p>
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    )}{" "}
-                  </div>
-                )}
-              </FieldGroup>
-            ))}
+                      )}
+                    </div>
+                  )}
+                  {group.title === "Local login" && (
+                    <div className="field--full-width">
+                      {onSetPassword && (
+                        <div className="field-group">
+                          <h3 className="field-group-title">
+                            Password Management
+                          </h3>
+                          <div className="field-group-content">
+                            <div className="field">
+                              <p className="field-description">
+                                Set or change the login password for local auth.
+                                The password hash is stored securely in config
+                                and never exposed via the API.
+                              </p>
+                              <button
+                                className="btn primary"
+                                type="button"
+                                onClick={onSetPassword}
+                              >
+                                Set Password
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )}{" "}
+                    </div>
+                  )}
+                </FieldGroup>
+              ))}
+            </ConfigFieldsLock>
           </div>
           <ConfigModalActions inline={inline}>
             {blockedReason ? (
@@ -986,11 +1068,11 @@ export function SimpleConfigModal({
                   className="btn primary"
                   type="button"
                   onClick={() => void handleSave()}
-                  disabled={savingModal}
+                  disabled={editorLocked}
                   title={blockedReason || undefined}
                 >
                   <IconImage src={SaveIcon} />
-                  {savingModal ? "Saving..." : "Save"}
+                  {editorLocked ? "Saving..." : "Save"}
                 </button>
               ) : onClose ? (
                 <button

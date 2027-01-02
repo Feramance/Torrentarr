@@ -46,8 +46,7 @@ public class TaglessScopingTests
             new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance),
             db,
             config,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
-            new DatabaseRestartCoordinator());
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance));
 
         var seedboxTorrent = new TorrentInfo { Hash = "abc", QBitInstanceName = "qBit-seedbox" };
         var primaryTorrent = new TorrentInfo { Hash = "abc", QBitInstanceName = "qBit" };
@@ -56,26 +55,36 @@ public class TaglessScopingTests
         InvokeHasTag(processor, primaryTorrent, TorrentTags.FreeSpacePaused).Should().BeTrue();
     }
 
-    [Fact]
-    public async Task SeedingService_HasTag_ReadsAllowedSeedingPerQbitInstance()
+    [Theory]
+    [InlineData("radarr")]
+    [InlineData("radarr/4k")]
+    public async Task SeedingService_HasTag_ReadsAllowedSeedingPerQbitInstance(string nativeCategory)
     {
         await using var db = CreateDb();
-        db.TorrentLibrary.AddRange(
-            new TorrentLibrary { Hash = "abc", Category = "radarr", QbitInstance = "qBit", AllowedSeeding = true },
-            new TorrentLibrary { Hash = "abc", Category = "radarr", QbitInstance = "qBit-seedbox", AllowedSeeding = false });
-        await db.SaveChangesAsync();
-
         var config = new TorrentarrConfig { Settings = { Tagless = true } };
+        config.ArrInstances["Arr"] = new() { Type = "radarr", URI = "http://arr.invalid", Category = "radarr", MatchSubcategories = true };
+        var primaryTorrent = new TorrentInfo { Hash = "abc", Category = nativeCategory, QBitInstanceName = "qBit", AddedOn = 1, EndpointBinding = new string('A', 64) };
+        var seedboxTorrent = new TorrentInfo { Hash = "abc", Category = nativeCategory, QBitInstanceName = "qBit-seedbox", AddedOn = 1, EndpointBinding = new string('B', 64) };
+        var primary = new TorrentLibrary { Hash = "abc", QbitInstance = "qBit", AllowedSeeding = true };
+        var seedbox = new TorrentLibrary { Hash = "abc", QbitInstance = "qBit-seedbox", AllowedSeeding = false };
+        TorrentLibraryIdentity.Bind(primary, primaryTorrent, config);
+        TorrentLibraryIdentity.Bind(seedbox, seedboxTorrent, config);
+        primary.Category.Should().Be("radarr");
+        primary.ClientCategory.Should().Be(nativeCategory);
+        db.TorrentLibrary.AddRange(primary, seedbox);
+        await db.SaveChangesAsync();
         var svc = new SeedingService(
             NullLogger<SeedingService>.Instance,
             db,
             config,
             new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance));
 
-        var seedboxTorrent = new TorrentInfo { Hash = "abc", QBitInstanceName = "qBit-seedbox" };
-        var primaryTorrent = new TorrentInfo { Hash = "abc", QBitInstanceName = "qBit" };
-
         InvokeHasTag(svc, seedboxTorrent, TorrentTags.AllowedSeeding).Should().BeFalse();
         InvokeHasTag(svc, primaryTorrent, TorrentTags.AllowedSeeding).Should().BeTrue();
+        primaryTorrent.Category = "radarr/other";
+        InvokeHasTag(svc, primaryTorrent, TorrentTags.AllowedSeeding).Should().BeFalse();
+        primaryTorrent.Category = nativeCategory;
+        primaryTorrent.EndpointBinding = null;
+        InvokeHasTag(svc, primaryTorrent, TorrentTags.AllowedSeeding).Should().BeFalse();
     }
 }

@@ -38,13 +38,11 @@ REM Build frontend
 echo Building React frontend...
 cd webui
 
-if not exist "node_modules" (
-    echo Installing npm dependencies...
-    call npm install
-    if %ERRORLEVEL% NEQ 0 (
-        echo [91m✗ npm install failed[0m
-        exit /b 1
-    )
+echo Installing npm dependencies from the lockfile...
+call npm ci
+if %ERRORLEVEL% NEQ 0 (
+    echo [91m✗ npm ci failed[0m
+    exit /b 1
 )
 
 echo Building production bundle...

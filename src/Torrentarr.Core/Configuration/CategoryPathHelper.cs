@@ -45,61 +45,94 @@ public static class CategoryPathHelper
         return c.StartsWith(p + Separator, StringComparison.Ordinal);
     }
 
-    public static bool HasSubcategorySeparator(object? value)
-        => (value?.ToString() ?? "").Contains(Separator);
-
     /// <summary>
     /// Returns the configured key that owns <paramref name="category"/> (or null).
     /// With <paramref name="prefix"/> false: exact match after normalization.
     /// With <paramref name="prefix"/> true: longest configured ancestor wins.
     /// </summary>
     public static string? MatchesConfigured(string category, IEnumerable<string> configured, bool prefix = false)
+        => MatchesObserved(NormalizeCategory(category), configured, prefix);
+
+    /// <summary>Special-category commands use the configured native name, never a normalized alias.</summary>
+    public static string SpecialCategoryTarget(string? configured)
+        => string.IsNullOrWhiteSpace(configured) ? "" : configured;
+
+    public static bool MatchesSpecialCategory(string? category, string? configured)
+        => !string.IsNullOrEmpty(category) && string.Equals(category, SpecialCategoryTarget(configured), StringComparison.Ordinal);
+
+    /// <summary>Match a raw native category without treating distinct case or whitespace as aliases.</summary>
+    public static string? MatchesObserved(string? category, IEnumerable<string> configured, bool prefix = false)
     {
-        var target = NormalizeCategory(category);
-        if (target.Length == 0)
-            return null;
-
-        var normalised = configured
-            .Select(raw => NormalizeCategory(raw))
-            .Where(n => n.Length > 0)
-            .Distinct(StringComparer.Ordinal)
-            .Select(n => (Norm: n, Original: n))
-            .ToList();
-
-        if (normalised.Count == 0)
-            return null;
-
-        foreach (var (norm, original) in normalised)
+        if (string.IsNullOrEmpty(category)) return null;
+        string? best = null;
+        foreach (var raw in configured)
         {
-            if (string.Equals(norm, target, StringComparison.Ordinal))
-                return original;
+            var key = NormalizeCategory(raw);
+            if (key.Length == 0) continue;
+            if (string.Equals(category, key, StringComparison.Ordinal)) return key;
+            if (prefix && category.StartsWith(key + Separator, StringComparison.Ordinal)
+                && (best == null || key.Length > best.Length))
+                best = key;
         }
 
-        if (!prefix)
-            return null;
-
-        (int Depth, string Original)? best = null;
-        foreach (var (norm, original) in normalised)
-        {
-            if (!IsSubcategoryOf(target, norm))
-                continue;
-            var depth = norm.Count(c => c == Separator) + 1;
-            if (best is null || depth > best.Value.Depth)
-                best = (depth, original);
-        }
-
-        return best?.Original;
+        return best;
     }
+
+    // Stock qBit allows internal whitespace in a segment. Preserve that literal native identity;
+    // only legacy invalid separators retain the historic normalization behavior.
+    public static string SeedingOverrideCategory(string? name)
+    {
+        var raw = name?.Trim() ?? "";
+        return raw.StartsWith(Separator) || raw.EndsWith(Separator) || raw.Contains("//", StringComparison.Ordinal)
+            || raw.Contains('\\') ? NormalizeCategory(raw) : raw;
+    }
+
+    private static bool MatchesSeedingCategory(string category, string key, bool descendants)
+        => key.Length > 0 && (category.Equals(key, StringComparison.Ordinal)
+            || descendants && category.StartsWith(key + Separator, StringComparison.Ordinal));
 
     public static CategorySeedingCategoryOverride? FindSeedingOverride(
         CategorySeedingConfig defaults, string? category, bool matchSubcategories)
     {
-        if (string.IsNullOrWhiteSpace(category) || defaults.Categories.Count == 0)
-            return null;
+        if (string.IsNullOrWhiteSpace(category)) return null;
+        CategorySeedingCategoryOverride? best = null;
+        var bestLength = 0;
+        foreach (var rule in defaults.Categories)
+        {
+            var key = SeedingOverrideCategory(rule.Name);
+            if (key == category) return rule;
+            if (key.Length > bestLength && MatchesSeedingCategory(category, key, matchSubcategories))
+            {
+                best = rule;
+                bestLength = key.Length;
+            }
+        }
+        return best;
+    }
 
-        var match = MatchesConfigured(category, defaults.Categories.Select(item => item.Name), prefix: matchSubcategories);
-        return defaults.Categories.FirstOrDefault(item =>
-            string.Equals(NormalizeCategory(item.Name), match, StringComparison.Ordinal));
+    public static bool HasAmbiguousSeedingProtection(CategorySeedingConfig defaults, string? category, bool matchSubcategories)
+    {
+        if (string.IsNullOrWhiteSpace(category) || defaults.Categories.Count == 0) return false;
+        static bool Protective(CategorySeedingCategoryOverride rule) => rule.Protection != null || rule.RemoveTorrent == -1;
+        var resolved = FindSeedingOverride(defaults, category, matchSubcategories);
+        if (resolved != null)
+        {
+            var key = SeedingOverrideCategory(resolved.Name);
+            var sameKey = defaults.Categories.Where(rule => SeedingOverrideCategory(rule.Name) == key).ToArray();
+            if (sameKey.Length > 1 && sameKey.Any(Protective)) return true;
+            if (key == category) return false;
+        }
+
+        // A legacy normalized alias could previously carry HnR or a removal veto. Do not lose that
+        // safeguard by guessing the weaker policy when no exact native override resolves the ambiguity.
+        var normalized = NormalizeCategory(category);
+        return defaults.Categories.Where(Protective).Any(rule =>
+        {
+            var key = SeedingOverrideCategory(rule.Name);
+            var alias = NormalizeCategory(key);
+            return MatchesSeedingCategory(normalized, alias, matchSubcategories)
+                && !MatchesSeedingCategory(category, key, matchSubcategories);
+        });
     }
 
     public static IReadOnlyList<(string Parent, string Child)> FindOverlapConflicts(IEnumerable<string> configured)

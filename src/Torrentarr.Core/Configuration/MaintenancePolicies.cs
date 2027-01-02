@@ -13,10 +13,22 @@ public class MaintenanceOperationPolicy
     public List<string> ExcludedCategories { get; set; } = [];
     public List<string> ExcludedTags { get; set; } = [];
     public int? MaxActionsPerRun { get; set; }
+    // Explicit opt-in; only duplicate reconciliation uses this policy.
+    public bool? AllowPublicDedupMerge { get; set; }
+
+    internal MaintenanceOperationPolicy WithEnabled(bool enabled)
+    {
+        var copy = (MaintenanceOperationPolicy)MemberwiseClone();
+        copy.Enabled = enabled;
+        return copy;
+    }
 }
 
 public class ErrorRecoveryConfig
 {
+    [TomlIgnore(Condition = Tomlyn.TomlIgnoreCondition.WhenWriting)]
+    [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public bool Enabled { get; set; }
     public string Outcome { get; set; } = "keep";
     public List<string> States { get; set; } = ["error", "missingFiles"];
@@ -26,6 +38,14 @@ public class ErrorRecoveryConfig
     public int RecheckTimeoutMinutes { get; set; } = 60;
     public int SustainedFailureMinutes { get; set; } = 1440;
     public int HealthyResetMinutes { get; set; } = 60;
+
+    internal ErrorRecoveryConfig WithoutLegacyEnablement()
+    {
+        if (!Enabled) return this;
+        var copy = (ErrorRecoveryConfig)MemberwiseClone();
+        copy.Enabled = false;
+        return copy;
+    }
 }
 
 public record TrackerProtectionConfig
@@ -34,6 +54,8 @@ public record TrackerProtectionConfig
     public double MinimumSeedHours { get; set; } = 48;
     public double MinimumRatio { get; set; } = 1;
     public bool AllowClientRatioClearance { get; set; }
+    [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
+    public bool RequireActiveSeedingDuringGrace { get; set; }
     public bool Enabled { get; set; } = true;
     public string CompletionMode { get; set; } = "or";
     public double DownloadThresholdPercent { get; set; } = 10;
@@ -54,6 +76,8 @@ public class ProtectionOverrideConfig
     public double? MinimumRatio { get; set; }
     [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
     public bool? AllowClientRatioClearance { get; set; }
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public bool? RequireActiveSeedingDuringGrace { get; set; }
     [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
     public bool? Enabled { get; set; }
     [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
@@ -80,6 +104,7 @@ public class ProtectionOverrideConfig
             MinimumSeedHours = MinimumSeedHours ?? defaults.MinimumSeedHours,
             MinimumRatio = MinimumRatio ?? defaults.MinimumRatio,
             AllowClientRatioClearance = AllowClientRatioClearance ?? defaults.AllowClientRatioClearance,
+            RequireActiveSeedingDuringGrace = RequireActiveSeedingDuringGrace ?? defaults.RequireActiveSeedingDuringGrace,
             Enabled = Enabled ?? defaults.Enabled,
             CompletionMode = CompletionMode ?? defaults.CompletionMode,
             DownloadThresholdPercent = DownloadThresholdPercent ?? defaults.DownloadThresholdPercent,
@@ -101,6 +126,7 @@ public class ProtectionOverrideConfig
             MinimumSeedHours = overrides.MinimumSeedHours ?? inherited.MinimumSeedHours,
             MinimumRatio = overrides.MinimumRatio ?? inherited.MinimumRatio,
             AllowClientRatioClearance = overrides.AllowClientRatioClearance ?? inherited.AllowClientRatioClearance,
+            RequireActiveSeedingDuringGrace = overrides.RequireActiveSeedingDuringGrace ?? inherited.RequireActiveSeedingDuringGrace,
             Enabled = overrides.Enabled ?? inherited.Enabled,
             CompletionMode = overrides.CompletionMode ?? inherited.CompletionMode,
             DownloadThresholdPercent = overrides.DownloadThresholdPercent ?? inherited.DownloadThresholdPercent,

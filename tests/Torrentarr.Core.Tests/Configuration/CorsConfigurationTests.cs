@@ -43,9 +43,9 @@ public class CorsConfigurationTests
             File.WriteAllText(path, "[qBit.Maintenance.RecycleBin]\n" + setting + "\n");
             var loader = new ConfigurationLoader(path);
             var config = loader.Load();
-            config.QBitInstances["qBit"].Maintenance.RecycleBin.Enabled.Should().Be(enabled);
+            config.TorrentClients["qBit"].Maintenance.RecycleBin.Enabled.Should().Be(enabled);
             loader.SaveConfig(config);
-            loader.Load().QBitInstances["qBit"].Maintenance.RecycleBin.Enabled.Should().Be(enabled);
+            loader.Load().TorrentClients["qBit"].Maintenance.RecycleBin.Enabled.Should().Be(enabled);
         }
         finally { File.Delete(path); }
     }

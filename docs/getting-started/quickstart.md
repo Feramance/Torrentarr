@@ -63,9 +63,9 @@ Docker builds include frontend assets; recreate the image/container after source
 changes. See [Docker installation](installation/docker.md).
 
 Open the configured listener and use Config connection tests. Verify client
-connectivity, category ownership, Arr credentials and paths. Existing category save
+connectivity, category routing, Arr credentials and paths. Existing category save
 paths are preserved when setting a default DownloadPath. All configured clients are
-peers; legacy `[qBit]` remains a normal supported instance.
+peers; migrated `qBit` remains a normal client ID.
 
 ## Optional automation
 
@@ -78,7 +78,7 @@ New optional tools start disabled. Migration preserves settings, changes session
 
 ## Subsequent changes and rollback
 
-Use Config while the Host owns the data directory. Ordinary saves apply at safe
+Use Config while the Host manages the data directory. Ordinary saves apply at safe
 processing boundaries; status distinguishes saved, pending and applied revisions.
 Back up config and SQLite together before upgrading. Preserve an interrupted rename
 journal. Rollback may lose newly introduced protection and scheduling behavior.

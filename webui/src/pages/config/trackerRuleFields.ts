@@ -17,8 +17,6 @@ export function trackerRemovalLabel(value: unknown): string {
 }
 
 export function trackerRuleFields(rule: ConfigDocument): FieldDefinition[] {
-  const protection = rule.Protection as ConfigDocument | undefined;
-  const policy = protection?.Policy ?? "custom";
   return [
     {
       label: "Remove Torrent",
@@ -61,28 +59,7 @@ export function trackerRuleFields(rule: ConfigDocument): FieldDefinition[] {
           return field;
       }
     }),
-    ...(rule.Protection
-      ? getTrackerProtectionFields().filter((field) => {
-          const key = field.path?.at(-1) ?? "";
-          if (policy === "custom")
-            return (
-              key !== "MinimumRatio" ||
-              protection?.AllowClientRatioClearance === true
-            );
-          if (
-            [
-              "MinimumSeedHours",
-              "MinimumRatio",
-              "DownloadThresholdPercent",
-              "CompletionMode",
-            ].includes(key)
-          )
-            return false;
-          return (
-            policy !== "onlyencodes" || key !== "AllowClientRatioClearance"
-          );
-        })
-      : []),
+    ...(rule.Protection ? getTrackerProtectionFields() : []),
   ];
 }
 

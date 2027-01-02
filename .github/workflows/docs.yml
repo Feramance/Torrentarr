@@ -2,153 +2,57 @@ name: Build and Deploy Documentation
 
 on:
   push:
-    branches:
-    - master
+    branches: [master]
     paths:
     - docs/**
     - mkdocs.yml
+    - mkdocs-overrides/**
+    - scripts/check-doc-links.sh
     - .github/workflows/docs.yml
-    - requirements.docs.txt
-  pull_request:
-    paths:
-    - docs/**
-    - mkdocs.yml
+    - .github/workflows/docs-check.yml
     - requirements.docs.txt
   workflow_dispatch:
   workflow_run:
-    workflows:
-    - Create a Release
-    types:
-    - completed
-    branches:
-    - master
+    workflows: [Create a Release]
+    types: [completed]
+    branches: [master]
 
 permissions:
   contents: read
 
+concurrency:
+  group: docs-production
+  cancel-in-progress: false
+
 jobs:
   build:
-    name: Build documentation
-    runs-on: ubuntu-latest
-    steps:
-    - name: Checkout repository
-      uses: actions/checkout@v7
-      with:
-        fetch-depth: 0   # Needed for git-revision-date plugin
-
-    - name: Set up Python
-      uses: actions/setup-python@v7.1.0
-      with:
-        python-version: '3.12'
-        cache: pip
-        cache-dependency-path: requirements.docs.txt
-
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install -r requirements.docs.txt
-
-    - name: Configure Git
-      run: |
-        git config user.name "github-actions[bot]"
-        git config user.email "github-actions[bot]@users.noreply.github.com"
-
-    - name: Ensure changelog page exists
-      run: |
-        if [ ! -f docs/changelog.md ] || [ -L docs/changelog.md ]; then
-          rm -f docs/changelog.md
-          cp CHANGELOG.md docs/changelog.md
-        fi
-
-    - name: Build documentation
-      run: mkdocs build --strict --verbose
-
-    - name: Upload artifact
-      uses: actions/upload-pages-artifact@v5
-      with:
-        path: site/
-
-  deploy:
-    name: Deploy to GitHub Pages
-    needs: build
-    if: |
+    if: >-
       github.ref == 'refs/heads/master' &&
-      github.event_name != 'pull_request' &&
-      (github.event_name == 'push' ||
-       github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && !startsWith(github.event.head_commit.message, 'chore(release):')) ||
        (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'))
-    runs-on: ubuntu-latest
+    uses: ./.github/workflows/docs-check.yml
+    with:
+      revision: ${{ github.sha }}
+      upload_pages: true
+  deploy:
+    needs: build
+    name: Deploy to GitHub Pages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
+      contents: read
       pages: write
       id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-    - name: Deploy to GitHub Pages
-      id: deployment
-      uses: actions/deploy-pages@v5
-
-  link-check:
-    name: Check internal documentation links
-    runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
-    steps:
-    - name: Checkout repository
-      uses: actions/checkout@v7
-
-    - name: Set up Python
-      uses: actions/setup-python@v7.1.0
-      with:
-        python-version: '3.12'
-
-    - name: Install dependencies
+    - name: Verify deployment revision still current
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
-        pip install -r requirements.docs.txt
-        pip install linkchecker
-
-    - name: Ensure changelog page exists
-      run: |
-        if [ ! -f docs/changelog.md ] || [ -L docs/changelog.md ]; then
-          rm -f docs/changelog.md
-          cp CHANGELOG.md docs/changelog.md
-        fi
-
-    - name: Build docs
-      run: mkdocs build
-
-    - name: Check internal links
-      run: linkchecker site/
-
-  external-link-check:
-    name: Check external documentation links
-    runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
-    steps:
-    - name: Checkout repository
-      uses: actions/checkout@v7
-    - name: Set up Python
-      uses: actions/setup-python@v7.1.0
-      with:
-        python-version: '3.12'
-    - name: Install dependencies
-      run: |
-        pip install -r requirements.docs.txt
-        pip install linkchecker
-    - name: Ensure changelog page exists
-      run: |
-        if [ ! -f docs/changelog.md ] || [ -L docs/changelog.md ]; then
-          rm -f docs/changelog.md
-          cp CHANGELOG.md docs/changelog.md
-        fi
-    - name: Build docs
-      run: mkdocs build
-    - name: Check external links (advisory)
-      id: external
-      continue-on-error: true
-      run: linkchecker site/ --check-extern --ignore-url="^https://api.github.com" --ignore-url="^https://patreon.com" --ignore-url="^https://www.paypal.me"
-    - name: Summarize advisory result
-      if: always()
-      run: |
-        echo '## External link check (advisory)' >> "$GITHUB_STEP_SUMMARY"
-        echo 'Result: ${{ steps.external.outcome }}' >> "$GITHUB_STEP_SUMMARY"
+        current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha)
+        test "$current" = "$GITHUB_SHA"
+    - id: deployment
+      uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5

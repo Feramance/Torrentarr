@@ -22,9 +22,643 @@ public class ConfigurationLoaderTests : IDisposable
     {
         if (File.Exists(_tempFilePath))
             File.Delete(_tempFilePath);
+        File.Delete(_tempFilePath + ".bak");
     }
 
     private void WriteToml(string content) => File.WriteAllText(_tempFilePath, content);
+
+    [Theory]
+    [InlineData("Radarr-x/../../active-config")]
+    [InlineData(@"Sonarr-x\..\active-config")]
+    [InlineData(" Radarr-A")]
+    [InlineData("Readarr-A|B")]
+    [InlineData("Lidarr-ü")]
+    public void ArrIdentityStartupRejectsUnsafeLiteralTomlSections(string name)
+    {
+        WriteToml($$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+            ['{{name}}']
+            URI = "CHANGE_ME"
+            Category = "fixture"
+            Managed = false
+            """);
+        var before = File.ReadAllText(_tempFilePath);
+        var loader = new ConfigurationLoader(_tempFilePath);
+        FluentActions.Invoking(() => loader.Load(persistMigrations: false)).Should().Throw<InvalidDataException>()
+            .WithMessage("*Arr instance name*");
+        File.ReadAllText(_tempFilePath).Should().Be(before);
+    }
+
+    [Fact]
+    public void ArrIdentityStartupRejectsCaseAliases()
+    {
+        var loader = new ConfigurationLoader(_tempFilePath);
+        WriteToml($$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+            [Radarr-A]
+            Category = "one"
+            [radarr-a]
+            Category = "two"
+            """);
+        FluentActions.Invoking(() => loader.Load(persistMigrations: false)).Should().Throw<InvalidDataException>()
+            .WithMessage("*case-insensitive*");
+    }
+
+    [Fact]
+    public void ArrIdentityStartupRejectsExplicitMismatchedTypes()
+    {
+        WriteToml($$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+            [Radarr-A]
+            Category = "one"
+            Type = "sonarr"
+            """);
+        FluentActions.Invoking(() => new ConfigurationLoader(_tempFilePath).Load(persistMigrations: false))
+            .Should().Throw<InvalidDataException>().WithMessage("*Type*section*");
+    }
+
+    [Fact]
+    public void ArrIdentityStartupAndSerializationPreserveBareAndPrefixedNamesWithCanonicalTypes()
+    {
+        WriteToml($$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+            [Radarr]
+            Category = "one"
+            [sONARR-4K_A]
+            Category = "two"
+            Type = "SONARR"
+            [Lidarr-music_1]
+            Category = "three"
+            [Readarr-Books]
+            Category = "four"
+            """);
+        var loader = new ConfigurationLoader(_tempFilePath);
+        var config = loader.Load(persistMigrations: false);
+        config.ArrInstances["Radarr"].Type.Should().Be("radarr");
+        config.ArrInstances["sONARR-4K_A"].Type.Should().Be("sonarr");
+        config.ArrInstances["Lidarr-music_1"].Type.Should().Be("lidarr");
+        config.ArrInstances["Readarr-Books"].Type.Should().Be("readarr");
+        loader.SaveConfig(config);
+        loader.Load(persistMigrations: false).ArrInstances.Keys.Should().BeEquivalentTo(config.ArrInstances.Keys);
+
+        config.ArrInstances["Radarr"].Type = "sonarr";
+        var before = File.ReadAllText(_tempFilePath);
+        FluentActions.Invoking(() => loader.SaveConfig(config)).Should().Throw<InvalidDataException>()
+            .WithMessage("*Type*section*");
+        File.ReadAllText(_tempFilePath).Should().Be(before);
+    }
+
+    [Fact]
+    public void SpecialCategoryConflict_RejectsSaveAndStartupAfterEnvironmentOverrides()
+    {
+        const string variable = "TORRENTARR_SETTINGS_RECHECK_CATEGORY";
+        var prior = Environment.GetEnvironmentVariable(variable);
+        try
+        {
+            Environment.SetEnvironmentVariable(variable, null);
+            WriteToml($$"""
+                [Settings]
+                ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+                FailedCategory = "failed"
+                RecheckCategory = "recheck"
+                """);
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var config = loader.Load();
+            var original = File.ReadAllText(_tempFilePath);
+            config.Settings.RecheckCategory = "failed";
+            FluentActions.Invoking(() => loader.SaveConfig(config)).Should().Throw<InvalidDataException>()
+                .WithMessage("*different native torrent categories*");
+            File.ReadAllText(_tempFilePath).Should().Be(original);
+            Environment.SetEnvironmentVariable(variable, "failed");
+            FluentActions.Invoking(() => loader.Load()).Should().Throw<InvalidDataException>()
+                .WithMessage("*different native torrent categories*");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(variable, prior);
+        }
+    }
+
+    [Fact]
+    public void RootQBitSectionsMigrateToCanonicalWithOriginalIdentitiesAndBackup()
+    {
+        WriteToml($$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+            [qBit]
+            Host = "old.example"
+            Password = "fixture-password"
+            ManagedCategories = ["movies"]
+            [qBit.CategorySeeding]
+            MaxSeedingTime = "2h"
+            RemoveMode = 3
+            [[qBit.Trackers]]
+            URI = "https://tracker.example/announce"
+            [qBit-seedbox]
+            Disabled = true
+            Host = "seed.example"
+            [TorrentClient.other]
+            Host = "other.example"
+            """);
+        var original = File.ReadAllText(_tempFilePath);
+        var loader = new ConfigurationLoader(_tempFilePath);
+        try
+        {
+            var config = loader.Load();
+            config.TorrentClients.Keys.Should().BeEquivalentTo("qBit", "qBit-seedbox", "other");
+            var qbit = config.TorrentClients["qBit"];
+            qbit.Password.Should().Be("fixture-password");
+            qbit.ManagedCategories.Should().Equal("movies");
+            qbit.CategorySeeding.MaxSeedingTime.Should().Be(7200);
+            qbit.CategorySeeding.RemoveTorrent.Should().Be(3);
+            config.TorrentClients["qBit-seedbox"].Disabled.Should().BeTrue();
+            config.Trackers.Should().ContainSingle().Which.ClientIds.Should().Equal("qBit");
+            var migrated = File.ReadAllText(_tempFilePath);
+            migrated.Should().Contain("[TorrentClient.qBit]").And.Contain("[TorrentClient.qBit-seedbox]")
+                .And.NotContain("[qBit]").And.NotContain("[[qBit.Trackers]]");
+            File.ReadAllText(_tempFilePath + ".bak").Should().Be(original);
+            loader.Load().TorrentClients["qBit"].Should().BeEquivalentTo(qbit);
+            File.ReadAllText(_tempFilePath).Should().Be(migrated);
+            loader.SaveConfig(config);
+            File.ReadAllText(_tempFilePath).Should().NotContain("[qBit]");
+        }
+        finally { File.Delete(_tempFilePath + ".bak"); }
+    }
+
+    [Theory]
+    [InlineData(false, "TORRENTARR_QBIT_PASSWORD")]
+    [InlineData(true, "QBITRR_QBIT_PASSWORD")]
+    public void ObsoleteClientEnvironmentRequiresExplicitCanonicalOverride(bool canonical, string oldVariable)
+    {
+        const string replacement = "TORRENTARR_CLIENT_QBIT_PASSWORD";
+        var old = Environment.GetEnvironmentVariable(oldVariable);
+        var prior = Environment.GetEnvironmentVariable(replacement);
+        try
+        {
+            WriteToml("""
+                [Settings]
+                [qBit]
+                Host = "file.example"
+                Password = "file-password"
+                """);
+            var original = File.ReadAllText(_tempFilePath);
+            Environment.SetEnvironmentVariable(oldVariable, "old-environment-secret");
+            Environment.SetEnvironmentVariable(replacement, canonical ? "new-environment-secret" : null);
+            var loader = new ConfigurationLoader(_tempFilePath);
+            if (!canonical)
+            {
+                FluentActions.Invoking(() => loader.Load()).Should().Throw<InvalidDataException>()
+                    .WithMessage($"*{oldVariable}*{replacement}*").Which.Message.Should().NotContain("old-environment-secret");
+                File.ReadAllText(_tempFilePath).Should().Be(original);
+                File.Exists(_tempFilePath + ".bak").Should().BeFalse();
+            }
+            else
+            {
+                var config = loader.Load();
+                config.TorrentClients["qBit"].Password.Should().Be("new-environment-secret");
+                File.ReadAllText(_tempFilePath).Should().Contain("file-password").And.NotContain("environment-secret");
+                loader.SaveConfig(config);
+                File.ReadAllText(_tempFilePath).Should().Contain("file-password").And.NotContain("environment-secret");
+                loader.Load().TorrentClients["qBit"].Password.Should().Be("new-environment-secret");
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(oldVariable, old);
+            Environment.SetEnvironmentVariable(replacement, prior);
+            File.Delete(_tempFilePath + ".bak");
+        }
+    }
+
+    [Theory]
+    [InlineData("DISABLED", "true", true)]
+    [InlineData("DISABLED", "true", false)]
+    [InlineData("DISABLED", "false", true)]
+    [InlineData("DISABLED", "false", false)]
+    [InlineData("TYPE", "qbittorrent", true)]
+    [InlineData("AUTO_RESUME", "false", true)]
+    [InlineData("HOST", "fixture.example", true)]
+    [InlineData("PORT", "8081", true)]
+    [InlineData("USERNAME", "fixture-user", true)]
+    [InlineData("PASSWORD", "fixture-password", true)]
+    public void NewClientWithEffectiveEnvironmentOverrideCannotLoseRequestedFileSettings(string field, string environmentValue, bool disabled)
+    {
+        const string id = "audit-new-client";
+        var variable = "TORRENTARR_CLIENT_AUDIT_NEW_CLIENT_" + field;
+        var previous = Environment.GetEnvironmentVariable(variable);
+        try
+        {
+            WriteToml("""
+                [Settings]
+                [TorrentClient.existing]
+                Host = "existing.example"
+                """);
+            Environment.SetEnvironmentVariable(variable, environmentValue);
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var config = loader.Load();
+            config.TorrentClients.Should().NotContainKey(id);
+            config.Settings.LoopSleepTimer = 18;
+            loader.SaveConfig(config); // A future ID's override cannot block unrelated settings saves.
+            var before = File.ReadAllText(_tempFilePath);
+            var requested = new TorrentClientInstanceConfig
+            {
+                Type = "qbittorrent",
+                Host = "fixture.example",
+                Port = 8081,
+                UserName = "fixture-user",
+                Password = "fixture-password",
+                Disabled = disabled,
+                AutoResume = false
+            };
+            config.TorrentClients[id] = requested;
+            FluentActions.Invoking(() => loader.SaveConfig(config)).Should().Throw<InvalidDataException>()
+                .WithMessage("*environment overrides*audit-new-client*before creating*");
+            File.ReadAllText(_tempFilePath).Should().Be(before);
+            loader.Load().TorrentClients.Should().NotContainKey(id);
+            Environment.SetEnvironmentVariable(variable, null);
+            loader.SaveConfig(config);
+            loader.Load().TorrentClients[id].Should().BeEquivalentTo(requested, options => options.Excluding(client => client.Maintenance));
+        }
+        finally { Environment.SetEnvironmentVariable(variable, previous); }
+    }
+
+    [Fact]
+    public void ClientEnvironmentOverridesDoNotReplaceFileSettingsDuringOrdinarySave()
+    {
+        var variables = new Dictionary<string, string>
+        {
+            ["TORRENTARR_CLIENT_QBIT_TYPE"] = "other",
+            ["TORRENTARR_CLIENT_QBIT_HOST"] = "env.example",
+            ["TORRENTARR_CLIENT_QBIT_PORT"] = "9999",
+            ["TORRENTARR_CLIENT_QBIT_USERNAME"] = "env-user",
+            ["TORRENTARR_CLIENT_QBIT_PASSWORD"] = "env-secret",
+            ["TORRENTARR_CLIENT_QBIT_DISABLED"] = "TRUE",
+            ["TORRENTARR_CLIENT_QBIT_AUTO_RESUME"] = "FALSE"
+        };
+        var previous = variables.Keys.ToDictionary(name => name, Environment.GetEnvironmentVariable);
+        try
+        {
+            WriteToml("""
+                [Settings]
+                [qBit]
+                Host = "file.example"
+                Port = 8081
+                UserName = "file-user"
+                Password = "file-password"
+                Disabled = false
+                AutoResume = true
+                """);
+            foreach (var (key, value) in variables) Environment.SetEnvironmentVariable(key, value);
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var cfg = loader.Load();
+            var effective = cfg.TorrentClients["qBit"];
+            effective.Type.Should().Be("other");
+            effective.Host.Should().Be("env.example");
+            effective.Port.Should().Be(9999);
+            effective.UserName.Should().Be("env-user");
+            effective.Password.Should().Be("env-secret");
+            effective.Disabled.Should().BeTrue();
+            effective.AutoResume.Should().BeFalse();
+            cfg.Settings.Logging = false;
+            loader.SaveConfig(cfg);
+            var saved = File.ReadAllText(_tempFilePath);
+            saved.Should().Contain("[TorrentClient.qBit]").And.NotContain("env.example").And.NotContain("env-secret");
+            loader.Load().TorrentClients["qBit"].Should().BeEquivalentTo(effective);
+
+            // While the environment remains authoritative, edits and deletion must fail closed.
+            effective.Host = "explicit-edit.example";
+            FluentActions.Invoking(() => loader.SaveConfig(cfg)).Should().Throw<InvalidDataException>().WithMessage("*Host*environment*");
+            File.ReadAllText(_tempFilePath).Should().Be(saved);
+            cfg.TorrentClients.Clear();
+            FluentActions.Invoking(() => loader.SaveConfig(cfg)).Should().Throw<InvalidDataException>().WithMessage("*environment overrides*before removing*");
+            File.ReadAllText(_tempFilePath).Should().Be(saved);
+
+            foreach (var key in variables.Keys) Environment.SetEnvironmentVariable(key, null);
+            var restartedConfig = loader.Load();
+            var restarted = restartedConfig.TorrentClients["qBit"];
+            restarted.Type.Should().Be("qbittorrent");
+            restarted.Host.Should().Be("file.example");
+            restarted.Port.Should().Be(8081);
+            restarted.UserName.Should().Be("file-user");
+            restarted.Password.Should().Be("file-password");
+            restarted.Disabled.Should().BeFalse();
+            restarted.AutoResume.Should().BeTrue();
+            restartedConfig.TorrentClients.Remove("qBit");
+            restartedConfig.TorrentClients["renamed"] = restarted;
+            loader.SaveConfig(restartedConfig);
+            var renamed = loader.Load();
+            renamed.TorrentClients.Should().NotContainKey("qBit");
+            renamed.TorrentClients["renamed"].Should().BeEquivalentTo(restarted);
+        }
+        finally
+        {
+            foreach (var (key, value) in previous) Environment.SetEnvironmentVariable(key, value);
+            File.Delete(_tempFilePath + ".bak");
+        }
+    }
+
+    [Fact]
+    public void ObsoleteClientEnvironmentCannotSurviveDeletingTheReplacementClient()
+    {
+        const string oldName = "TORRENTARR_QBIT_HOST", newName = "TORRENTARR_CLIENT_QBIT_HOST";
+        var priorOld = Environment.GetEnvironmentVariable(oldName);
+        var priorNew = Environment.GetEnvironmentVariable(newName);
+        try
+        {
+            WriteToml("""
+                [Settings]
+                [qBit]
+                Host = "file.example"
+                """);
+            Environment.SetEnvironmentVariable(oldName, "obsolete.example");
+            Environment.SetEnvironmentVariable(newName, "effective.example");
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var cfg = loader.Load();
+            var before = File.ReadAllText(_tempFilePath);
+            cfg.TorrentClients.Clear();
+            ConfigValidationHelper.ValidateTorrentClients(cfg).Error.Should().Contain(oldName).And.NotContain("obsolete.example");
+            FluentActions.Invoking(() => loader.SaveConfig(cfg)).Should().Throw<InvalidDataException>().WithMessage($"*{oldName}*");
+            File.ReadAllText(_tempFilePath).Should().Be(before);
+            loader.Load().TorrentClients["qBit"].Host.Should().Be("effective.example");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(oldName, priorOld);
+            Environment.SetEnvironmentVariable(newName, priorNew);
+            File.Delete(_tempFilePath + ".bak");
+        }
+    }
+
+    [Fact]
+    public void NamedClientEnvironmentOverridesRejectCollidingPrefixesWithoutRejectingUnusedAliases()
+    {
+        const string variable = "TORRENTARR_CLIENT_AUDIT_SEED_A_HOST";
+        var prior = Environment.GetEnvironmentVariable(variable);
+        try
+        {
+            Environment.SetEnvironmentVariable(variable, null);
+            WriteToml($$"""
+                [Settings]
+                ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+
+                [TorrentClient.audit-seed-a]
+                Host = "first.example"
+
+                [TorrentClient.audit_seed_a]
+                Host = "second.example"
+                """);
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var original = loader.Load();
+            original.TorrentClients["audit-seed-a"].Host.Should().Be("first.example");
+            original.TorrentClients["audit_seed_a"].Host.Should().Be("second.example");
+
+            Environment.SetEnvironmentVariable(variable, "override.example");
+            FluentActions.Invoking(() => loader.Load()).Should().Throw<InvalidDataException>()
+                .WithMessage("*ambiguous*");
+            var validation = ConfigValidationHelper.ValidateTorrentClients(original);
+            validation.Ok.Should().BeFalse();
+            validation.Error.Should().Contain("TORRENTARR_CLIENT_AUDIT_SEED_A_").And.NotContain("override.example");
+            FluentActions.Invoking(() => loader.SerializeConfig(original)).Should().Throw<InvalidDataException>();
+            original.TorrentClients["audit-seed-a"].Host.Should().Be("first.example");
+            original.TorrentClients["audit_seed_a"].Host.Should().Be("second.example");
+        }
+        finally { Environment.SetEnvironmentVariable(variable, prior); }
+    }
+
+    [Fact]
+    public void CanonicalQuotedUnicodeClientIdRemainsValidAndCaseInsensitive()
+    {
+        WriteToml($$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+
+            [TorrentClient."qBit-ä"]
+            Host = "fixture"
+            """);
+        var config = new ConfigurationLoader(_tempFilePath).Load();
+        config.GetAllTorrentClients().Keys.Should().Contain("qBit-ä");
+        config.GetTorrentClient("QBIT-Ä").Should().BeSameAs(config.GetTorrentClient("qBit-ä"));
+        ConfigValidationHelper.ValidateTorrentClients(config).Ok.Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("qBit-ſ")]
+    public void UnsafePersistedClientIdentityCannotBeLoadedOrSaved(string id)
+    {
+        WriteToml($$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+
+            [TorrentClient."{{id}}"]
+            Host = "fixture"
+            """);
+        var before = File.ReadAllText(_tempFilePath);
+        var loader = new ConfigurationLoader(_tempFilePath);
+        FluentActions.Invoking(() => loader.Load()).Should().Throw<InvalidDataException>().WithMessage("*persisted automation identity*");
+        File.ReadAllText(_tempFilePath).Should().Be(before);
+        var config = new TorrentarrConfig(); config.TorrentClients[id] = new() { Host = "fixture" };
+        ConfigValidationHelper.ValidateTorrentClients(config).Error.Should().Contain("persisted automation identity");
+        FluentActions.Invoking(() => loader.SerializeConfig(config)).Should().Throw<InvalidDataException>();
+        config.TorrentClients["qBit-S"] = new() { Host = "fixture" };
+        ConfigValidationHelper.ValidateTorrentClients(config).Error.Should().Contain("share a persisted");
+    }
+
+    [Fact]
+    public void MalformedUtf16ClientIdCannotSilentlyBecomeAnotherIdentity()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["qBit-" + (char)0xd800] = new() { Host = "fixture" };
+        ConfigValidationHelper.ValidateTorrentClients(config).Error.Should().Contain("well-formed Unicode");
+        ConfigValidationHelper.IsPersistedClientIdSafe("qBit-🧪").Should().BeTrue();
+    }
+
+    [Fact]
+    public void ClientLookupMatchesCaseInsensitivelyInProgrammaticConfigurations()
+    {
+        var config = new TorrentarrConfig();
+        var client = new TorrentClientInstanceConfig { Host = "fixture" };
+        config.TorrentClients["qBit-ä"] = client;
+        config.GetTorrentClient("QBIT-Ä").Should().BeSameAs(client);
+        config.GetTorrentClient("unknown").Should().BeNull();
+        config.GetAllTorrentClients().Should().ContainKey("QBIT-Ä");
+    }
+
+    [Fact]
+    public void ClientIdentityCannotContainThePersistedStateDelimiter()
+    {
+        WriteToml($$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+
+            [TorrentClient."audit|seed"]
+            Host = "first.example"
+            """);
+        var loader = new ConfigurationLoader(_tempFilePath);
+        FluentActions.Invoking(() => loader.Load()).Should().Throw<InvalidDataException>()
+            .WithMessage("*cannot contain*|*");
+        var config = new TorrentarrConfig();
+        config.TorrentClients["qBit|fixture"] = new() { Host = "fixture" };
+        ConfigValidationHelper.ValidateTorrentClients(config).Error.Should().Contain("cannot contain");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Load_MigratesKnownArrBlocklistRulesWithoutEnablingDisabledLists(bool legacy)
+    {
+        var version = legacy ? "5.14.8" : ConfigurationLoader.ExpectedConfigVersion;
+        const string movie = "Not a Custom Format upgrade for existing movie file(s).";
+        const string ruleId = "arr-rule:custom-format-upgrade";
+        const string track = "Not a preferred word upgrade for existing track file(s)";
+        const string originalEpisode = "Not a preferred word upgrade for existing episode file(s)";
+        const string detail = "Not a Custom Format upgrade for existing episode file(s). New: [My format] (1) do not improve on Existing: [Other format] (5)";
+        var original = $$"""
+            [Settings]
+            ConfigVersion = "{{version}}"
+
+            [Radarr]
+            Category = "movies"
+            ArrErrorCodesToBlocklist = ["Unavailable media", "Not a preferred word upgrade for existing movie file(s)", "{{movie}}", "Unavailable media"]
+
+            [Sonarr-TV]
+            Category = "tv"
+            ArrErrorCodesToBlocklist = ["{{detail}}", "Not a custom format upgrade", "{{originalEpisode}}"]
+
+            [Sonarr-Disabled]
+            Category = "tv-disabled"
+            ArrErrorCodesToBlocklist = []
+
+            [Radarr-Omitted]
+            Category = "movies-omitted"
+
+            [Lidarr-Music]
+            Category = "music"
+            ArrErrorCodesToBlocklist = ["{{track}}"]
+
+            [Readarr-Books]
+            Category = "books"
+            ArrErrorCodesToBlocklist = ["Not an upgrade for existing book file(s)"]
+            """;
+        WriteToml(original);
+        var backup = _tempFilePath + ".bak";
+        try
+        {
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var config = loader.Load();
+            config.ArrInstances["Radarr"].ArrErrorCodesToBlocklist.Should().Equal("Unavailable media", ruleId, "Unavailable media");
+            config.ArrInstances["Sonarr-TV"].ArrErrorCodesToBlocklist.Should().Equal(detail, ruleId);
+            config.ArrInstances["Sonarr-Disabled"].ArrErrorCodesToBlocklist.Should().BeEmpty();
+            config.ArrInstances["Radarr-Omitted"].ArrErrorCodesToBlocklist.Should().BeEmpty();
+            config.ArrInstances["Lidarr-Music"].ArrErrorCodesToBlocklist.Should().Equal("arr-rule:track-preferred-word-legacy");
+            config.ArrInstances["Readarr-Books"].ArrErrorCodesToBlocklist.Should().Equal("arr-rule:book-upgrade");
+
+            var migrated = File.ReadAllText(_tempFilePath);
+            migrated.Should().NotContain(originalEpisode);
+            var table = Tomlyn.TomlSerializer.Deserialize<Tomlyn.Model.TomlTable>(migrated)!;
+            ((Tomlyn.Model.TomlTable)table["Radarr-Omitted"]).Should().NotContainKey("ArrErrorCodesToBlocklist");
+            File.ReadAllText(backup).Should().Be(original);
+            loader.Load().ArrInstances["Sonarr-TV"].ArrErrorCodesToBlocklist.Should().Equal(detail, ruleId);
+            File.ReadAllText(_tempFilePath).Should().Be(migrated);
+            File.ReadAllText(backup).Should().Be(original, "a second load must not rewrite the migration backup");
+
+            loader.SerializeConfig(config).Should().Contain($"# Optional ArrErrorCodesToBlocklist entry: \"{ruleId}\"");
+        }
+        finally { File.Delete(backup); }
+    }
+
+
+    [Fact]
+    public void Load_MigratesExistingVersionedSelectionsAndCopiedDefaults()
+    {
+        WriteToml($$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+
+            [Sonarr-TV]
+            Category = "tv"
+            ArrBlocklistSelectionsVersion = 1
+            ArrErrorCodesToBlocklist = ["arr-rule:episode-quality-legacy", "arr-rule:episode-quality", "arr-exact:Not an upgrade for existing episode file(s)"]
+
+            [Radarr]
+            Category = "movies"
+            ArrBlocklistSelectionsVersion = 1
+            ArrErrorCodesToBlocklist = ["Not an upgrade for existing episode file(s)", "Not a preferred word upgrade for existing episode file(s)", "Sample", "Custom rejection", "arr-rule:episode-full-season-legacy"]
+
+            [Lidarr-Music]
+            Category = "music"
+            ArrBlocklistSelectionsVersion = 1
+            ArrErrorCodesToBlocklist = ["Not a preferred word upgrade for existing album file(s)", "Unable to determine if file is a sample"]
+
+            [Sonarr-Disabled]
+            Category = "nothing"
+            ArrBlocklistSelectionsVersion = 1
+            ArrErrorCodesToBlocklist = []
+            """);
+        var original = File.ReadAllText(_tempFilePath);
+        var backup = _tempFilePath + ".bak";
+        try
+        {
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var config = loader.Load();
+            config.ArrInstances["Sonarr-TV"].ArrErrorCodesToBlocklist.Should().Equal("arr-rule:episode-quality", "arr-exact:Not an upgrade for existing episode file(s)");
+            config.ArrInstances["Radarr"].ArrErrorCodesToBlocklist.Should().Equal("arr-rule:movie-quality", "arr-rule:custom-format-upgrade", "arr-rule:sample", "Custom rejection", "arr-rule:episode-full-season-legacy");
+            config.ArrInstances["Lidarr-Music"].ArrErrorCodesToBlocklist.Should().Equal("Not a preferred word upgrade for existing album file(s)", "Unable to determine if file is a sample");
+            config.ArrInstances["Sonarr-Disabled"].ArrErrorCodesToBlocklist.Should().BeEmpty();
+            var migrated = File.ReadAllText(_tempFilePath);
+            File.ReadAllText(backup).Should().Be(original);
+            loader.Load().ArrInstances["Radarr"].ArrErrorCodesToBlocklist.Should().Equal(config.ArrInstances["Radarr"].ArrErrorCodesToBlocklist);
+            File.ReadAllText(_tempFilePath).Should().Be(migrated);
+            File.ReadAllText(backup).Should().Be(original);
+        }
+        finally { File.Delete(backup); }
+    }
+
+    [Fact]
+    public void Load_DistinguishesLegacyExactStringsFromNewSelections()
+    {
+        WriteToml($$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+
+            [Sonarr-TV]
+            Category = "tv"
+            ArrErrorCodesToBlocklist = ["arr-rule:sample", "arr-exact:custom", "arr-rule:future", 42, "Sample"]
+
+            [Radarr]
+            Category = "movies"
+            ArrBlocklistSelectionsVersion = 1
+            ArrErrorCodesToBlocklist = ["arr-rule:sample", "arr-exact:arr-rule:sample"]
+            """);
+        var backup = _tempFilePath + ".bak";
+        try
+        {
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var config = loader.Load();
+            var legacy = config.ArrInstances["Sonarr-TV"].ArrErrorCodesToBlocklist;
+            legacy.Should().Equal("arr-exact:arr-rule:sample", "arr-exact:arr-exact:custom", "arr-exact:arr-rule:future", "42", "arr-rule:sample");
+            var rules = config.ArrInstances["Radarr"].ArrErrorCodesToBlocklist;
+            rules.Should().Equal("arr-rule:sample", "arr-exact:arr-rule:sample");
+
+            ArrBlocklistRules.Matches("sonarr", [legacy[0]], "arr-rule:sample").Should().BeTrue();
+            ArrBlocklistRules.Matches("sonarr", [legacy[0]], "Sample").Should().BeFalse();
+            ArrBlocklistRules.Matches("sonarr", [legacy[1]], "arr-exact:custom").Should().BeTrue();
+            ArrBlocklistRules.Matches("sonarr", [legacy[1]], "custom").Should().BeFalse();
+            ArrBlocklistRules.Matches("radarr", [rules[0]], "Sample").Should().BeTrue();
+            ArrBlocklistRules.Matches("radarr", [rules[1]], "arr-rule:sample").Should().BeTrue();
+
+            var migrated = File.ReadAllText(_tempFilePath);
+            loader.Load().ArrInstances["Sonarr-TV"].ArrErrorCodesToBlocklist.Should().Equal(legacy);
+            File.ReadAllText(_tempFilePath).Should().Be(migrated);
+            loader.SaveConfig(config);
+            loader.Load().ArrInstances["Radarr"].ArrErrorCodesToBlocklist.Should().Equal(rules);
+            loader.Load().ArrInstances["Sonarr-TV"].ArrErrorCodesToBlocklist.Should().Equal(legacy);
+        }
+        finally { File.Delete(backup); }
+    }
 
     [Fact]
     public void ArrStallAvailabilitySettingsRoundTripAndDefaultPerInstance()
@@ -137,9 +771,9 @@ public class ConfigurationLoaderTests : IDisposable
             """);
         var loader = new ConfigurationLoader(_tempFilePath);
         var config = loader.Load();
-        config.QBitInstances["qBit"].Maintenance.Hardlinks.LibraryRoots.Should().Equal(root);
+        config.TorrentClients["qBit"].Maintenance.Hardlinks.LibraryRoots.Should().Equal(root);
         loader.SaveConfig(config);
-        var result = loader.Load().QBitInstances["qBit"].Maintenance.Hardlinks;
+        var result = loader.Load().TorrentClients["qBit"].Maintenance.Hardlinks;
         result.CountLinksInsideRoot.Should().BeTrue();
         result.LibraryRoots.Should().Equal(root);
         result.IgnoredRoots.Should().BeEmpty();
@@ -182,6 +816,7 @@ public class ConfigurationLoaderTests : IDisposable
         var loader = new ConfigurationLoader(_tempFilePath);
         var config = loader.Load();
         config.ArrInstances["Sonarr-TV"].Search.SearchBySeries.Should().Be(expected);
+        File.ReadAllText(_tempFilePath).Should().Contain($"SearchBySeries = \"{expected}\"");
         loader.SaveConfig(config);
         new ConfigurationLoader(_tempFilePath).Load().ArrInstances["Sonarr-TV"].Search.SearchBySeries.Should().Be(expected);
         File.ReadAllText(_tempFilePath).Should().Contain($"SearchBySeries = \"{expected}\"");
@@ -238,11 +873,11 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances.Should().ContainKey("qBit");
-        config.QBitInstances["qBit"].Host.Should().Be("192.168.1.100");
-        config.QBitInstances["qBit"].Port.Should().Be(8090);
-        config.QBitInstances["qBit"].CategorySeeding.MaxUploadRatio.Should().BeApproximately(2.5, 0.001);
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.CompletionMode.Should().Be("and"); // legacy true → "and"
+        config.TorrentClients.Should().ContainKey("qBit");
+        config.TorrentClients["qBit"].Host.Should().Be("192.168.1.100");
+        config.TorrentClients["qBit"].Port.Should().Be(8090);
+        config.TorrentClients["qBit"].CategorySeeding.MaxUploadRatio.Should().BeApproximately(2.5, 0.001);
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.CompletionMode.Should().Be("and"); // legacy true → "and"
     }
 
     [Fact]
@@ -265,8 +900,8 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances["qBit"].CategorySeeding.StalledDelay.Should().Be(0);
-        config.QBitInstances["qBit"].CategorySeeding.Categories.Should().ContainSingle()
+        config.TorrentClients["qBit"].CategorySeeding.StalledDelay.Should().Be(0);
+        config.TorrentClients["qBit"].CategorySeeding.Categories.Should().ContainSingle()
             .Which.StalledDelay.Should().Be(-1);
         config.ArrInstances["Radarr-Movies"].Torrent.StalledDelay.Should().Be(-1);
         File.Exists(_tempFilePath + ".bak").Should().BeTrue();
@@ -315,7 +950,7 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances["qBit"].CategorySeeding.StalledDelay.Should().Be(-1);
+        config.TorrentClients["qBit"].CategorySeeding.StalledDelay.Should().Be(-1);
     }
 
     [Fact]
@@ -356,14 +991,14 @@ public class ConfigurationLoaderTests : IDisposable
 
         var loader = new ConfigurationLoader(_tempFilePath);
         var config = loader.Load();
-        var category = config.QBitInstances["qBit"].CategorySeeding.Categories.Should().ContainSingle().Subject;
+        var category = config.TorrentClients["qBit"].CategorySeeding.Categories.Should().ContainSingle().Subject;
         category.Name.Should().Be("movies");
         category.MaxUploadRatio.Should().Be(3.5);
         category.MaxSeedingTime.Should().Be(7200);
         category.Protection!.CompletionMode.Should().Be("or");
 
         loader.SaveConfig(config);
-        var reloaded = loader.Load().QBitInstances["qBit"].CategorySeeding.Categories.Should().ContainSingle().Subject;
+        var reloaded = loader.Load().TorrentClients["qBit"].CategorySeeding.Categories.Should().ContainSingle().Subject;
         reloaded.Should().BeEquivalentTo(category);
     }
 
@@ -412,9 +1047,9 @@ public class ConfigurationLoaderTests : IDisposable
         saved.Should().Contain("MinimumRatio = 1.25");
         saved.Should().NotContain("HitAndRunPartialSeedRatio");
         var loaded = loader.Load();
-        loaded.QBitInstances["qBit"].Password.Should().Be("a\"b\\c");
-        loaded.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumRatio.Should().Be(1.5);
-        loaded.QBitInstances["qBit"].CategorySeeding.Categories.Should().ContainSingle();
+        loaded.TorrentClients["qBit"].Password.Should().Be("a\"b\\c");
+        loaded.TorrentClients["qBit"].CategorySeeding.Protection!.MinimumRatio.Should().Be(1.5);
+        loaded.TorrentClients["qBit"].CategorySeeding.Categories.Should().ContainSingle();
         var torrent = loaded.ArrInstances["Radarr-Movies"].Torrent;
         torrent.MaximumDeletablePercentage.Should().Be(0.85);
         torrent.SeedingMode!.MaxUploadRatio.Should().Be(2.75);
@@ -463,9 +1098,9 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances.Should().ContainKey("qBit-backup");
-        config.QBitInstances["qBit-backup"].Host.Should().Be("192.168.1.200");
-        config.QBitInstances["qBit-backup"].Port.Should().Be(8091);
+        config.TorrentClients.Should().ContainKey("qBit-backup");
+        config.TorrentClients["qBit-backup"].Host.Should().Be("192.168.1.200");
+        config.TorrentClients["qBit-backup"].Port.Should().Be(8091);
     }
 
     [Fact]
@@ -553,10 +1188,10 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances["qBit"].ManagedCategories.Should().NotBeNull();
-        config.QBitInstances["qBit"].CategorySeeding.Should().NotBeNull();
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.Enabled.Should().BeFalse();
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumRatio.Should().Be(1.0);
+        config.TorrentClients["qBit"].ManagedCategories.Should().NotBeNull();
+        config.TorrentClients["qBit"].CategorySeeding.Should().NotBeNull();
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.Enabled.Should().BeFalse();
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.MinimumRatio.Should().Be(1.0);
     }
 
     [Fact]
@@ -575,8 +1210,8 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances["qBit"].CategorySeeding.Should().NotBeNull();
-        config.QBitInstances["qBit-seedbox"].CategorySeeding.Should().NotBeNull();
+        config.TorrentClients["qBit"].CategorySeeding.Should().NotBeNull();
+        config.TorrentClients["qBit-seedbox"].CategorySeeding.Should().NotBeNull();
     }
 
     // --- Migration 5: HnR Settings Promotion ---
@@ -655,7 +1290,7 @@ public class ConfigurationLoaderTests : IDisposable
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
         // HitAndRunClearMode should take priority and be consolidated into HitAndRunMode
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.CompletionMode.Should().Be("or");
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.CompletionMode.Should().Be("or");
     }
 
     [Fact]
@@ -671,7 +1306,7 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.CompletionMode.Should().Be("and");
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.CompletionMode.Should().Be("and");
     }
 
     [Fact]
@@ -687,7 +1322,7 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.Enabled.Should().BeFalse();
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.Enabled.Should().BeFalse();
     }
 
     [Fact]
@@ -813,9 +1448,9 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances["qBit"].Host.Should().Be("myhost");
-        config.QBitInstances["qBit"].Port.Should().Be(8080); // Default filled
-        config.QBitInstances["qBit"].Disabled.Should().BeFalse();
+        config.TorrentClients["qBit"].Host.Should().Be("myhost");
+        config.TorrentClients["qBit"].Port.Should().Be(8080); // Default filled
+        config.TorrentClients["qBit"].Disabled.Should().BeFalse();
     }
 
     [Fact]
@@ -1047,6 +1682,63 @@ public class ConfigurationLoaderTests : IDisposable
     }
 
     [Fact]
+    public void Load_Migration2_PreservesCanonicalMappingsAndAddsOnlyLegacyNames()
+    {
+        WriteToml("""
+            [Radarr-Movies.EntrySearch]
+            MainQualityProfile = ["Main", "SECOND", "unmapped", "unmapped"]
+            TempQualityProfile = ["old", "old-second", "new", "new"]
+            QualityProfileMappings = { Main = "current", Second = "second-current" }
+            """);
+        var loader = new ConfigurationLoader(_tempFilePath);
+        var expected = new Dictionary<string, string> { ["Main"] = "current", ["Second"] = "second-current", ["unmapped"] = "new" };
+        loader.Load().ArrInstances["Radarr-Movies"].Search.QualityProfileMappings.Should().BeEquivalentTo(expected);
+        var persisted = File.ReadAllText(_tempFilePath);
+        persisted.Should().NotContain("MainQualityProfile").And.NotContain("TempQualityProfile");
+        loader.Load().ArrInstances["Radarr-Movies"].Search.QualityProfileMappings.Should().BeEquivalentTo(expected);
+        File.ReadAllText(_tempFilePath).Should().Be(persisted);
+    }
+
+    [Theory]
+    [InlineData("[\"Main\", \"Other\"]", "[\"only-one\"]", false)]
+    [InlineData("[\"Main\", \"Main\", \"Other\"]", "[\"first\", \"second\", \"valid\"]", true)]
+    [InlineData("[\"Main\", \"main\", \"Other\"]", "[\"first\", \"first\", \"valid\"]", true)]
+    [InlineData("[\"Main\", \"Other\"]", "[\"\", \"valid\"]", true)]
+    public void Load_Migration2_RetainsUnresolvedPairsAndNeverGuesses(string mains, string temps, bool validOther)
+    {
+        WriteToml($$"""
+            [Radarr-Movies.EntrySearch]
+            MainQualityProfile = {{mains}}
+            TempQualityProfile = {{temps}}
+            QualityProfileMappings = { Explicit = "current" }
+            """);
+        var loader = new ConfigurationLoader(_tempFilePath);
+        var config = loader.Load();
+        var search = config.ArrInstances["Radarr-Movies"].Search;
+        search.QualityProfileMappings.Should().NotContainKey("Main").And.NotContainKey("main").And.ContainKey("Explicit");
+        search.QualityProfileMappings.ContainsKey("Other").Should().Be(validOther);
+        var first = File.ReadAllText(_tempFilePath);
+        first.Should().Contain("MainQualityProfile").And.Contain("TempQualityProfile");
+        loader.Load();
+        File.ReadAllText(_tempFilePath).Should().Be(first);
+        loader.SaveConfig(config);
+        var reloaded = loader.Load().ArrInstances["Radarr-Movies"].Search;
+        reloaded.MainQualityProfile.Should().Equal(search.MainQualityProfile);
+        reloaded.TempQualityProfile.Should().Equal(search.TempQualityProfile);
+        reloaded.QualityProfileMappings.Should().BeEquivalentTo(search.QualityProfileMappings);
+    }
+
+    [Fact]
+    public void Load_Migration2_RejectsMalformedListWithoutRewriting()
+    {
+        var original = "[Radarr-Movies.EntrySearch]\nMainQualityProfile = [1]\nTempQualityProfile = [\"temp\"]\n";
+        WriteToml(original);
+        var load = () => new ConfigurationLoader(_tempFilePath).Load();
+        load.Should().Throw<InvalidDataException>().WithMessage("*Invalid legacy quality profile list*");
+        File.ReadAllText(_tempFilePath).Should().Be(original);
+    }
+
+    [Fact]
     public void Load_WebUI_ParsesAuthBooleans()
     {
         WriteToml("""
@@ -1106,6 +1798,55 @@ public class ConfigurationLoaderTests : IDisposable
         config.WebUI.AuthDisabled.Should().Be(expectAuthDisabled);
         config.WebUI.LocalAuthEnabled.Should().Be(expectLocalEnabled);
         config.WebUI.OIDCEnabled.Should().Be(expectOidcEnabled);
+        var migrated = File.ReadAllText(_tempFilePath);
+        migrated.Should().NotContain("AuthMode");
+        new ConfigurationLoader(_tempFilePath).Load();
+        File.ReadAllText(_tempFilePath).Should().Be(migrated);
+    }
+
+    [Fact]
+    public void Load_WebUI_MigratesObsoleteKeysWithoutOverwritingCanonicalAuth()
+    {
+        WriteToml("""
+            [Settings]
+            Host = "old-host"
+            Port = 1234
+            Token = "old-token"
+
+            [WebUI]
+            Host = "127.0.0.1"
+            Port = 6969
+            Token = "current-token"
+            AuthMode = "Disabled"
+            OIDCEnabled = true
+            PasswordHash = "old-hash"
+            SecureCookies = true
+            BehindHttpsProxy = false
+            """);
+        var web = new ConfigurationLoader(_tempFilePath).Load().WebUI;
+        web.AuthDisabled.Should().BeFalse();
+        web.LocalAuthEnabled.Should().BeFalse();
+        web.OIDCEnabled.Should().BeTrue();
+        web.BehindHttpsProxy.Should().BeFalse();
+        web.Host.Should().Be("127.0.0.1");
+        web.Port.Should().Be(6969);
+        web.Token.Should().Be("current-token");
+        File.ReadAllText(_tempFilePath).Should().NotContain("AuthMode").And.NotContain("SecureCookies")
+            .And.NotContain("old-host").And.NotContain("old-token");
+    }
+
+    [Fact]
+    public void Load_WebUI_RejectsUnknownLegacyAuthModeWithoutRewriting()
+    {
+        WriteToml("""
+            [Settings]
+            [WebUI]
+            AuthMode = "typo"
+            """);
+        var original = File.ReadAllText(_tempFilePath);
+        var act = () => new ConfigurationLoader(_tempFilePath).Load();
+        act.Should().Throw<FormatException>();
+        File.ReadAllText(_tempFilePath).Should().Be(original);
     }
 
     [Fact]
@@ -1188,8 +1929,8 @@ public class ConfigurationLoaderTests : IDisposable
         loader.SaveConfig(config);
 
         var reloaded = new ConfigurationLoader(_tempFilePath).Load();
-        reloaded.QBitInstances.Should().ContainKey("qBit-seedbox");
-        reloaded.QBitInstances["qBit-seedbox"].Host.Should().Be("CHANGE_ME");
+        reloaded.TorrentClients.Should().ContainKey("qBit-seedbox");
+        reloaded.TorrentClients["qBit-seedbox"].Host.Should().Be("CHANGE_ME");
         reloaded.Settings.LoopSleepTimer.Should().Be(10);
     }
 
@@ -1215,6 +1956,42 @@ public class ConfigurationLoaderTests : IDisposable
         content.Should().Contain("AuthDisabled = false");
         content.Should().Contain("LocalAuthEnabled = true");
         content.Should().Contain("OIDCEnabled = true");
+    }
+
+    [Fact]
+    public void RawDefaultGenerationAndTokenBootstrapNeverPersistEnvironmentValues()
+    {
+        var variables = new Dictionary<string, string>
+        {
+            ["TORRENTARR_SETTINGS_LOGGING"] = "false",
+            ["TORRENTARR_SETTINGS_FREE_SPACE_FOLDER"] = Path.Combine(Path.GetTempPath(), "private-runtime-folder"),
+            ["TORRENTARR_CLIENT_QBIT_HOST"] = "env-only.example",
+            ["TORRENTARR_CLIENT_QBIT_PASSWORD"] = "env-only-secret",
+            ["TORRENTARR_CLIENT_QBIT_DISABLED"] = "true",
+            ["TORRENTARR_CLIENT_QBIT_AUTO_RESUME"] = "false"
+        };
+        var prior = variables.Keys.ToDictionary(name => name, Environment.GetEnvironmentVariable);
+        try
+        {
+            foreach (var (key, value) in variables) Environment.SetEnvironmentVariable(key, value);
+            File.Delete(_tempFilePath);
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var (loaded, created) = loader.LoadOrCreate();
+            created.Should().BeTrue();
+            loaded.Settings.Logging.Should().BeFalse();
+            loaded.TorrentClients.Should().BeEmpty(); // Named overrides never create an implicit client.
+            File.ReadAllText(_tempFilePath).Should().Contain("Logging = true").And.NotContain("env-only").And.NotContain("private-runtime-folder");
+            loader.PersistGeneratedApiToken("fixture-api-token").Should().Be("fixture-api-token");
+            File.ReadAllText(_tempFilePath).Should().Contain("fixture-api-token").And.Contain("Logging = true").And.NotContain("env-only");
+            loader.SaveDefaultConfig(); // Same raw generation path as --gen-config.
+            File.ReadAllText(_tempFilePath).Should().Contain("Logging = true").And.NotContain("fixture-api-token").And.NotContain("env-only");
+            loader.Load().Settings.Logging.Should().BeFalse();
+        }
+        finally
+        {
+            foreach (var (key, value) in prior) Environment.SetEnvironmentVariable(key, value);
+            File.Delete(_tempFilePath + ".bak");
+        }
     }
 
     [Fact]
@@ -1379,7 +2156,7 @@ public class ConfigurationLoaderTests : IDisposable
                 """);
 
             var config = new ConfigurationLoader(_tempFilePath).Load();
-            config.QBitInstances["qBit"].FreeSpace.Single().Limit.Should().Be("42G");
+            config.TorrentClients["qBit"].FreeSpace.Single().Limit.Should().Be("42G");
         }
         finally
         {
@@ -1406,7 +2183,7 @@ public class ConfigurationLoaderTests : IDisposable
                 """);
 
             var config = new ConfigurationLoader(_tempFilePath).Load();
-            config.QBitInstances["qBit"].FreeSpace.Single().Limit.Should().Be("10G");
+            config.TorrentClients["qBit"].FreeSpace.Single().Limit.Should().Be("10G");
         }
         finally
         {
@@ -1571,7 +2348,7 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances["qBit"].SkipTLSVerify.Should().BeTrue();
+        config.TorrentClients["qBit"].SkipTLSVerify.Should().BeTrue();
         config.ArrInstances["Radarr-Movies"].SkipTLSVerify.Should().BeTrue();
         config.ArrInstances["Radarr-Movies"].Search.Ombi!.SkipTLSVerify.Should().BeTrue();
         config.ArrInstances["Radarr-Movies"].Search.Overseerr!.SkipTLSVerify.Should().BeTrue();
@@ -1600,7 +2377,7 @@ public class ConfigurationLoaderTests : IDisposable
         loader.SaveConfig(config);
         var roundTrip = loader.Load();
 
-        roundTrip.QBitInstances["qBit"].SkipTLSVerify.Should().BeTrue();
+        roundTrip.TorrentClients["qBit"].SkipTLSVerify.Should().BeTrue();
         roundTrip.ArrInstances["Sonarr-TV"].SkipTLSVerify.Should().BeTrue();
         File.ReadAllText(_tempFilePath).Should().Contain("SkipTLSVerify = true");
     }
@@ -1683,7 +2460,7 @@ public class ConfigurationLoaderTests : IDisposable
         var loader = new ConfigurationLoader(_tempFilePath);
         var config = loader.Load();
 
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumSeedHours.Should().Be(24);
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.MinimumSeedHours.Should().Be(24);
         File.ReadAllText(_tempFilePath).Should().NotContain("MinSeedingTimeDays = 0");
     }
 
@@ -1703,7 +2480,7 @@ public class ConfigurationLoaderTests : IDisposable
             """);
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumSeedHours.Should().Be(0);
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.MinimumSeedHours.Should().Be(0);
     }
 
     [Fact]
@@ -1721,7 +2498,7 @@ public class ConfigurationLoaderTests : IDisposable
             """);
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumSeedHours.Should().Be(72);
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.MinimumSeedHours.Should().Be(72);
     }
 
     [Fact]
@@ -1752,7 +2529,7 @@ public class ConfigurationLoaderTests : IDisposable
         {
             var config = new ConfigurationLoader(_tempFilePath).Load();
             config.ArrInstances["Radarr"].SearchOnly.Should().BeTrue();
-            config.QBitInstances["qBit"].Disabled.Should().BeTrue();
+            config.TorrentClients["qBit"].Disabled.Should().BeTrue();
             config.TorrentClients["canonical"].Disabled.Should().BeTrue();
             TorrentPolicyHelper.IsEffectiveQBitDisabled(config).Should().BeTrue();
         }
@@ -1760,6 +2537,179 @@ public class ConfigurationLoaderTests : IDisposable
         {
             Environment.SetEnvironmentVariable("TORRENTARR_OVERRIDES_SEARCH_ONLY", prev);
         }
+    }
+
+    [Theory]
+    [InlineData("TORRENTARR_OVERRIDES_SEARCH_ONLY")]
+    [InlineData("QBITRR_OVERRIDES_SEARCH_ONLY")]
+    public void SearchOnlyOverrideAlwaysDisablesExplicitlyEnabledClients(string mode)
+    {
+        WriteToml("""
+            [Settings]
+            [qBit]
+            Host = "localhost"
+            Disabled = false
+            [TorrentClient.other]
+            Host = "localhost"
+            Disabled = false
+            [Radarr]
+            Category = "movies"
+            """);
+        var names = new[] { "TORRENTARR_OVERRIDES_SEARCH_ONLY", "QBITRR_OVERRIDES_SEARCH_ONLY", "TORRENTARR_CLIENT_QBIT_DISABLED", "TORRENTARR_CLIENT_OTHER_DISABLED" };
+        var previous = names.ToDictionary(n => n, Environment.GetEnvironmentVariable);
+        try
+        {
+            foreach (var name in names) Environment.SetEnvironmentVariable(name, null);
+            Environment.SetEnvironmentVariable(mode, "true");
+            Environment.SetEnvironmentVariable(names[2], "false");
+            Environment.SetEnvironmentVariable(names[3], "false");
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var config = loader.Load();
+            config.TorrentClients.Values.Should().OnlyContain(client => client.Disabled);
+            config.ArrInstances["Radarr"].SearchOnly.Should().BeTrue();
+            config.WebUI.Theme = "dark";
+            loader.SaveConfig(config);
+            Environment.SetEnvironmentVariable(mode, null);
+            var restored = loader.Load();
+            restored.TorrentClients.Values.Should().OnlyContain(client => !client.Disabled);
+            restored.ArrInstances["Radarr"].SearchOnly.Should().BeFalse();
+        }
+        finally { foreach (var (name, value) in previous) Environment.SetEnvironmentVariable(name, value); }
+    }
+
+    [Fact]
+    public void BlankPrimarySuppressesGlobalEnvironmentAliasesDuringLoadAndSave()
+    {
+        WriteToml("""
+            [Settings]
+            Tagless = false
+            [TorrentClient.client]
+            Host = "localhost"
+            Disabled = false
+            [Radarr]
+            Category = "movies"
+            SearchOnly = false
+            """);
+        var env = new Dictionary<string, string?>
+        {
+            ["TORRENTARR_SETTINGS_TAGLESS"] = "",
+            ["QBITRR_SETTINGS_TAGLESS"] = "true",
+            ["TORRENTARR_OVERRIDES_SEARCH_ONLY"] = "",
+            ["QBITRR_OVERRIDES_SEARCH_ONLY"] = "true"
+        };
+        var previous = env.Keys.ToDictionary(n => n, Environment.GetEnvironmentVariable);
+        try
+        {
+            foreach (var (name, value) in env) Environment.SetEnvironmentVariable(name, value);
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var config = loader.Load();
+            config.Settings.Tagless.Should().BeFalse();
+            config.TorrentClients["client"].Disabled.Should().BeFalse();
+            config.ArrInstances["Radarr"].SearchOnly.Should().BeFalse();
+            config.Settings.Tagless = true;
+            config.ArrInstances["Radarr"].SearchOnly = true;
+            loader.SaveConfig(config);
+            loader.Load().Settings.Tagless.Should().BeTrue();
+            loader.Load().ArrInstances["Radarr"].SearchOnly.Should().BeTrue();
+        }
+        finally { foreach (var (name, value) in previous) Environment.SetEnvironmentVariable(name, value); }
+    }
+
+    [Fact]
+    public void GlobalEnvironmentOverridesAreNotPersistedAndArrModesSurviveSaves()
+    {
+        WriteToml("""
+            [Settings]
+            ConsoleLevel = "WARNING"
+            Logging = false
+            Tagless = false
+            FailedCategory = "old-failed"
+            LoopSleepTimer = 4
+            PingURLS = ["old.example"]
+            [WebUI]
+            UrlBase = "/old"
+            [Radarr]
+            Category = "movies"
+            SearchOnly = true
+            ProcessingOnly = false
+            [Sonarr]
+            Category = "tv"
+            SearchOnly = false
+            ProcessingOnly = true
+            """);
+        var env = new Dictionary<string, string?>
+        {
+            ["TORRENTARR_SETTINGS_CONSOLE_LEVEL"] = "DEBUG",
+            ["TORRENTARR_SETTINGS_LOGGING"] = "true",
+            ["TORRENTARR_SETTINGS_TAGLESS"] = "true",
+            ["TORRENTARR_SETTINGS_FAILED_CATEGORY"] = "temporary-failed",
+            ["TORRENTARR_SETTINGS_LOOP_SLEEP_TIMER"] = "12",
+            ["TORRENTARR_SETTINGS_PING_URLS"] = "new.example, second.example",
+            ["TORRENTARR_WEBUI_URL_BASE"] = "/temporary/",
+            ["TORRENTARR_OVERRIDES_SEARCH_ONLY"] = "true",
+            ["QBITRR_OVERRIDES_PROCESSING_ONLY"] = "true",
+            ["TORRENTARR_OVERRIDES_PROCESSING_ONLY"] = null
+        };
+        var previous = env.Keys.ToDictionary(n => n, Environment.GetEnvironmentVariable);
+        try
+        {
+            foreach (var (name, value) in env) Environment.SetEnvironmentVariable(name, value);
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var effective = loader.Load();
+            effective.Settings.Tagless.Should().BeTrue();
+            effective.Settings.PingURLS.Should().Equal("new.example", "second.example");
+            effective.ArrInstances.Values.Should().OnlyContain(arr => arr.SearchOnly && arr.ProcessingOnly);
+            ConfigRenameHelper.RenameScopeError(effective, "Radarr", "Radarr-new").Should().Contain("runtime mode environment overrides");
+            effective.Settings.Tagless = false;
+            var before = File.ReadAllText(_tempFilePath);
+            FluentActions.Invoking(() => loader.SaveConfig(effective)).Should().Throw<InvalidDataException>().WithMessage("*Settings.Tagless*environment override*");
+            File.ReadAllText(_tempFilePath).Should().Be(before);
+            effective.Settings.Tagless = true;
+            effective.WebUI.Theme = "dark";
+            loader.SaveConfig(effective);
+            var savedWithOverride = File.ReadAllText(_tempFilePath);
+            foreach (var requested in new[] { false, true })
+            {
+                effective.ArrInstances["Lidarr"] = new ArrInstanceConfig { Type = "lidarr", Category = "music", SearchOnly = requested, ProcessingOnly = requested };
+                FluentActions.Invoking(() => loader.SaveConfig(effective)).Should().Throw<InvalidDataException>().WithMessage("*runtime mode environment overrides*creating*Lidarr*");
+                effective.ArrInstances.Remove("Lidarr");
+                effective.TorrentClients["new-client"] = new TorrentClientInstanceConfig { Host = "localhost", Disabled = requested };
+                FluentActions.Invoking(() => loader.SaveConfig(effective)).Should().Throw<InvalidDataException>().WithMessage("*search-only environment override*creating*new-client*");
+                effective.TorrentClients.Remove("new-client");
+                File.ReadAllText(_tempFilePath).Should().Be(savedWithOverride);
+            }
+            foreach (var name in env.Keys) Environment.SetEnvironmentVariable(name, null);
+            var restored = loader.Load();
+            restored.Settings.ConsoleLevel.Should().Be("WARNING");
+            restored.Settings.Logging.Should().BeFalse();
+            restored.Settings.Tagless.Should().BeFalse();
+            restored.Settings.FailedCategory.Should().Be("old-failed");
+            restored.Settings.LoopSleepTimer.Should().Be(4);
+            restored.Settings.PingURLS.Should().Equal("old.example");
+            restored.WebUI.UrlBase.Should().Be("/old");
+            restored.WebUI.Theme.Should().Be("Dark");
+            restored.ArrInstances["Radarr"].SearchOnly.Should().BeTrue();
+            restored.ArrInstances["Radarr"].ProcessingOnly.Should().BeFalse();
+            restored.ArrInstances["Sonarr"].SearchOnly.Should().BeFalse();
+            restored.ArrInstances["Sonarr"].ProcessingOnly.Should().BeTrue();
+            restored.ArrInstances.Should().NotContainKey("Lidarr");
+            restored.TorrentClients.Should().NotContainKey("new-client");
+            restored.ArrInstances["Lidarr-enabled"] = new ArrInstanceConfig { Type = "lidarr", Category = "music-enabled", SearchOnly = true, ProcessingOnly = true };
+            restored.ArrInstances["Lidarr-disabled"] = new ArrInstanceConfig { Type = "lidarr", Category = "music-disabled", SearchOnly = false, ProcessingOnly = false };
+            restored.TorrentClients["client-disabled"] = new TorrentClientInstanceConfig { Host = "localhost", Disabled = true };
+            restored.TorrentClients["client-enabled"] = new TorrentClientInstanceConfig { Host = "localhost", Disabled = false };
+            loader.SaveConfig(restored);
+            var final = loader.Load();
+            final.ArrInstances["Radarr"].SearchOnly.Should().BeTrue();
+            final.ArrInstances["Sonarr"].ProcessingOnly.Should().BeTrue();
+            final.ArrInstances["Lidarr-enabled"].SearchOnly.Should().BeTrue();
+            final.ArrInstances["Lidarr-enabled"].ProcessingOnly.Should().BeTrue();
+            final.ArrInstances["Lidarr-disabled"].SearchOnly.Should().BeFalse();
+            final.ArrInstances["Lidarr-disabled"].ProcessingOnly.Should().BeFalse();
+            final.TorrentClients["client-disabled"].Disabled.Should().BeTrue();
+            final.TorrentClients["client-enabled"].Disabled.Should().BeFalse();
+        }
+        finally { foreach (var (name, value) in previous) Environment.SetEnvironmentVariable(name, value); }
     }
 
     [Fact]
@@ -1825,7 +2775,7 @@ public class ConfigurationLoaderTests : IDisposable
             var loader = new ConfigurationLoader(_tempFilePath);
             foreach (var pass in Enumerable.Range(0, 2))
             {
-                var client = loader.Load().QBitInstances["qBit"];
+                var client = loader.Load().TorrentClients["qBit"];
                 client.DownloadPath.Should().Be(root + "/runtime");
                 client.FreeSpace.Single().Path.Should().Be(root + "/runtime");
                 client.FreeSpace.Single().Limit.Should().Be("42G");

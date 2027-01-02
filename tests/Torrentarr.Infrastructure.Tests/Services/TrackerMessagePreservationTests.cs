@@ -68,6 +68,7 @@ public sealed class TrackerMessagePreservationTests
     {
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([torrent]);
+        client.Setup(c => c.GetTorrentAsync("hash", It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
         client.Setup(c => c.GetTorrentTrackersAsync("hash", It.IsAny<CancellationToken>()))
             .ReturnsAsync(trackers.ToList());
         await service.ProcessTrackerMessagesAsync(client.Object, torrent, default);

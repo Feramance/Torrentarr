@@ -6,21 +6,21 @@ namespace Torrentarr.Host.Tests;
 public class PreCommitAutofixWorkflowTests
 {
     [Fact]
-    public void Workflow_RunsForBranchesOnly()
+    public void Workflow_IsCalledByRequiredCi()
     {
-        var workflow = GetWorkflowText();
-
-        workflow.Should().Contain("  push:\n    branches:\n    - '**'");
-        workflow.Should().Contain("if: github.event.deleted == false && startsWith(github.ref, 'refs/heads/')");
-        workflow.Should().NotContain("tags-ignore");
+        GetWorkflowText().Should().Contain("workflow_call:");
+        var build = GetRepositoryFileText(Path.Combine(".github", "workflows", "build.yml"));
+        build.Should().Contain("uses: ./.github/workflows/pre-commit.yml");
+        build.Should().Contain("name: CI gate");
     }
 
     [Fact]
-    public void Workflow_DoesNotRunForDeletedBranchPushes()
+    public void Workflow_FormatsAndUploadsPatchOnFailure()
     {
         var workflow = GetWorkflowText();
-
-        workflow.Should().Contain("github.event.deleted == false");
+        workflow.Should().Contain("pre-commit run --all-files");
+        workflow.Should().Contain("if: failure()");
+        workflow.Should().Contain("git diff --binary --full-index --no-ext-diff > pre-commit.patch");
     }
 
     [Fact]
@@ -37,16 +37,17 @@ public class PreCommitAutofixWorkflowTests
     }
 
     [Fact]
-    public void FormatterHooks_UseExpectedUpdatedRevisions()
+    public void FormatterHooks_UseVersionedPinsRatherThanFloatingRefs()
     {
         var config = GetRepositoryFileText(".pre-commit-config.yaml");
 
-        config.Should().Contain("rev: v2.16.0");
-        config.Should().Contain("rev: v4.0.0-alpha.8");
+        // The autoupdate workflow intentionally changes these version tags.
+        config.Should().MatchRegex(@"(?m)^- repo: https://github\.com/macisamuele/language-formatters-pre-commit-hooks\n  rev: v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$");
+        config.Should().MatchRegex(@"(?m)^- repo: https://github\.com/pre-commit/mirrors-prettier\n  rev: v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$");
     }
 
     private static string GetWorkflowText()
-        => GetRepositoryFileText(Path.Combine(".github", "workflows", "pre-commit-autofix.yml"));
+        => GetRepositoryFileText(Path.Combine(".github", "workflows", "pre-commit.yml"));
 
     private static string GetRepositoryFileText(string relativePath)
     {

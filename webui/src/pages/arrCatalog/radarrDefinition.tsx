@@ -1,4 +1,4 @@
-import type { AppColumnDef as LegacyColumnDef } from "../../tableCore";
+import type { AppColumnDef } from "../../tableCore";
 import { useCallback, useMemo, type JSX } from "react";
 import { getRadarrMovies } from "../../api/client";
 import type {
@@ -88,7 +88,7 @@ function radarrFilterRows<T extends RadarrMovie>(
 }
 
 /** Module-level column defs — stable identity across renders for StableTable memo. */
-const RADARR_INSTANCE_COLUMNS: LegacyColumnDef<RadarrInstanceRow>[] = [
+const RADARR_INSTANCE_COLUMNS: AppColumnDef<RadarrInstanceRow>[] = [
   { accessorKey: "title", header: "Title", cell: (info) => info.getValue() },
   { accessorKey: "year", header: "Year", size: 80 },
   {
@@ -123,9 +123,9 @@ const RADARR_INSTANCE_COLUMNS: LegacyColumnDef<RadarrInstanceRow>[] = [
 ];
 
 const RADARR_AGG_COLUMNS_SINGLE =
-  RADARR_INSTANCE_COLUMNS as LegacyColumnDef<RadarrAggRow>[];
+  RADARR_INSTANCE_COLUMNS as AppColumnDef<RadarrAggRow>[];
 
-const RADARR_AGG_COLUMNS_MULTI: LegacyColumnDef<RadarrAggRow>[] = [
+const RADARR_AGG_COLUMNS_MULTI: AppColumnDef<RadarrAggRow>[] = [
   {
     accessorKey: "__instance",
     header: "Instance",
@@ -136,7 +136,7 @@ const RADARR_AGG_COLUMNS_MULTI: LegacyColumnDef<RadarrAggRow>[] = [
 
 function getRadarrAggColumns(
   instanceCount: number,
-): LegacyColumnDef<RadarrAggRow>[] {
+): AppColumnDef<RadarrAggRow>[] {
   return instanceCount > 1
     ? RADARR_AGG_COLUMNS_MULTI
     : RADARR_AGG_COLUMNS_SINGLE;

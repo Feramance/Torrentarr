@@ -15,6 +15,24 @@ public class ArrEndpointTests : IClassFixture<TorrentarrWebApplicationFactory>
         _factory = factory;
     }
 
+    [Theory]
+    [InlineData("radarr/radarr/movies")]
+    [InlineData("sonarr/sonarr/series")]
+    [InlineData("lidarr/lidarr/albums")]
+    [InlineData("lidarr/lidarr/tracks")]
+    public async Task CatalogPageSizesAreBoundedForBothRoutes(string route)
+    {
+        var client = _factory.CreateClientWithApiToken();
+        foreach (var prefix in new[] { "api", "web" })
+            foreach (var (requested, expected) in new[] { (int.MinValue, 1), (0, 1), (50, 50), (int.MaxValue, 1000) })
+            {
+                using var response = await client.GetAsync($"/{prefix}/{route}?page_size={requested}");
+                response.StatusCode.Should().Be(HttpStatusCode.OK);
+                using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                doc.RootElement.GetProperty("page_size").GetInt32().Should().Be(expected);
+            }
+    }
+
     [Fact]
     public async Task GetArr_Returns200()
     {

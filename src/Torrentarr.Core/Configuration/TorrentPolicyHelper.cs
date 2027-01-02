@@ -10,8 +10,6 @@ namespace Torrentarr.Core.Configuration;
 /// </summary>
 public static class TorrentPolicyHelper
 {
-    public static bool HasAnyQBitSection(TorrentarrConfig config) => config.GetAllTorrentClients().Count > 0;
-
     /// <summary>All torrent clients have equal status; a disabled legacy qBit section does not disable other clients.</summary>
     public static bool IsEffectiveQBitDisabled(TorrentarrConfig config)
         => !config.GetAllTorrentClients().Values.Any(client => !client.Disabled);
@@ -143,11 +141,11 @@ public static class TorrentPolicyHelper
             if (config.MonitoredPolicyCategoriesCache != null)
                 return config.MonitoredPolicyCategoriesCache;
 
-            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var set = new HashSet<string>(StringComparer.Ordinal);
             foreach (var a in config.ArrInstances.Values)
             {
-                if (!string.IsNullOrEmpty(a.Category))
-                    set.Add(a.Category);
+                var category = CategoryPathHelper.NormalizeCategory(a.Category);
+                if (category.Length > 0) set.Add(category);
             }
 
             foreach (var q in config.GetAllTorrentClients().Values)
@@ -155,8 +153,8 @@ public static class TorrentPolicyHelper
                 if (q.ManagedCategories == null) continue;
                 foreach (var c in q.ManagedCategories)
                 {
-                    if (!string.IsNullOrEmpty(c))
-                        set.Add(c);
+                    var category = CategoryPathHelper.NormalizeCategory(c);
+                    if (category.Length > 0) set.Add(category);
                 }
             }
 
@@ -165,9 +163,14 @@ public static class TorrentPolicyHelper
         }
     }
 
-    public static bool IsMonitoredPolicyCategory(TorrentarrConfig config, string? category)
+    public static bool IsMonitoredPolicyCategory(TorrentarrConfig config, string? category, string? clientId = null)
     {
         if (string.IsNullOrEmpty(category)) return false;
-        return GetAllMonitoredPolicyCategories(config).Contains(category);
+        if (clientId != null)
+        {
+            if (config.GetTorrentClient(clientId) is not { Disabled: false }) return false;
+            category = CategoryRoutingHelper.ResolveProcessingCategory(config, category, clientId);
+        }
+        return category != null && GetAllMonitoredPolicyCategories(config).Contains(category);
     }
 }

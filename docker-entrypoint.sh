@@ -43,24 +43,36 @@ else
 fi
 
 if [ "$(id -u)" -eq 0 ]; then
-    config_dir=/config
-    if [ -n "${TORRENTARR_CONFIG:-}" ]; then
-        case "${TORRENTARR_CONFIG}" in
-            /config|/config/*)
-                ;;
-            /*)
-                config_dir="$(dirname -- "${TORRENTARR_CONFIG}")"
-                ;;
-            *)
-                config_dir="$(dirname -- "/app/${TORRENTARR_CONFIG}")"
+    # Match ConfigurationLoader: an explicitly empty primary suppresses its alias.
+    config_path="${TORRENTARR_CONFIG-${QBITRR_CONFIG-}}"
+    explicit_config=1
+    if [ -z "${config_path}" ]; then
+        explicit_config=0
+        # The child receives HOME=/config. Match its configuration file search order.
+        cwd="$(pwd -P)"
+        config_path="${cwd}/.config/config.toml"
+        for candidate in "${config_path}" /config/config/config.toml \
+            /config/.config/qbitrr/config.toml /config/.config/torrentarr/config.toml "${cwd}/config.toml"; do
+            if [ -f "${candidate}" ]; then
+                config_path="${candidate}"
+                break
+            fi
+        done
+    fi
+    normalized_config="$(realpath -ms -- "${config_path}")"
+    config_dir="$(dirname -- "${normalized_config}")"
+    if [ "${explicit_config}" -eq 1 ]; then
+        case "${config_path}" in
+            /config/*)
+                # Explicit paths inside /config share that data root, as in GetDataDirectoryPath.
+                case "${normalized_config}" in /config/*) config_dir=/config ;; esac
                 ;;
         esac
     fi
-    [ -n "${config_dir}" ] || config_dir=.
     mkdir -p "${config_dir}"
 
-    data_override="${TORRENTARR_OVERRIDES_DATA_PATH:-${QBITRR_OVERRIDES_DATA_PATH:-}}"
-    data_dir="${data_override:-${config_dir}}"
+    data_override="${TORRENTARR_OVERRIDES_DATA_PATH-${QBITRR_OVERRIDES_DATA_PATH-}}"
+    data_dir="$(realpath -ms -- "${data_override:-${config_dir}}")"
     mkdir -p "${data_dir}"
 
     needs_chown=1

@@ -109,6 +109,19 @@ fi
 version_output="$(docker run --rm "${image}" --version)"
 [[ -n "${version_output}" ]]
 
+# Verify the independently published managed Worker starts on this native image architecture.
+if worker_output="$(docker run --rm --entrypoint /app/Torrentarr.Workers "${image}" --instance "" 2>&1)"; then
+    echo "Expected Worker to reject an empty instance name" >&2
+    exit 1
+else
+    worker_status=$?
+fi
+if [[ "${worker_status}" != "1" || "${worker_output}" != *"A valid Arr instance name is required."* ]]; then
+    printf '%s\n' "${worker_output}" >&2
+    echo "Worker apphost failed the managed startup smoke check (exit ${worker_status})" >&2
+    exit 1
+fi
+
 generated_dir="${state_dir}/generated"
 mkdir -p "${generated_dir}"
 docker run --rm --env "PUID=${uid}" --env "PGID=${gid}" \

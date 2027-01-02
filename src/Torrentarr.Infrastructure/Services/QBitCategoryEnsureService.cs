@@ -1,7 +1,7 @@
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
-using Torrentarr.Infrastructure.ApiClients.QBittorrent;
+using Torrentarr.Core.Services;
 using Microsoft.Extensions.Logging;
 
 namespace Torrentarr.Infrastructure.Services;
@@ -52,17 +52,26 @@ public class QBitCategoryEnsureService
                         continue;
 
                     var parentsOfParent = CategoryPathHelper.CategoryParents(parent);
-                    string savePath;
+                    string root;
+                    string relative;
                     if (parentsOfParent.Count > 0
                         && categories.TryGetValue(parentsOfParent[^1], out var parentInfo)
                         && !string.IsNullOrEmpty(parentInfo.SavePath))
                     {
-                        savePath = Path.Combine(parentInfo.SavePath, parent.Split('/').Last());
+                        root = parentInfo.SavePath;
+                        relative = parent.Split('/').Last();
                     }
                     else
                     {
-                        savePath = Path.Combine(ResolveCompletedRoot(instanceName), parent.Replace('/', Path.DirectorySeparatorChar));
+                        root = ResolveCompletedRoot(instanceName);
+                        relative = parent;
                     }
+                    var windows = NativeClientPath.IsWindows(root);
+                    // Validate the full hierarchy before creating the first missing parent.
+                    if (leaf.Split('/').Any(part => !NativeClientPath.TryNormalizeRelative(part, windows, out _))
+                        || windows && !NativeClientPath.WindowsRepresentableRelative(leaf)
+                        || !NativeClientPath.TryJoin(root, relative, out var savePath))
+                        throw new InvalidDataException("Category hierarchy cannot be safely joined to the client's native download root.");
 
                     var created = await client.CreateCategoryAsync(parent, savePath, ct);
                     if (created)

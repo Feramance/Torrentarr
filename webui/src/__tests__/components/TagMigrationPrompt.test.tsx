@@ -11,10 +11,8 @@ import {
   getTagMigrationStatus,
   migrateTorrentTags,
 } from "../../api/client";
-import {
-  TagMigrationPrompt,
-  useTagMigration,
-} from "../../components/TagMigrationPrompt";
+import { TagMigrationPrompt } from "../../components/TagMigrationPrompt";
+import { useTagMigration } from "../../hooks/useTagMigration";
 import { ToastProvider } from "../../context/ToastContext";
 
 vi.mock("../../api/client", () => ({
@@ -227,4 +225,45 @@ it("reopens from the current inventory when the job status expires", async () =>
   expect(alert).toHaveTextContent("The migration status expired");
   expect(screen.getByRole("button", { name: "Retry migration" })).toBeEnabled();
   expect(screen.queryByText("qBitrr-ignored")).toBeNull();
+});
+
+it("submits only the exact Unicode client selected from its card", async () => {
+  const first = { ...client, clientId: "qBit-İ" };
+  const second = { ...other, clientId: "qBit-i\u0307" };
+  vi.mocked(getTagMigrationStatus).mockResolvedValue(inventory(first, second));
+  vi.mocked(migrateTorrentTags).mockResolvedValue({
+    id: "manual-unicode",
+    state: "queued",
+  });
+  render(prompt());
+  const card = await screen.findByRole("article", {
+    name: second.clientId,
+    exact: true,
+  });
+  fireEvent.click(within(card).getByRole("button"));
+  const confirm = within(await screen.findByRole("dialog")).getByRole(
+    "button",
+    { name: "Migrate tags" },
+  );
+  await waitFor(() => expect(confirm).toBeEnabled());
+  fireEvent.click(confirm);
+  expect(migrateTorrentTags).toHaveBeenCalledWith([second]);
+});
+
+it("retains safe old ASCII dismissals without hiding clients behind ambiguous Unicode keys", async () => {
+  localStorage.setItem(
+    "torrentarr:dismissedTagMigrationClients:",
+    JSON.stringify(["seedbox", "qbit-k", "qbit-i\u0307"]),
+  );
+  const fixture = ["QBit-K", "QBit-K", "qBit-İ", "qBit-i\u0307"].map(
+    (clientId) => ({ ...other, clientId }),
+  );
+  vi.mocked(getTagMigrationStatus).mockResolvedValue(
+    inventory({ ...client, clientId: "SEEDBOX" }, ...fixture),
+  );
+  render(prompt());
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(dialog.queryByText(/SEEDBOX/)).toBeNull();
+  for (const { clientId } of fixture)
+    expect(dialog.getByText(`${clientId} · 1 tag`)).toBeInTheDocument();
 });

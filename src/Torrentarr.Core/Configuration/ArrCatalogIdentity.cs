@@ -12,39 +12,40 @@ public static class ArrCatalogIdentity
     /// the WebUI passes <c>Category</c> (e.g. <c>readarr-books</c>). Older rows and
     /// tests may use either. qBitrr queries both (<c>_lidarr_instance_keys</c> parity).
     /// </summary>
+    public static KeyValuePair<string, ArrInstanceConfig> ResolveInstance(
+        IReadOnlyDictionary<string, ArrInstanceConfig> instances, string? categoryOrName)
+    {
+        var named = instances.FirstOrDefault(pair => string.Equals(pair.Key, categoryOrName, StringComparison.OrdinalIgnoreCase));
+        if (named.Key != null) return named;
+        var matches = instances.Where(pair => CategoryPathHelper.CategoryEquals(pair.Value.Category, categoryOrName)).Take(2).ToList();
+        return matches.Count == 1 ? matches[0] : default;
+    }
+
     public static List<string> QueryKeys(
         IReadOnlyDictionary<string, ArrInstanceConfig>? instances,
         string? categoryOrName)
     {
-        var keys = new List<string>();
-        Add(keys, categoryOrName);
-
-        if (instances is null)
-            return keys.Count > 0 ? keys : [categoryOrName ?? ""];
-
-        foreach (var kvp in instances)
+        if (instances == null) return [categoryOrName ?? ""];
+        var instance = ResolveInstance(instances, categoryOrName);
+        if (instance.Key == null)
         {
-            if (string.Equals(kvp.Key, categoryOrName, StringComparison.OrdinalIgnoreCase)
-                || CategoryPathHelper.CategoryEquals(kvp.Value.Category, categoryOrName))
-            {
-                Add(keys, kvp.Key);
-                Add(keys, kvp.Value.Category);
-            }
+            // Legacy callers may query a catalog slug even when no integration is configured.
+            return instances.Values.Any(value => CategoryPathHelper.CategoryEquals(value.Category, categoryOrName))
+                ? [] : [categoryOrName ?? ""];
         }
-
-        return keys.Count > 0 ? keys : [categoryOrName ?? ""];
+        var keys = new List<string>();
+        Add(keys, instance.Key);
+        var category = instance.Value.Category;
+        // A legacy category alias must not identify a different configured section or category.
+        if (!instances.Any(pair => !string.Equals(pair.Key, instance.Key, StringComparison.OrdinalIgnoreCase)
+            && (string.Equals(pair.Key, category, StringComparison.OrdinalIgnoreCase)
+                || CategoryPathHelper.CategoryEquals(pair.Value.Category, category))))
+            Add(keys, category);
+        return keys;
     }
 
     public static List<string> QueryKeys(TorrentarrConfig config, string? categoryOrName)
         => QueryKeys(config.ArrInstances, categoryOrName);
-
-    public static List<string> QueryKeys(KeyValuePair<string, ArrInstanceConfig> instance)
-    {
-        var keys = new List<string>();
-        Add(keys, instance.Key);
-        Add(keys, instance.Value.Category);
-        return keys.Count > 0 ? keys : [instance.Key];
-    }
 
     private static void Add(List<string> keys, string? value)
     {

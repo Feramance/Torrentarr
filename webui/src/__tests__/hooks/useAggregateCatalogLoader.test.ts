@@ -1,8 +1,18 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { RADARR_DEFINITION } from "../../pages/arrCatalog/radarrDefinition";
+import { categoryForInstanceLabel } from "../../pages/arrCatalog/utils";
 import { useAggregateCatalogLoader } from "../../pages/arrCatalog/useAggregateCatalogLoader";
 import type { ArrInfo, RadarrMoviesResponse } from "../../api/types";
+
+it("prefers the exact Arr section over another instance's category", () => {
+  const overlapping: ArrInfo[] = [
+    { name: "Radarr-B", category: "Radarr-A", type: "radarr" },
+    { name: "Radarr-A", category: "movies", type: "radarr" },
+  ];
+  expect(categoryForInstanceLabel(overlapping, "Radarr-A")).toBe("Radarr-A");
+  expect(categoryForInstanceLabel(overlapping, "movies")).toBe("Radarr-A");
+});
 
 function deferred() {
   let resolve!: (value: RadarrMoviesResponse) => void;

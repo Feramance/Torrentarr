@@ -36,12 +36,12 @@ public sealed class QBitrrStartupMigrationTests
             reloaded.Config.Should().BeEquivalentTo(config);
             (File.ReadAllText(factory.TempConfigPath) == persisted).Should().BeTrue("a second startup must not rewrite the migrated config");
             (File.ReadAllText(factory.TempConfigPath + ".bak") == original).Should().BeTrue("the backup must retain the original qBitrr config");
-            reloaded.Config.QBitInstances["qBit"].Password.Should().Be("fixture-qbit-password");
+            reloaded.Config.TorrentClients["qBit"].Password.Should().Be("fixture-qbit-password");
             reloaded.Config.ArrInstances["Sonarr-TV"].APIKey.Should().Be("fixture-arr-key");
             reloaded.Config.ArrInstances["Sonarr-TV"].Search.SearchBySeries.Should().Be("smart");
             reloaded.Config.ArrInstances["Readarr-Books"].Torrent.FileExtensionAllowlist.Should().Contain(".m4b");
-            reloaded.Config.QBitInstances["qBit"].CategorySeeding.StalledDelay.Should().Be(-1);
-            reloaded.Config.QBitInstances["qBit"].FreeSpace.Should().BeEmpty();
+            reloaded.Config.TorrentClients["qBit"].CategorySeeding.StalledDelay.Should().Be(-1);
+            reloaded.Config.TorrentClients["qBit"].FreeSpace.Should().BeEmpty();
         }
         finally
         {

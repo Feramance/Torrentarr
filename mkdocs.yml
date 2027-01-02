@@ -1,7 +1,7 @@
 site_name: Torrentarr Documentation
 site_description: Intelligent automation for qBittorrent and *Arr apps (Radarr/Sonarr/Lidarr/Readarr)
 site_author: Feramance
-site_url: https://feramance.github.io/Torrentarr/
+site_url: !ENV [TORRENTARR_DOCS_SITE_URL, https://feramance.github.io/Torrentarr/]
 repo_name: Feramance/Torrentarr
 repo_url: https://github.com/Feramance/Torrentarr
 edit_uri: edit/master/docs/
@@ -18,6 +18,7 @@ copyright: Copyright &copy; 2025 Feramance
 # Configuration
 theme:
   name: material
+  custom_dir: mkdocs-overrides
   language: en
   logo: assets/logov2-clean.svg
   favicon: assets/favicon.ico
@@ -229,6 +230,7 @@ nav:
     - configuration/arr/sonarr.md
     - configuration/arr/lidarr.md
     - configuration/arr/readarr.md
+    - configuration/arr/blocklist-rules.md
   - Torrent Settings: configuration/torrents.md
   - Maintenance Configuration: configuration/maintenance.md
   - Search & Requests:
@@ -262,7 +264,6 @@ nav:
   - webui/index.md
   - Console and Statistics: webui/console-statistics.md
   - Processes View: webui/processes.md
-  - Console Statistics: webui/console-statistics.md
   - Issues View: webui/issues.md
   - Logs View: webui/logs.md
   - Arr Views: webui/arr-views.md
@@ -288,6 +289,7 @@ nav:
   - development/index.md
   - Code Style: development/code-style.md
   - Testing: development/testing.md
+  - Scenario Verification: development/scenario-verification.md
   - Release Process: development/release-process.md
   - WebUI Development: development/webui.md
   - Maintenance Verification: development/maintenance-verification.md

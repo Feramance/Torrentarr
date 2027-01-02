@@ -21,14 +21,18 @@ LICENSE
 **/yarn-error.log
 *.log
 
-# React build outputs (always rebuilt fresh inside Docker)
+# Ignore obsolete ClientApp artifacts in upgraded checkouts.
 **/ClientApp/build/
 **/ClientApp/dist/
+
+# React build outputs (always rebuilt fresh inside Docker)
 src/Torrentarr.Host/wwwroot/
 
 # Frontend dev server cache and test artifacts
 webui/dist/
 webui/coverage/
+site/
+release/
 
 # IDE
 .vs/

@@ -24,7 +24,7 @@ public static class CategorySeedingApiResolver
         IEnumerable<TorrentInfo> torrents,
         string configuredCategory,
         bool matchSubcategories) => torrents
-            .Where(torrent => CategoryPathHelper.MatchesConfigured(
+            .Where(torrent => CategoryPathHelper.MatchesObserved(
                 torrent.Category,
                 new[] { configuredCategory },
                 prefix: matchSubcategories) == CategoryPathHelper.NormalizeCategory(configuredCategory))
@@ -56,19 +56,31 @@ public static class CategorySeedingApiResolver
         string configuredCategory,
         IReadOnlyCollection<TorrentInfo> torrents)
     {
-        var actualCategories = torrents
-            .Select(torrent => torrent.Category)
+        return ResolveAggregateCategoryPolicy(config, qbitSection, qbitConfig, configuredCategory, torrents.Select(torrent => torrent.Category));
+    }
+
+    internal static CategorySeedingApiConfig? ResolveAggregateCategories(TorrentarrConfig config, string qbitSection,
+        TorrentClientInstanceConfig qbitConfig, string configuredCategory, IEnumerable<string> actualCategories)
+    {
+        var policy = ResolveAggregateCategoryPolicy(config, qbitSection, qbitConfig, configuredCategory, actualCategories);
+        return policy == null ? null : new(policy.MaxRatio, policy.MaxTime, policy.RemoveMode, policy.DownloadLimit, policy.UploadLimit);
+    }
+
+    internal static CategorySeedingApiPolicy? ResolveAggregateCategoryPolicy(TorrentarrConfig config, string qbitSection,
+        TorrentClientInstanceConfig qbitConfig, string configuredCategory, IEnumerable<string> categories)
+    {
+        var actualCategories = categories
             .Where(category => !string.IsNullOrWhiteSpace(category))
             .Distinct(StringComparer.Ordinal)
             .ToList();
         if (actualCategories.Count == 0)
-            actualCategories.Add(configuredCategory);
+            actualCategories.Add(CategoryPathHelper.NormalizeCategory(configuredCategory));
 
         CategorySeedingApiPolicy Resolve(string category)
         {
             var effective = SeedingService.ApplyCategoryOverride(
                 qbitConfig.CategorySeeding, category, qbitConfig.MatchSubcategories);
-            var ownerCategory = CategoryOwnershipHelper.ResolveOwningCategory(
+            var ownerCategory = CategoryRoutingHelper.ResolveProcessingCategory(
                 config, category, qbitSection) ?? configuredCategory;
             var arrSeedingMode = config.ArrInstances.Values
                 .FirstOrDefault(arr => CategoryPathHelper.CategoryEquals(

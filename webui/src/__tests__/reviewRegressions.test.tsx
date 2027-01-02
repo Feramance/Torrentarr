@@ -1,3 +1,4 @@
+import { LidarrAlbumDetailBody } from "../components/arr/LidarrAlbumDetailBody";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, act } from "@testing-library/react";
 import { pathnameUrlBase, resetUrlBaseCacheForTests } from "../api/urlBase";
@@ -108,13 +109,54 @@ it("shows a repeated toast immediately after dismissal", () => {
   act(() => actions.push("retry", "error"));
   expect(screen.getByText("retry")).toBeInTheDocument();
 });
-it("retains the legacy catalog browse preference", () => {
-  localStorage.setItem("torrentarr.arrBrowseMode.radarr", "list");
+it("migrates the previous catalog browse preference to its Torrentarr key", () => {
+  localStorage.setItem("qbitrr.arrBrowseMode.radarr", "list");
+  localStorage.setItem("torrentarr.arrBrowseMode.radarr", "icon");
   function Harness() {
     return <p>{useArrBrowseMode("radarr").mode}</p>;
   }
   render(<Harness />);
   expect(screen.getByText("list")).toBeInTheDocument();
+  expect(localStorage.getItem("torrentarr.arrBrowseMode.radarr")).toBe("list");
+  expect(localStorage.getItem("qbitrr.arrBrowseMode.radarr")).toBeNull();
+});
+
+it("shows held Lidarr metadata as awaiting automatic verification", () => {
+  render(
+    <LidarrAlbumDetailBody
+      category="music"
+      entry={{
+        album: { title: "Album", reason: "FileMetadataUnavailable" },
+        tracks: [{ id: 1, title: "Track", reason: "FileMetadataUnavailable" }],
+      }}
+    />,
+  );
+  expect(screen.getAllByText("Awaiting automatic verification")).toHaveLength(
+    2,
+  );
+  expect(screen.queryByText("FileMetadataUnavailable")).not.toBeInTheDocument();
+});
+
+it("displays verified track seconds without guessing legacy units", () => {
+  render(
+    <LidarrAlbumDetailBody
+      category="music"
+      entry={{
+        album: { title: "Album" },
+        totals: { available: 0, monitored: 0 },
+        tracks: [
+          { id: 1, title: "Long recording", duration: 9000 },
+          { id: 2, title: "Short recording", duration: 6 },
+          { id: 3, title: "Unknown duration", duration: null },
+        ],
+      }}
+    />,
+  );
+  expect(screen.getByText("150:00")).toBeInTheDocument();
+  expect(screen.getByText("0:06")).toBeInTheDocument();
+  expect(
+    screen.getByRole("row", { name: /Unknown duration/ }),
+  ).toHaveTextContent("—");
 });
 
 it("loads and applies backend settings when both browser stores are unavailable", async () => {

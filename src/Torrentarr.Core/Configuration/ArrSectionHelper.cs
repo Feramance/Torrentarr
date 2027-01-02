@@ -30,6 +30,29 @@ public static class ArrSectionHelper
         return null;
     }
 
+    public static bool IsValidSectionName(string? name) =>
+        ArrTypeFromSectionName(name) != null && name!.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
+
+    public static string? ValidateSectionNames(IEnumerable<string> names)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var name in names)
+        {
+            if (!IsValidSectionName(name))
+                return "Arr instance names must be a Radarr, Sonarr, Lidarr or Readarr section using only ASCII letters, numbers, underscores or hyphens.";
+            if (!seen.Add(name))
+                return $"Arr instance name '{name}' is declared more than once (IDs are case-insensitive).";
+        }
+        return null;
+    }
+
+    public static string? TypeError(string name, string? type)
+    {
+        var expected = ArrTypeFromSectionName(name);
+        return !string.IsNullOrEmpty(type) && !string.Equals(type, expected, StringComparison.OrdinalIgnoreCase)
+            ? $"Arr instance '{name}' Type must match its section ({expected})." : null;
+    }
+
     /// <summary>Ombi/Overseerr request integration is Radarr/Sonarr only.</summary>
     public static bool SupportsRequestIntegration(string? arrType) =>
         arrType is "radarr" or "sonarr";

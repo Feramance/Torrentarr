@@ -1,5 +1,7 @@
 ﻿# Arr Instance Configuration
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../../troubleshooting/debug-logging.md).
+
 Torrentarr integrates with Radarr, Sonarr, Lidarr, and Readarr to automate torrent management for your media library.
 
 ## Supported Arr Applications
@@ -66,7 +68,7 @@ APIKey = "your-api-key-here"
 ```
 
 - **Name** - Unique identifier for this instance
-- **URI** - Full URL to the Arr application
+- **URI** - Final full URL to the Arr application, including any reverse-proxy base path. Use the actual HTTP or HTTPS endpoint rather than a URL that redirects; authenticated requests do not follow redirects to protect API keys and prevent operations against another endpoint.
 - **APIKey** - API key from Settings → General in the Arr UI
 
 ### Optional Settings
@@ -78,6 +80,7 @@ URI = "http://localhost:7878"
 APIKey = "your-api-key-here"
 
 # Optional settings
+
 Category = "radarr"                    # qBittorrent category
 AutoStart = true                       # Start monitoring on launch
 HealthCheck = true                     # Enable health monitoring
@@ -179,7 +182,7 @@ APIKey = "your-api-key"
 
 ## Categories
 
-Torrentarr uses qBittorrent categories to track which Arr instance owns each torrent:
+Torrentarr uses qBittorrent categories to select the processing route for each torrent. Native torrent identity is the client instance, hash, and current incarnation. Categories select a processing route; verified Arr queue and history data are also used when correlating related entries:
 
 - **Default Categories:**
   - `radarr` - For Radarr instances
@@ -332,8 +335,8 @@ Configure when and how often Torrentarr searches for missing content:
 SearchMissing = true
 SearchRequestsEvery = 300  # Search every 5 minutes
 SearchAgainOnSearchCompletion = true  # Restart after each cycle
-SearchByYear = true  # Prioritize newest content
-SearchInReverse = false  # Start from newest to oldest
+SearchByYear = true  # Process one year at a time
+SearchInReverse = true  # Start from newest to oldest
 ```
 
 `SearchRequestsEvery` controls the interval between scheduled search passes in seconds,
@@ -352,7 +355,7 @@ retain their existing eligibility checks. Upgrade searches can run with
 
 **Optimization tips:**
 - **Large libraries** - Increase `SearchRequestsEvery` to reduce API load
-- **New content priority** - Enable `SearchByYear` and disable `SearchInReverse`
+- **New content priority** - Enable both `SearchByYear` and `SearchInReverse`
 - **Rare content** - Enable `SearchAgainOnSearchCompletion` for continuous searching
 
 ### Overseerr/Ombi Integration
@@ -361,15 +364,17 @@ Integrate with request management systems:
 
 ```toml
 [Radarr-Movies]
-[Radarr.Overseerr]
-OverseerrURL = "http://localhost:5055"
+[Radarr-Movies.EntrySearch.Overseerr]
+SearchOverseerrRequests = true
+OverseerrURI = "http://localhost:5055"
 OverseerrAPIKey = "overseerr-api-key"
 ApprovedOnly = true  # Only process approved requests
 Is4K = false  # Route 4K requests to different instance
 
-[[Radarr-4K]]
-[Radarr-4K.Overseerr]
-OverseerrURL = "http://localhost:5055"
+[Radarr-4K]
+[Radarr-4K.EntrySearch.Overseerr]
+SearchOverseerrRequests = true
+OverseerrURI = "http://localhost:5055"
 OverseerrAPIKey = "overseerr-api-key"
 ApprovedOnly = true
 Is4K = true  # This instance handles 4K requests
@@ -388,11 +393,11 @@ Is4K = true  # This instance handles 4K requests
 Override global torrent settings per Arr instance:
 
 ```toml
-[[Radarr-Movies]]
+[Radarr-Movies]
 [Radarr-Movies.Torrent]
 MaximumETA = 86400  # 24 hours max
 DoNotRemoveSlow = true  # Keep slow but progressing torrents
-StalledDelay = 30  # Mark as stalled after 30 seconds
+StalledDelay = 30  # Mark as stalled after 30 minutes
 MaximumDeletablePercentage = 0.95  # Don't delete if >95% complete
 
 [Radarr-Movies.Torrent.SeedingMode]
@@ -778,7 +783,7 @@ See: [Troubleshooting Guide](../../troubleshooting/common-issues.md#import-issue
 
 3. **Check search logs:**
    ```bash
-   tail -f ~/config/logs/Radarr-Movies.log | grep -i search
+   tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log | grep -i search
    ```
 
 4. **Adjust search frequency:**

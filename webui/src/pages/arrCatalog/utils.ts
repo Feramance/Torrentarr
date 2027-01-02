@@ -59,9 +59,9 @@ export function categoryForInstanceLabel(
   instances: ArrInfo[],
   label: string,
 ): string {
-  const inst = instances.find(
-    (i) => (i.name || i.category) === label || i.category === label,
-  );
+  const inst =
+    instances.find((i) => i.name === label) ||
+    instances.find((i) => i.category === label);
   return (
     inst?.name ||
     inst?.category ||
@@ -92,4 +92,48 @@ export function reconcileArrCatalogSelection(
     return "aggregate";
   }
   return current;
+}
+
+/** Normalize the equivalent Lidarr artist and Readarr author browse row shapes. */
+export function normalizeNamedBrowseRows<K extends "artist" | "author">(
+  raw: readonly unknown[],
+  key: K,
+): Record<K, Record<string, unknown>>[] {
+  const out: Record<K, Record<string, unknown>>[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const o = item as Record<string, unknown>;
+    let entity: Record<string, unknown>;
+    const nested = o[key];
+    if (nested && typeof nested === "object") {
+      entity = { ...(nested as Record<string, unknown>) };
+    } else if ("id" in o || "name" in o || "Title" in o) {
+      entity = { ...o };
+      if (entity["name"] === undefined && entity["Title"] !== undefined) {
+        entity["name"] = entity["Title"];
+      }
+    } else {
+      continue;
+    }
+    const rid = entity["id"];
+    if (typeof rid === "string" && rid.trim() !== "") {
+      const n = Number(rid);
+      if (Number.isFinite(n)) entity["id"] = n;
+    }
+    out.push({ [key]: entity } as Record<K, Record<string, unknown>>);
+  }
+  return out;
+}
+
+export function namedBrowseEntityKey(entity: Record<string, unknown>): string {
+  const rawId = entity?.["id"];
+  const name = (entity?.["name"] as string | undefined) || "";
+  if (typeof rawId === "number" && Number.isFinite(rawId)) {
+    return `id:${rawId}`;
+  }
+  if (typeof rawId === "string" && rawId.trim() !== "") {
+    const n = Number(rawId);
+    if (Number.isFinite(n)) return `id:${n}`;
+  }
+  return `n:${name}`;
 }

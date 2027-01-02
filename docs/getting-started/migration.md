@@ -1,5 +1,7 @@
 # Migration Guide
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
+
 This guide helps you migrate from older versions of Torrentarr or similar tools to the latest version.
 
 ---
@@ -8,24 +10,12 @@ This guide helps you migrate from older versions of Torrentarr or similar tools 
 
 ### Before You Upgrade
 
-1. **Backup your configuration:**
-   ```bash
-   # Native
-   cp ~/config/config.toml ~/config/config.toml.backup
-
-   # Docker
-   docker exec torrentarr cat /config/config.toml > config.toml.backup
-   ```
-
-2. **Backup your database:**
-   ```bash
-   # Native
-   cp ~/config/torrentarr.db ~/config/torrentarr.db.backup
-
-   # Docker
-   docker cp torrentarr:/config/torrentarr.db torrentarr.db.backup
-   ```
-
+1. **Save your configuration and database as a matched set.** Stop the Host
+   and all workers before taking a rollback snapshot. Save your actual
+   `config.toml` and use the [database backup procedure](../troubleshooting/database.md#manual-backups).
+   If using Docker, back up from the mounted configuration and data storage.
+2. **Verify the backup** before upgrading. Keep the saved database and any
+   sidecars from the same offline copy together in a separate directory.
 3. **Review release notes:**
    - Check [CHANGELOG.md](https://github.com/Feramance/Torrentarr/blob/master/CHANGELOG.md) for breaking changes
    - Review [GitHub Releases](https://github.com/Feramance/Torrentarr/releases) for version-specific notes
@@ -34,17 +24,26 @@ This guide helps you migrate from older versions of Torrentarr or similar tools 
 
 ## Migrating qBitrr torrent tags
 
-After you sign in, Torrentarr checks configured qBittorrent clients for
-`qBitrr-` tags. Choose **Migrate tags** to rename them to `torrentarr-`.
-This includes custom tags and tags with no torrents. Torrentarr verifies the
-new tags and assignments on each client before deleting the legacy tags.
-Pause qBitrr and other tools that edit tags on those clients until the migration
-finishes. If a client fails, retry from the prompt to finish its migration.
+The orchestrating Host automatically reconciles old `qBitrr-` automation tags
+(`allowed_seeding`, `allowed_stalled`, `free_space_paused`, `hnr_active` and
+`imported`) on torrents in enabled, managed categories. It checks at startup,
+after reconnecting, after configuration changes and periodically while connected.
+Migration waits for fresh torrent and endpoint evidence, adds and verifies the
+canonical assignment, and only then removes the matching legacy assignment.
+It never deletes a tag definition globally or removes a torrent or its data.
+A disconnected client is retried independently of the others.
 
-If legacy tags remain after an attempt, Torrentarr checks the client again and
-offers to migrate the remaining tags. Choose **Keep legacy tags** to dismiss
-automatic prompts for the listed clients in this browser. You can still select
-**Migrate legacy tags** on each affected client's settings card.
+Manual ignore and recovery-hold tags, custom tags, unmanaged or excluded
+categories/torrents, tagless mode and standalone WebUI connections are not
+changed automatically. These tags continue to work under either spelling.
+After you sign in, the WebUI offers **Migrate tags** for remaining assigned
+legacy tags; confirm this if you intend to change user-managed or external-tool
+tag assignments. Unused tag definitions are left alone. Choose **Keep legacy
+tags** to dismiss the prompt in this browser; **Migrate legacy tags** on each
+client's settings card remains available.
+
+Stop qBitrr and other tools that edit the same tags before running Torrentarr
+against these clients. Do not have both applications manage the same torrents.
 
 Torrentarr recognizes both spellings and writes new tags using
 `torrentarr-`. If you switch back to qBitrr after migrating, restore the legacy
@@ -60,6 +59,16 @@ migration runs or a rename is queued. After a restart, retry an interrupted tag
 migration from the current tags. Torrentarr recovers a rename that reached its
 journaled commit phase.
 
+Changing only the capitalization of an Arr section in TOML does not rename its
+persisted identity. Torrentarr retains the original published spelling for the
+same endpoint across reloads and restarts without rewriting the edit. Keep the
+original spelling when changing endpoints. If the previous publication is
+unavailable and historical records have another spelling, automation is held
+until the original spelling or the affected records can be reconciled. This
+check permits unambiguous older category-keyed cache rows without changing them;
+profile recovery, endpoint-bound torrent state and operation receipts still use
+their exact original identities.
+
 ### Config versions and rollback
 
 Torrentarr compares the three numeric version components when applying migrations.
@@ -71,6 +80,10 @@ Startup validates migrated settings before replacing an older file and saves the
 previous version as `config.toml.bak`. Keep a separate copy of your config and
 database before upgrading. An older Torrentarr build leaves a newer config file
 untouched and rejects config edits until you upgrade or restore a compatible copy.
+
+### Torrent client configuration migration
+
+On startup, old root `[qBit]` and `[qBit-name]` sections move to `[TorrentClient.qBit]` and `[TorrentClient.qBit-name]` respectively. The exact client IDs, connection settings, tracker scopes and category policy are retained. The original configuration is backed up as `config.toml.bak`; keep your own matched config/database backup before upgrading. Config editor requests now use `TorrentClient.<id>.<field>`. If using old client environment variables, migrate them to the new per-ID namespace before starting Torrentarr (see [Environment Variables](../configuration/environment.md)). For rollback to qBitrr or an older build, restore the original configuration and environment variables before starting the old automation; never run both against the same clients.
 
 ### Tracker protection in config schema 6.20.5
 
@@ -480,7 +493,7 @@ networks:
 2. **Update config.toml:**
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "qbittorrent"  # Use container name, not IP
 
 [Radarr-Movies]
@@ -527,7 +540,7 @@ config/
 [Settings]
 # Global settings
 
-[qBit]
+[TorrentClient.qBit]
 # qBittorrent settings
 
 [Radarr-Movies]
@@ -587,7 +600,7 @@ ps aux | grep torrentarr  # Native
 docker ps | grep torrentarr  # Docker
 
 # View logs
-tail -f ~/logs/Main.log  # Native
+tail -f "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log  # Native
 docker logs -f torrentarr  # Docker
 
 # Test API
@@ -601,54 +614,22 @@ curl http://localhost:6969/api/qbittorrent/status
 
 ## Rollback Procedure
 
-If migration fails or causes issues:
+1. Stop the current Host and all workers. Keep the current configuration,
+   database, any remaining SQLite sidecars, and recovery journals together
+   in a separate directory.
+2. Restore the matching pre-upgrade configuration to the config path used by
+   the older release and `torrentarr.db` to its data directory, after moving
+   the current set aside. Those locations may differ: `TORRENTARR_CONFIG`
+   selects the config, and `TORRENTARR_OVERRIDES_DATA_PATH` overrides the
+   database directory. If restoring to new locations, point the deployment at
+   both before restarting. See [Restore from Backup](../troubleshooting/database.md#restore-from-backup)
+   for verification and which sidecars belong with the restored database.
+3. Start the compatible older release. For Docker, restore files on the
+   mounted configuration and data storage with the container stopped, then
+   pin the older image tag in Compose and start it.
 
-### Native Rollback
-
-```bash
-# Stop Torrentarr
-killall torrentarr
-
-# Restore config
-cp ~/config/config.toml.backup ~/config/config.toml
-
-# Restore database
-cp ~/config/torrentarr.db.backup ~/config/torrentarr.db
-
-# Downgrade Torrentarr — install the older release binary from GitHub, or pin a Docker image tag
-
-# Restart
-torrentarr
-```
-
-### Docker Rollback
-
-```bash
-# Stop container
-docker-compose down torrentarr
-
-# Restore config
-docker cp config.toml.backup torrentarr:/config/config.toml
-
-# Restore database (if needed)
-docker cp torrentarr.db.backup torrentarr:/config/torrentarr.db
-
-# Use older image
-docker pull feramance/torrentarr:4.5.0
-```
-
-**docker-compose.yml:**
-
-```yaml
-services:
-  torrentarr:
-    image: feramance/torrentarr:4.5.0  # Pin to old version
-```
-
-```bash
-# Start with old version
-docker-compose up -d torrentarr
-```
+Restoring local state does not undo actions already accepted by qBittorrent or
+an Arr service. Check remote state before re-enabling automation.
 
 ---
 
@@ -673,7 +654,6 @@ If you encounter issues during migration:
    ```
 
 4. **Ask for help:**
-   - [GitHub Discussions](https://github.com/Feramance/Torrentarr/discussions)
    - [GitHub Issues](https://github.com/Feramance/Torrentarr/issues)
    - Include:
      - Old version number

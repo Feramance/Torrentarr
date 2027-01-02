@@ -1,3 +1,4 @@
+import { findConfigIdentity } from "../../config/configIdentity";
 import { useEffect, useId, useState } from "react";
 import { getFailedTorrentDestinations } from "../../api/client";
 
@@ -44,6 +45,7 @@ export function FailedTorrentDestinations({
     return <p role="alert">Destination categories are unavailable.</p>;
   if (!clients) return <p role="status">Loading destination categories…</p>;
   if (!clients.length) return <p>No configured qBittorrent clients.</p>;
+  const ids = clients.map(({ client }) => client);
   return (
     <section
       className="field field--full-width"
@@ -53,7 +55,7 @@ export function FailedTorrentDestinations({
       <strong>Failed torrent destinations</strong>
       {clients.map(({ client, available, categories }) => {
         const index = value.findIndex(
-          (row) => row.Client.toLowerCase() === client.toLowerCase(),
+          (row) => findConfigIdentity(ids, row.Client) === client,
         );
         const selected = value[index]?.Category ?? "";
         return (

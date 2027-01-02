@@ -12,18 +12,26 @@ public class TorrentarrConfig
 {
     internal HashSet<string>? MonitoredPolicyCategoriesCache { get => Current.Categories; set => Current.Categories = value; }
     internal object MonitoredPolicyCategoriesCacheLock => Current.CacheLock;
-    private sealed record State(SettingsConfig Settings, Dictionary<string, QBitConfig> QBitInstances,
+    private sealed record State(SettingsConfig Settings,
         Dictionary<string, TorrentClientInstanceConfig> TorrentClients, WebUIConfig WebUI,
         Dictionary<string, ArrInstanceConfig> ArrInstances, List<ScopedTrackerConfig> Trackers, long Revision)
     {
         public HashSet<string>? Categories;
         public object CacheLock { get; } = new();
+        public CancellationTokenSource Superseded { get; } = new();
+        public Dictionary<string, ComponentState> Components { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     }
-    private State _state = new(new(), new(), new(), new(), new(), new(), 0);
-    private readonly AsyncLocal<State?> _operation = new();
-    private State Current => _operation.Value ?? Volatile.Read(ref _state);
+    private State _state = new(new(), new(), new(), new(), new(), 0);
+    private sealed record ComponentState(long Revision, CancellationTokenSource Invalidated);
+    private sealed record OperationState(State Snapshot, string? Component, ComponentState Version);
+    private readonly AsyncLocal<OperationState?> _operation = new();
+    private readonly object _operationGate = new();
+    private string? _publicationPath;
+
+    // Only the real publisher/worker transport binds a configuration to a shared snapshot.
+    public void BindPublicationPath(string path) => Volatile.Write(ref _publicationPath, Path.GetFullPath(path));
+    private State Current => _operation.Value?.Snapshot ?? Volatile.Read(ref _state);
     public SettingsConfig Settings { get => Current.Settings; set => _state = _state with { Settings = value }; }
-    public Dictionary<string, QBitConfig> QBitInstances { get => Current.QBitInstances; set => _state = _state with { QBitInstances = value }; }
     public Dictionary<string, TorrentClientInstanceConfig> TorrentClients { get => Current.TorrentClients; set => _state = _state with { TorrentClients = value }; }
     public WebUIConfig WebUI { get => Current.WebUI; set => _state = _state with { WebUI = value }; }
     public Dictionary<string, ArrInstanceConfig> ArrInstances { get => Current.ArrInstances; set => _state = _state with { ArrInstances = value }; }
@@ -33,22 +41,117 @@ public class TorrentarrConfig
     public long Revision => Current.Revision;
     [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore, TomlIgnore]
     public long LatestRevision => Volatile.Read(ref _state).Revision;
+    public CancellationToken GetConfigurationChangedToken() => _operation.Value?.Version.Invalidated.Token ?? Current.Superseded.Token;
+
+    public bool IsOperationCurrent()
+    {
+        var operation = _operation.Value;
+        return operation == null || (!operation.Version.Invalidated.IsCancellationRequested
+            && operation.Version.Revision == VersionFor(Volatile.Read(ref _state), operation.Component).Revision);
+    }
+
+    public long GetComponentRevision(string component) => VersionFor(Current, component).Revision;
+
+    public long GetLatestComponentRevision(string component) => VersionFor(Volatile.Read(ref _state), component).Revision;
+
+    private static ComponentState VersionFor(State state, string? component) =>
+        component != null && state.Components.TryGetValue(component, out var version)
+            ? version : new(state.Revision, state.Superseded);
+
     [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore, TomlIgnore]
     public WebUIConfig LatestWebUI => Volatile.Read(ref _state).WebUI;
 
-    public void Apply(TorrentarrConfig source, long revision)
+    public IReadOnlyDictionary<string, ArrInstanceConfig> GetLatestArrInstances() => Volatile.Read(ref _state).ArrInstances;
+    public SettingsConfig GetLatestSettings() => Volatile.Read(ref _state).Settings;
+
+    public bool IsSettingsCurrent(SettingsConfig settings) => ReferenceEquals(Volatile.Read(ref _state).Settings, settings);
+
+    public bool GetLatestFileLogging() => Volatile.Read(ref _state).Settings.Logging;
+
+    public string GetLatestConsoleLevel() => Volatile.Read(ref _state).Settings.ConsoleLevel;
+
+    public TorrentClientInstanceConfig? GetLatestTorrentClient(string name)
     {
-        Interlocked.Exchange(ref _state, new(source.Settings, source.QBitInstances, source.TorrentClients,
-            source.WebUI, source.ArrInstances, source.Trackers, revision));
-        TorrentPolicyHelper.InvalidateMonitoredPolicyCategoriesCache(this);
+        var state = Volatile.Read(ref _state);
+        foreach (var (id, client) in state.TorrentClients)
+            if (string.Equals(id, name, StringComparison.OrdinalIgnoreCase)) return client;
+        return null;
     }
 
-    public IDisposable BeginOperation()
+    // Shared automation does not depend on per-Arr search pacing or presentation settings.
+    public IDisposable BeginAutomationOperation() => BeginOperation(string.Empty);
+
+    public void Apply(TorrentarrConfig source, long revision,
+        IReadOnlyDictionary<string, ConfigurationComponentRevision>? components = null)
     {
-        var previous = _operation.Value;
-        _operation.Value = Current;
-        return new Operation(() => _operation.Value = previous);
+        lock (_operationGate)
+        {
+            var previous = Volatile.Read(ref _state);
+            var next = new State(source.Settings, source.TorrentClients,
+                source.WebUI, source.ArrInstances, source.Trackers, revision);
+            if (components != null)
+                foreach (var (name, version) in components)
+                    next.Components[name] = previous.Components.TryGetValue(name, out var old) && old.Revision == version.Revision
+                        ? old : new(version.Revision, new CancellationTokenSource());
+
+            Interlocked.Exchange(ref _state, next);
+            _ = previous.Superseded.CancelAsync();
+            foreach (var (name, old) in previous.Components)
+                if (!next.Components.TryGetValue(name, out var current) || !ReferenceEquals(old, current))
+                    _ = old.Invalidated.CancelAsync();
+        }
     }
+
+    public IDisposable BeginOperation() => BeginOperation(null);
+
+    public IDisposable BeginOperation(string? component)
+    {
+        // Nested operations keep the caller's snapshot and admission scope.
+        if (_operation.Value != null) return new Operation(() => { });
+        var snapshot = Volatile.Read(ref _state);
+        var version = VersionFor(snapshot, component);
+        if (component != null && !snapshot.Components.ContainsKey(component)) component = null;
+        _operation.Value = new(snapshot, component, version);
+        var path = Volatile.Read(ref _publicationPath);
+        var admission = path == null ? null : ConfigMutationGuard.BeginActionScope(path, snapshot.Revision,
+            component, version.Revision, version.Invalidated.Token);
+        return new Operation(() =>
+        {
+            admission?.Dispose();
+            _operation.Value = null;
+        });
+    }
+    // A cycle belongs to the current operation snapshot. Only the admission
+    // token is invalidated on reload; an already-dispatched request keeps its deadline.
+    public ConfigurationCycle BeginCycle(CancellationToken stoppingToken, TimeSpan? timeout = null) =>
+        new(stoppingToken, GetConfigurationChangedToken(), timeout);
+
+    public sealed class ConfigurationCycle : IDisposable
+    {
+        private readonly CancellationTokenSource _processing;
+        private readonly IDisposable _dispatch;
+        public CancellationTokenSource Lifetime { get; }
+        public CancellationToken ConfigurationChanged { get; }
+        public CancellationToken Token => _processing.Token;
+        public bool IsCancellationRequested => _processing.IsCancellationRequested;
+
+        internal ConfigurationCycle(CancellationToken stoppingToken, CancellationToken configurationChanged, TimeSpan? timeout)
+        {
+            ConfigurationChanged = configurationChanged;
+            Lifetime = CancellationTokenSource.CreateLinkedTokenSource(ConfigMutationGuard.DispatchedActionToken(stoppingToken));
+            if (timeout.HasValue) Lifetime.CancelAfter(timeout.Value);
+            _processing = CancellationTokenSource.CreateLinkedTokenSource(Lifetime.Token, configurationChanged, stoppingToken);
+            _dispatch = ConfigMutationGuard.PreserveDispatchedActions(_processing.Token, Lifetime.Token, timeout);
+        }
+
+        public void Dispose()
+        {
+            _dispatch.Dispose();
+            _processing.Dispose();
+            Lifetime.Dispose();
+        }
+    }
+
     private sealed class Operation(Action release) : IDisposable
     {
         public void Dispose() => release();
@@ -75,6 +178,7 @@ public class SettingsConfig
     public string RecheckCategory { get; set; } = "recheck";
     public bool Tagless { get; set; } = false;
     public int IgnoreTorrentsYoungerThan { get; set; } = 180;
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public List<string> PingURLS { get; set; } = new() { "one.one.one.one", "dns.google.com" };
     public bool FFprobeAutoUpdate { get; set; } = true;
     public bool AutoUpdateEnabled { get; set; } = false;
@@ -112,7 +216,6 @@ public class TrackerRule
 public class TorrentClientInstanceConfig
 {
     public string Type { get; set; } = "qbittorrent";
-    public bool LegacySection { get; set; }
     public bool Disabled { get; set; }
     public string Host { get; set; } = "CHANGE_ME";
     public int Port { get; set; } = 8080;
@@ -123,6 +226,7 @@ public class TorrentClientInstanceConfig
     /// <summary>When true, do not verify TLS certificates for this qBittorrent WebUI (self-signed certs).</summary>
     public bool SkipTLSVerify { get; set; }
     public bool TrackerRecoveryEnabled { get; set; } = true;
+    public bool AutoResume { get; set; } = true;
     [Newtonsoft.Json.JsonConverter(typeof(TorrentScanIntervalJsonConverter))]
     public int TorrentScanIntervalSeconds { get; set; } = 30;
     public List<FreeSpaceMonitorConfig> FreeSpace { get; set; } = new();
@@ -134,6 +238,13 @@ public class TorrentClientInstanceConfig
     public CategorySeedingConfig CategorySeeding { get; set; } = new();
     public MigrationNoticeDocument Migration { get; set; } = new();
     public MaintenanceConfig Maintenance { get; set; } = new();
+
+    internal TorrentClientInstanceConfig WithMaintenance(MaintenanceConfig maintenance)
+    {
+        var copy = (TorrentClientInstanceConfig)MemberwiseClone();
+        copy.Maintenance = maintenance;
+        return copy;
+    }
 }
 
 public class FreeSpaceMonitorConfig
@@ -141,11 +252,6 @@ public class FreeSpaceMonitorConfig
     public string Path { get; set; } = "";
     public bool Enabled { get; set; }
     public string Limit { get; set; } = "10G";
-}
-
-public class QBitConfig : TorrentClientInstanceConfig
-{
-    public QBitConfig() => LegacySection = true;
 }
 
 public class MigrationNoticeDocument
@@ -156,26 +262,26 @@ public class MigrationNoticeDocument
     public bool EnvironmentDownloadPathFailed { get; set; }
 }
 
-public class StorageConfig
-{
-    public bool AutomaticCleanup { get; set; }
-    public List<PathMappingConfig> PathMappings { get; set; } = [];
-    public OrphanMaintenanceConfig Orphans { get; set; } = new();
-    public RecycleBinConfig RecycleBin { get; set; } = new();
-}
-
-public class RecoveryConfig : ErrorRecoveryConfig
-{
-    public RecoveryConfig() => Enabled = true;
-    public int MinimumTorrentAgeMinutes { get; set; } = 10;
-    public List<string> IncludedCategories { get; set; } = [];
-    public List<string> ExcludedCategories { get; set; } = [];
-    public List<string> ExcludedTags { get; set; } = [];
-}
-
 public class MaintenanceConfig
 {
     public Dictionary<string, MaintenanceOperationPolicy> Operations { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    internal bool HasLegacyEnablement => Orphans.Enabled || Hardlinks.Enabled || Unregistered.Enabled
+        || Repair.Enabled || AutomaticManagement.Enabled || ErrorRecovery.Enabled;
+
+    internal MaintenanceConfig WithOperations(Dictionary<string, MaintenanceOperationPolicy> operations)
+    {
+        var copy = (MaintenanceConfig)MemberwiseClone();
+        copy.Operations = operations;
+        copy.Orphans = Orphans.WithoutLegacyEnablement();
+        copy.Hardlinks = Hardlinks.WithoutLegacyEnablement();
+        copy.Unregistered = Unregistered.WithoutLegacyEnablement();
+        copy.Repair = Repair.WithoutLegacyEnablement();
+        copy.AutomaticManagement = AutomaticManagement.WithoutLegacyEnablement();
+        copy.ErrorRecovery = ErrorRecovery.WithoutLegacyEnablement();
+        return copy;
+    }
+
     public ErrorRecoveryConfig ErrorRecovery { get; set; } = new();
     public bool Enabled { get; set; }
     [TomlIgnore]
@@ -224,16 +330,30 @@ public class OrphanMaintenanceConfig
 {
     public List<string> ScanRoots { get; set; } = new();
     public int MaxInspectedFilesPerRun { get; set; } = 10000;
+    [TomlIgnore(Condition = Tomlyn.TomlIgnoreCondition.WhenWriting)]
+    [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool Enabled { get; set; }
     public int MinimumAgeMinutes { get; set; } = 1440;
     public int MaxFilesPerRun { get; set; } = 10;
     public List<string> ExcludePatterns { get; set; } = new();
+
+    internal OrphanMaintenanceConfig WithoutLegacyEnablement()
+    {
+        if (!Enabled) return this;
+        var copy = (OrphanMaintenanceConfig)MemberwiseClone();
+        copy.Enabled = false;
+        return copy;
+    }
 }
 
 public class HardlinkMaintenanceConfig
 {
     public bool RemoveClearedTag { get; set; }
     public int MaxInspectedTorrentsPerRun { get; set; } = 1000;
+    [TomlIgnore(Condition = Tomlyn.TomlIgnoreCondition.WhenWriting)]
+    [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool Enabled { get; set; }
     public string Tag { get; set; } = "noHL";
     public bool CountLinksInsideRoot { get; set; }
@@ -242,37 +362,79 @@ public class HardlinkMaintenanceConfig
     public int MaxInspectedEntriesPerRun { get; set; } = 10000;
     public List<string> Categories { get; set; } = new();
     public List<string> ExcludedTags { get; set; } = new();
+
+    internal HardlinkMaintenanceConfig WithoutLegacyEnablement()
+    {
+        if (!Enabled) return this;
+        var copy = (HardlinkMaintenanceConfig)MemberwiseClone();
+        copy.Enabled = false;
+        return copy;
+    }
 }
 
 public class UnregisteredMaintenanceConfig
 {
+    [TomlIgnore(Condition = Tomlyn.TomlIgnoreCondition.WhenWriting)]
+    [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool Enabled { get; set; }
     public int GraceMinutes { get; set; } = 10;
     public int MaxPerTrackerPerRun { get; set; } = 10;
     public bool CompletedOnly { get; set; }
     public bool ParkIncomplete { get; set; }
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public List<string> Messages { get; set; } = new()
     {
         "unregistered torrent", "torrent not registered", "torrent not found", "torrent not authorized",
         "torrent has been deleted", "torrent does not exist", "info hash is not authorized", "torrent is not authorized"
     };
+
+    internal UnregisteredMaintenanceConfig WithoutLegacyEnablement()
+    {
+        if (!Enabled) return this;
+        var copy = (UnregisteredMaintenanceConfig)MemberwiseClone();
+        copy.Enabled = false;
+        return copy;
+    }
 }
 
 public class RepairMaintenanceConfig
 {
     public bool ResumeCompleted { get; set; } = true;
     public bool RecheckIncomplete { get; set; } = true;
+    [TomlIgnore(Condition = Tomlyn.TomlIgnoreCondition.WhenWriting)]
+    [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool Enabled { get; set; }
     public int MaxPerRun { get; set; } = 10;
+
+    internal RepairMaintenanceConfig WithoutLegacyEnablement()
+    {
+        if (!Enabled) return this;
+        var copy = (RepairMaintenanceConfig)MemberwiseClone();
+        copy.Enabled = false;
+        return copy;
+    }
 }
 
 public class AutomaticManagementConfig
 {
     public bool RemoveClearedTrackerErrorTag { get; set; }
+    [TomlIgnore(Condition = Tomlyn.TomlIgnoreCondition.WhenWriting)]
+    [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool Enabled { get; set; }
     public List<string> IgnoredTags { get; set; } = new();
     public string PrivateTag { get; set; } = "";
     public string TrackerErrorTag { get; set; } = "issue";
+
+    internal AutomaticManagementConfig WithoutLegacyEnablement()
+    {
+        if (!Enabled) return this;
+        var copy = (AutomaticManagementConfig)MemberwiseClone();
+        copy.Enabled = false;
+        return copy;
+    }
 }
 
 public class CategoryMappingConfig
@@ -331,6 +493,7 @@ public class TrackerConfig
     public string? Name { get; set; }
     [TomlPropertyName("URI")]
     public string Uri { get; set; } = "";
+    public List<string> Aliases { get; set; } = [];
     public int Priority { get; set; }
     public bool SortTorrents { get; set; }
     public double? MaxUploadRatio { get; set; }
@@ -355,7 +518,7 @@ public class WebUIConfig
     public string UrlBase { get; set; } = "";
     public bool LocalAuthEnabled { get; set; }
     /// <summary>
-    /// When AuthDisabled and Host is 0.0.0.0/::, must be true to acknowledge public exposure.
+    /// When AuthDisabled and Host is non-loopback, must be true to acknowledge unauthenticated exposure.
     /// Null means the key was omitted (legacy warn-only).
     /// </summary>
     public bool? AllowInsecureExposure { get; set; }
@@ -418,8 +581,11 @@ public class TorrentConfig
     public bool RequireImportConfirmationBeforeRemoval { get; set; }
     public List<string> SharedFileFilters { get; set; } = [];
     public bool CaseSensitiveMatches { get; set; }
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public List<string> FolderExclusionRegex { get; set; } = new() { @"\bextras?\b", @"\bfeaturettes?\b", @"\bsamples?\b", @"\bscreens?\b" };
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public List<string> FileNameExclusionRegex { get; set; } = new() { @"\bsample\b", @"brarbg.com\b", @"\btrailer\b" };
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public List<string> FileExtensionAllowlist { get; set; } = new() { ".mp4", ".mkv", ".sub", ".ass", ".srt", ".!qB", ".parts" };
     public bool AutoDelete { get; set; }
     public int IgnoreTorrentsYoungerThan { get; set; } = 180;

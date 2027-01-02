@@ -2,6 +2,9 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Logging;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Services;
@@ -13,6 +16,26 @@ internal static class SqliteWriteRetry
     private static readonly TimeSpan Budget = TimeSpan.FromSeconds(6);
     private static readonly TimeSpan FailureWindow = TimeSpan.FromMinutes(15);
     private static readonly ConditionalWeakTable<IOperationalIssueReporter, Dictionary<(string, string, string), Contention>> Incidents = new();
+
+    // A caller that classifies expected SQLite contention at its own boundary can
+    // use the provider directly instead of generating an EF error for each attempt.
+    // Preserve the caller's connection, transaction and configured command deadline.
+    internal static int ExecuteProviderCommand(TorrentarrDbContext db, string sql, params (string Name, object Value)[] parameters)
+    {
+        var connection = (SqliteConnection)db.Database.GetDbConnection();
+        var opened = connection.State != System.Data.ConnectionState.Open;
+        if (opened) db.Database.OpenConnection();
+        try
+        {
+            using var command = connection.CreateCommand();
+            command.Transaction = (SqliteTransaction?)db.Database.CurrentTransaction?.GetDbTransaction();
+            command.CommandTimeout = db.Database.GetCommandTimeout() ?? connection.DefaultTimeout;
+            command.CommandText = sql;
+            foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
+            return command.ExecuteNonQuery();
+        }
+        finally { if (opened) db.Database.CloseConnection(); }
+    }
 
     internal static async Task<T> RunAsync<T>(TorrentarrDbContext db, string operation, Func<CancellationToken, Task<T>> write,
         CancellationToken ct, ILogger? logger = null, IOperationalIssueReporter? issues = null, string instance = "", string client = "",
@@ -40,6 +63,7 @@ internal static class SqliteWriteRetry
                 T result;
                 try
                 {
+                    using var recovery = SqliteFailureLogging.EnterRecovery(operation);
                     result = await write(deadline.Token);
                 }
                 catch (Exception ex) when (FindSqlite(ex) is { SqliteErrorCode: 5 or 6 } failure)
@@ -61,10 +85,14 @@ internal static class SqliteWriteRetry
                         operation, instance, client, Environment.ProcessId, failure.SqliteErrorCode, failure.SqliteExtendedErrorCode);
                     throw;
                 }
-                logger?.LogDebug("SQLite write finished: operation={Operation}, instance={Instance}, client={Client}, pid={ProcessId}, attempts={Attempts}, elapsedMs={ElapsedMs:F0}",
-                    operation, instance, client, Environment.ProcessId, attempts, started.Elapsed.TotalMilliseconds);
-                if (completedWrite?.Invoke(result) != false)
-                    await ReportAsync(issues, operation, instance, client, null, ct);
+                var completed = completedWrite?.Invoke(result) != false;
+                if (busy != null && completed)
+                    logger?.LogInformation("SQLite write recovered after contention: operation={Operation}, instance={Instance}, client={Client}, pid={ProcessId}, attempts={Attempts}, sqlite={Code}/{ExtendedCode}, elapsedMs={ElapsedMs:F0}",
+                        operation, instance, client, Environment.ProcessId, attempts, busy.SqliteErrorCode, busy.SqliteExtendedErrorCode, started.Elapsed.TotalMilliseconds);
+                else
+                    logger?.LogDebug("SQLite write finished: operation={Operation}, instance={Instance}, client={Client}, pid={ProcessId}, attempts={Attempts}, elapsedMs={ElapsedMs:F0}",
+                        operation, instance, client, Environment.ProcessId, attempts, started.Elapsed.TotalMilliseconds);
+                if (completed) await ReportAsync(issues, operation, instance, client, null, ct);
                 return result;
             }
         }
@@ -76,7 +104,9 @@ internal static class SqliteWriteRetry
 
         ct.ThrowIfCancellationRequested();
         var exhausted = new SqliteWriteBusyException(operation, busy!);
-        logger?.LogWarning("SQLite write deferred: operation={Operation}, instance={Instance}, client={Client}, pid={ProcessId}, attempts={Attempts}, sqlite={Code}/{ExtendedCode}, elapsedMs={ElapsedMs:F0}",
+        var warningLogger = logger == null || ReferenceEquals(logger, NullLogger.Instance)
+            ? db.GetService<ILoggerFactory>().CreateLogger(typeof(SqliteWriteRetry).FullName!) : logger;
+        warningLogger.LogWarning("SQLite write deferred: operation={Operation}, instance={Instance}, client={Client}, pid={ProcessId}, attempts={Attempts}, sqlite={Code}/{ExtendedCode}, elapsedMs={ElapsedMs:F0}",
             operation, instance, client, Environment.ProcessId, attempts, busy!.SqliteErrorCode, busy.SqliteExtendedErrorCode, started.Elapsed.TotalMilliseconds);
         await ReportAsync(issues, operation, instance, client, exhausted, ct);
         throw exhausted;

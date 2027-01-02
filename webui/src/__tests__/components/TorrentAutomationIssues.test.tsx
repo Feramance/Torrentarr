@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
+import type { TorrentAutomationStatus } from "../../api/types";
 import { TorrentAutomationIssues } from "../../components/TorrentAutomationIssues";
 import { getTorrentAutomationStatus } from "../../api/client";
 
@@ -7,6 +8,167 @@ vi.mock("../../api/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../api/client")>()),
   getTorrentAutomationStatus: vi.fn(),
 }));
+
+const recoveredStatus: TorrentAutomationStatus = {
+  protectionIssues: [],
+  protection: [],
+  recovery: [],
+  inspections: [],
+};
+const oldIssueStatus: TorrentAutomationStatus = {
+  ...recoveredStatus,
+  protectionIssues: [
+    {
+      clientInstanceId: "client",
+      code: "automation.client-network",
+      subject: "client",
+      title: "Old tracker failure",
+      affectedTorrents: 1,
+    },
+  ],
+};
+
+it("separates a client named aggregate from all-client issue scope", async () => {
+  vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
+    ...recoveredStatus,
+    protectionIssues: [
+      {
+        ...oldIssueStatus.protectionIssues![0]!,
+        clientInstanceId: "aggregate",
+        subject: "aggregate",
+        title: "Selected client problem",
+      },
+      {
+        ...oldIssueStatus.protectionIssues![0]!,
+        clientInstanceId: "all",
+        subject: "all",
+        title: "Different client problem",
+      },
+    ],
+  });
+  const view = render(<TorrentAutomationIssues clientId="aggregate" />);
+  expect(
+    await screen.findByText("Torrent automation · 1 issue"),
+  ).toBeInTheDocument();
+  expect(screen.getByText("Selected client problem")).toBeInTheDocument();
+  expect(
+    screen.queryByText("Different client problem"),
+  ).not.toBeInTheDocument();
+  view.rerender(<TorrentAutomationIssues />);
+  expect(
+    await screen.findByText("Torrent automation · 2 issues"),
+  ).toBeInTheDocument();
+  expect(screen.getByText("Different client problem")).toBeInTheDocument();
+});
+
+it.each(["success", "error"])(
+  "ignores stale %s after a newer poll confirms recovery",
+  async (oldOutcome) => {
+    vi.useFakeTimers();
+    const mock = vi.mocked(getTorrentAutomationStatus).mockReset();
+    let complete!: (status: TorrentAutomationStatus) => void;
+    let fail!: (error: Error) => void;
+    mock
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            complete = resolve;
+            fail = reject;
+          }),
+      )
+      .mockResolvedValue(recoveredStatus);
+    const view = render(<TorrentAutomationIssues clientId="client" />);
+    try {
+      await act(() => vi.advanceTimersByTimeAsync(15_000));
+      expect(
+        screen.getByText(/^Torrent automation · 0 issues$/),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText("No reported recovery or protection issues."),
+      ).toBeInTheDocument();
+      await act(async () => {
+        if (oldOutcome === "success") complete(oldIssueStatus);
+        else fail(new Error("Old poll failed"));
+      });
+      expect(
+        screen.getByText(/^Torrent automation · 0 issues$/),
+      ).toBeInTheDocument();
+      expect(screen.queryByText("Old tracker failure")).not.toBeInTheDocument();
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+      const [oldSignal] = mock.mock.calls[0]!;
+      const [currentSignal] = mock.mock.calls[1]!;
+      expect(oldSignal?.aborted).toBe(true);
+      expect(currentSignal?.aborted).toBe(false);
+      view.unmount();
+      expect(currentSignal?.aborted).toBe(true);
+    } finally {
+      view.unmount();
+      vi.useRealTimers();
+      mock.mockReset();
+    }
+  },
+);
+
+it("retains the current failure instead of displaying a stale success", async () => {
+  vi.useFakeTimers();
+  const mock = vi.mocked(getTorrentAutomationStatus).mockReset();
+  let complete!: (status: TorrentAutomationStatus) => void;
+  mock
+    .mockImplementationOnce(
+      () => new Promise((resolve) => (complete = resolve)),
+    )
+    .mockRejectedValue(new Error("Current poll failed"));
+  const view = render(<TorrentAutomationIssues clientId="client" />);
+  try {
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Torrent automation status is unavailable",
+    );
+    await act(async () => complete(oldIssueStatus));
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Torrent automation status is unavailable",
+    );
+    expect(screen.queryByText("Old tracker failure")).not.toBeInTheDocument();
+  } finally {
+    view.unmount();
+    vi.useRealTimers();
+    mock.mockReset();
+  }
+});
+
+it("cancels hanging polls and stops polling after unmount", async () => {
+  vi.useFakeTimers();
+  const mock = vi.mocked(getTorrentAutomationStatus).mockReset();
+  mock.mockImplementation(
+    (signal) =>
+      new Promise((_, reject) => {
+        signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("Aborted", "AbortError")),
+          { once: true },
+        );
+      }),
+  );
+  const view = render(<TorrentAutomationIssues clientId="client" />);
+  try {
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(mock).toHaveBeenCalledTimes(3);
+    expect(mock.mock.calls.map(([signal]) => signal?.aborted)).toEqual([
+      true,
+      true,
+      false,
+    ]);
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    view.unmount();
+    expect(mock.mock.calls[2]![0]?.aborted).toBe(true);
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(mock).toHaveBeenCalledTimes(3);
+  } finally {
+    view.unmount();
+    vi.useRealTimers();
+    mock.mockReset();
+  }
+});
 
 it("counts a shared client outage once across sixteen affected torrents", async () => {
   vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
@@ -45,6 +207,17 @@ it("counts a shared client outage once across sixteen affected torrents", async 
   expect(screen.getAllByText(/Next tracker retry:/)).toHaveLength(16);
   expect(screen.getByText(/Torrent automation/)).toHaveTextContent(
     /^Torrent automation · 1 issue$/,
+  );
+  const issue = screen.getByText(
+    "Torrent client cannot reach multiple trackers",
+  );
+  expect(issue.parentElement).toHaveTextContent("16 affected torrents");
+  const observations = screen
+    .getByText(/Torrent observations \(including issue details\)/)
+    .closest("details");
+  expect(observations).not.toHaveAttribute("open");
+  expect(screen.getByText("Affected torrent 0").closest("details")).toBe(
+    observations,
   );
 });
 
@@ -130,31 +303,45 @@ it("opens the selected client's registration group and shows protected rejection
   expect(screen.queryByText("Storage pause")).not.toBeInTheDocument();
 });
 
-it("counts an emergency storage pause that interrupts HnR obligations", async () => {
-  vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
-    protection: [
-      {
-        clientInstanceId: "client",
-        torrentHash: "abc",
-        torrentName: "Protected torrent",
-        tracker: "tracker.example",
-        state: "protected",
-        deadlineRisk: "none",
-        storagePauseRisk: true,
-        reason: "Emergency storage pause interrupts tracker obligations.",
-        observedSeedSeconds: 0,
-        remainingSeedSeconds: 3600,
-        localEstimate: true,
-      },
-    ],
-    recovery: [],
-    inspections: [],
-  });
-  render(<TorrentAutomationIssues clientId="client" />);
-  await screen.findByText("Protected torrent");
-  expect(screen.getByText(/Torrent automation/)).toHaveTextContent("1 issue");
-  expect(screen.getByText(/Emergency storage pause/)).toBeInTheDocument();
-});
+it.each([
+  ["none", false, "0 issues"],
+  ["warning", false, "0 issues"],
+  ["critical", false, "0 issues"],
+  ["unachievable", false, "0 issues"],
+  ["unachievable", true, "1 issue"],
+] as const)(
+  "shows a managed storage pause with %s deadline risk and native limit=%s",
+  async (deadlineRisk, nativeStopLimitRisk, count) => {
+    vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
+      protection: [
+        {
+          clientInstanceId: "client",
+          torrentHash: "abc",
+          torrentName: "Protected torrent",
+          tracker: "tracker.example",
+          state: "protected",
+          deadlineRisk,
+          deadlineMissed: deadlineRisk === "unachievable",
+          storagePauseRisk: true,
+          nativeStopLimitRisk,
+          reason: "Paused by the free-space allocator.",
+          observedSeedSeconds: 0,
+          remainingSeedSeconds: 3600,
+          localEstimate: true,
+        },
+      ],
+      recovery: [],
+      inspections: [],
+    });
+    render(<TorrentAutomationIssues clientId="client" />);
+    const item = (await screen.findByText("Protected torrent")).parentElement;
+    expect(screen.getByText(/Torrent automation/)).toHaveTextContent(count);
+    expect(item).toHaveTextContent("Waiting for capacity");
+    if (deadlineRisk === "unachievable") {
+      expect(item).toHaveTextContent("The configured deadline has passed.");
+    }
+  },
+);
 
 it("shows handled tracker rejections without counting them as issues", async () => {
   vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
@@ -194,7 +381,7 @@ it.each(["none", "unknown-eta", "critical"])(
           torrentName: "Example",
           tracker: "tracker.example",
           state: "protected",
-          reason: "User/unknown pause ownership blocks automatic resume.",
+          reason: "User/unknown pause attribution blocks automatic resume.",
           deadlineRisk,
           nativeStopLimitRisk: false,
           observedSeedSeconds: 0,
@@ -281,4 +468,160 @@ it("counts a failed tracker once and displays its network error", async () => {
   await screen.findByText("a");
   expect(screen.getByText(/Torrent automation/)).toHaveTextContent("1 issue");
   expect(screen.getAllByText(/Host not found/)).toHaveLength(2);
+});
+
+it("keeps routine protection observations separate from actionable tracker issues", async () => {
+  vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
+    protectionIssues: [],
+    protection: [
+      {
+        clientInstanceId: "client",
+        torrentHash: "normal",
+        torrentName: "Normal protected seeder",
+        tracker: "tracker.example",
+        state: "protected",
+        seedingInProgress: true,
+        reason: "Mandatory observed seeding is in progress.",
+        deadlineRisk: "none",
+        observedSeedSeconds: 100,
+        remainingSeedSeconds: 200,
+        localEstimate: true,
+      },
+    ],
+    trackerIssues: [
+      {
+        clientInstanceId: "client",
+        torrentHash: "attention",
+        torrentName: "Actionable torrent",
+        reason: "Tracker rejection needs attention.",
+        requiresAttention: true,
+      },
+    ],
+    recovery: [],
+    inspections: [],
+  });
+  render(<TorrentAutomationIssues clientId="client" />);
+  const actionable = await screen.findByText("Actionable torrent");
+  expect(screen.getByText(/Torrent automation/)).toHaveTextContent("1 issue");
+  const normal = screen.getByText("Normal protected seeder");
+  const observations = normal.closest("details");
+  expect(observations).not.toHaveAttribute("open");
+  expect(actionable.closest("details")).not.toBe(observations);
+});
+
+it("counts only verified recovery and tracker issues for the selected client", async () => {
+  const active = {
+    clientInstanceId: "client",
+    torrentHash: "active",
+    torrentName: "Confirmed recovery",
+    operation: "ErrorRecovery" as const,
+    stage: "requested",
+    reason: "Awaiting completion",
+    attempts: 1,
+  };
+  vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
+    protection: [],
+    protectionIssues: [],
+    recovery: [
+      active,
+      {
+        ...active,
+        torrentHash: "old",
+        torrentName: "Unverified recovery",
+        requiresAttention: false,
+      },
+      { ...active, clientInstanceId: "other", torrentName: "Other recovery" },
+    ],
+    trackerIssues: [
+      {
+        clientInstanceId: "client",
+        torrentHash: "tracker",
+        torrentName: "Unverified tracker",
+        reason: "Awaiting verification",
+        requiresAttention: false,
+      },
+    ],
+    inspections: [],
+  });
+  render(<TorrentAutomationIssues clientId="client" />);
+  const observation = await screen.findByText("Unverified recovery");
+  expect(
+    screen.getByText(/^Torrent automation · 1 issue$/),
+  ).toBeInTheDocument();
+  expect(screen.getByText("Confirmed recovery").closest("details")).not.toBe(
+    observation.closest("details"),
+  );
+  expect(screen.getByText("Unverified tracker").closest("details")).toBe(
+    observation.closest("details"),
+  );
+  expect(screen.queryByText("Other recovery")).not.toBeInTheDocument();
+});
+
+it("groups separate recovery operations by exact client and torrent without inflating the issue count", async () => {
+  const active = {
+    clientInstanceId: "client",
+    torrentHash: "ABC",
+    torrentName: "Shared torrent",
+    operation: "ErrorRecovery" as const,
+    stage: "checking",
+    reason: "Awaiting verified error recovery",
+    attempts: 1,
+  };
+  vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
+    ...recoveredStatus,
+    recovery: [
+      active,
+      {
+        ...active,
+        torrentHash: "abc",
+        operation: "RepairPaused",
+        stage: "unconfirmed",
+        reason: "Paused repair timed out",
+      },
+      {
+        ...active,
+        torrentHash: "second",
+        torrentName: "Repair only",
+        operation: "RepairPaused",
+        stage: "requested",
+      },
+      {
+        ...active,
+        clientInstanceId: "other",
+        torrentName: "Same hash on other client",
+        operation: "RepairPaused",
+      },
+      {
+        ...active,
+        torrentHash: "old",
+        torrentName: "Unreadable paused repair",
+        operation: "RepairPaused",
+        stage: "evidence-unavailable",
+        requiresAttention: false,
+      },
+    ],
+  });
+  const view = render(<TorrentAutomationIssues clientId="client" />);
+  expect(
+    await screen.findByText("Torrent automation · 2 issues"),
+  ).toBeInTheDocument();
+  const item = screen.getByText("Shared torrent").parentElement!;
+  expect(item).toHaveTextContent(
+    "Error recovery · checking: Awaiting verified error recovery",
+  );
+  expect(item).toHaveTextContent(
+    "Repair paused torrent · unconfirmed: Paused repair timed out",
+  );
+  expect(screen.getAllByText("Shared torrent")).toHaveLength(1);
+  expect(
+    screen.getByText("Unreadable paused repair").parentElement,
+  ).toHaveTextContent("Repair paused torrent · evidence-unavailable");
+  expect(
+    screen.queryByText("Same hash on other client"),
+  ).not.toBeInTheDocument();
+  view.rerender(<TorrentAutomationIssues />);
+  expect(
+    await screen.findByText("Torrent automation · 3 issues"),
+  ).toBeInTheDocument();
+  expect(screen.getByText("Same hash on other client")).toBeInTheDocument();
 });

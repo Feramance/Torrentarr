@@ -27,7 +27,7 @@ public class ClientScanSchedulingTests
         using var db = Database();
         var seeding = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new DatabaseRestartCoordinator(), seedingService: seeding);
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), seedingService: seeding);
         var due = new HashSet<string> { "fast" };
         await processor.ProcessTorrentsAsync("movies", due);
         await seeding.UpdateSeedingTagsAsync("movies", due);
@@ -86,6 +86,35 @@ public class ClientScanSchedulingTests
             await cancellation.CancelAsync();
             await FluentActions.Awaiting(() => inspection).Should().ThrowAsync<OperationCanceledException>();
         }
+    }
+
+    [Fact]
+    public async Task ConfirmedMissingTrackerTargetDoesNotAbortProtectionSweepOrPersistStaleSubject()
+    {
+        var client = Client();
+        var gone = new TorrentInfo { Hash = "gone", AddedOn = 1, IsPrivate = false };
+        var healthy = new TorrentInfo { Hash = "healthy", AddedOn = 2, IsPrivate = false };
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([gone, healthy]);
+        client.Setup(c => c.GetTorrentTrackersAsync(gone.Hash, It.IsAny<CancellationToken>())).ThrowsAsync(new NativeTorrentAbsentException());
+        client.Setup(c => c.GetTorrentTrackersAsync(healthy.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("fast")).Returns(client.Object);
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-confirmed-absent-");
+        try
+        {
+            var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite($"Data Source={Path.Combine(root.FullName, "state.db")};Pooling=False").Options;
+            using var db = new TorrentarrDbContext(options);
+            db.Database.EnsureCreated();
+            using var provider = new ServiceCollection().AddScoped(_ => new TorrentarrDbContext(options)).AddSingleton(Mock.Of<ISeedingService>()).BuildServiceProvider();
+            using var service = new TorrentAutomationService(Configuration(), registry.Object,
+                provider.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+            await service.InspectProtectionAsync(default);
+            service.ObservedIdentity(db, "fast", gone.Hash).Should().BeNull();
+            service.ObservedIdentity(db, "fast", healthy.Hash).Should().NotBeNull();
+            service.GetStatus().Inspections.Single(x => x.ClientInstanceId == "fast").ConsecutiveFailures.Should().Be(0);
+            client.Verify(c => c.GetTorrentTrackersAsync(healthy.Hash, It.IsAny<CancellationToken>()), Times.Once());
+        }
+        finally { root.Delete(recursive: true); }
     }
 
     [Fact]
@@ -154,56 +183,66 @@ public class ClientScanSchedulingTests
         slow.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
     }
 
-    [Fact]
-    public async Task InProcessMetrics_RefreshOnlyDueClientsAndRetainOtherCounts()
-    {
-        var fast = Client(); var slow = Client();
-        fast.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Enumerable.Range(0, 4).Select(_ => new TorrentInfo()).ToList());
-        slow.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Enumerable.Range(0, 7).Select(_ => new TorrentInfo()).ToList());
-        var registry = new Mock<ITorrentClientRegistry>();
-        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["fast"] = fast.Object, ["slow"] = slow.Object });
-        var config = Configuration();
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var states = new ProcessStateManager();
-        states.Initialize("Radarr-torrent", new ArrProcessState { Name = "Radarr-torrent" });
-        using var manager = new ArrWorkerManager(NullLogger<ArrWorkerManager>.Instance,
-            provider.GetRequiredService<IServiceScopeFactory>(), config, states, Mock.Of<IConnectivityService>(), registry: registry.Object);
-        var arr = new ArrInstanceConfig { Category = "movies" };
-        await manager.UpdateTorrentCountsAsync("Radarr", arr, new HashSet<string> { "fast", "slow" }, default);
-        states.GetState("Radarr-torrent")!.CategoryCount.Should().Be(11);
-        fast.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Enumerable.Range(0, 2).Select(_ => new TorrentInfo()).ToList());
-        await manager.UpdateTorrentCountsAsync("Radarr", arr, new HashSet<string> { "fast" }, default);
-        states.GetState("Radarr-torrent")!.CategoryCount.Should().Be(9);
-        slow.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
-    }
-
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task CategoryLoops_ProcessOnlyDueClientsAndStopCleanly(bool qbitOnly, bool failFirst)
+    [InlineData("normal")]
+    [InlineData("unavailable")]
+    [InlineData("mixed")]
+    [InlineData("retired")]
+    [InlineData("busy")]
+    [InlineData("restart-warning")]
+    public async Task QBitOnlyCategoryLoop_ProcessesOnlyDueClientsAndStopsCleanly(string scenario)
     {
         var clock = new ScanClock();
         var config = Configuration();
+        if (scenario != "normal")
+        {
+            config.TorrentClients["fast"].TorrentScanIntervalSeconds = 30;
+            config.TorrentClients["slow"].TorrentScanIntervalSeconds = 600;
+        }
+        if (scenario == "mixed") config.TorrentClients["missing"] = new() { Host = "fixture", ManagedCategories = ["movies"], TorrentScanIntervalSeconds = 600 };
         var seen = new List<HashSet<string>>();
-        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var partial = new List<(DateTimeOffset At, HashSet<string> Ids)>();
+        var full = new List<HashSet<string>>();
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var verified = false;
         var processor = new Mock<ITorrentProcessor>();
+        if (scenario == "restart-warning")
+            processor.Setup(p => p.HasUnresolvedProcessingFailureAsync("movies", It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var slow = new HashSet<string> { "slow" };
         processor.Setup(p => p.ProcessTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
             .Returns((string _, IReadOnlySet<string>? ids, CancellationToken ct) =>
             {
                 seen.Add(ids!.ToHashSet());
-                if (failFirst && seen.Count == 1) throw new TorrentProcessingUnavailableException("client offline");
+                if (scenario == "mixed")
+                    throw new TorrentProcessingUnavailableException("client offline", new HashSet<string> { "fast" }, new HashSet<string> { "missing" });
+                if (scenario == "unavailable") throw new TorrentProcessingUnavailableException("client offline", unavailableClientIds: slow);
+                if (scenario == "retired") throw new TorrentProcessingDeferredException(slow);
+                if (scenario == "busy") throw new TorrentProcessingDeferredException(slow, new HashSet<string>());
                 if (clock.Now >= DateTimeOffset.UnixEpoch.AddSeconds(120)) stop.Cancel();
+                return Task.CompletedTask;
+            });
+        processor.Setup(p => p.ProcessDeferredTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
+            .Returns((string _, IReadOnlySet<string> ids, CancellationToken ct) =>
+            {
+                partial.Add((clock.Now, ids.ToHashSet()));
+                if (scenario == "unavailable" && clock.Now < DateTimeOffset.UnixEpoch.AddSeconds(35))
+                    throw new TorrentProcessingUnavailableException("still offline", unavailableClientIds: slow);
+                return Task.CompletedTask;
+            });
+        processor.Setup(p => p.ProcessRecoveryTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
+            .Returns((string _, IReadOnlySet<string> ids, CancellationToken ct) =>
+            {
+                full.Add(ids.ToHashSet());
+                if (scenario == "restart-warning" && full.Count == 1)
+                    throw new TorrentProcessingUnavailableException("still offline", unavailableClientIds: slow);
+                verified = true;
                 return Task.CompletedTask;
             });
         var reloader = new Mock<IConfigReloader>();
         reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
             .Returns((long _, TimeSpan delay, CancellationToken ct) =>
             {
+                if (verified) stop.Cancel();
                 ct.ThrowIfCancellationRequested();
                 clock.Now += delay;
                 return Task.CompletedTask;
@@ -213,42 +252,118 @@ public class ClientScanSchedulingTests
         var connectivity = new Mock<IConnectivityService>();
         connectivity.Setup(c => c.IsConnectedAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
         using var provider = new ServiceCollection().AddSingleton(processor.Object).AddSingleton(Mock.Of<ISeedingService>())
-            .AddSingleton<IImportPathTracker, ImportPathTracker>()
+
             .AddSingleton(new QBitCategoryEnsureService(NullLogger<QBitCategoryEnsureService>.Instance, config, registry.Object)).BuildServiceProvider();
         var scopes = provider.GetRequiredService<IServiceScopeFactory>();
         var states = new ProcessStateManager();
         var logger = new Mock<ILogger<QBitCategoryWorkerManager>>();
-        Task running;
+        using var manager = new QBitCategoryWorkerManager(logger.Object, config, scopes, states, connectivity.Object, reloader.Object)
+        { Clock = clock };
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
-        if (qbitOnly)
+        var running = (Task)typeof(QBitCategoryWorkerManager).GetMethod("RunCategoryLoopAsync", flags)!
+            .Invoke(manager, ["movies", "state", stop.Token])!;
+        try { await running; }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        if (scenario == "normal")
         {
-            using var manager = new QBitCategoryWorkerManager(logger.Object,
-                config, scopes, states, connectivity.Object, reloader.Object)
-            { Clock = clock };
-            running = (Task)typeof(QBitCategoryWorkerManager).GetMethod("RunCategoryLoopAsync", flags)!
-                .Invoke(manager, ["movies", "state", stop.Token])!;
-            try { await running; }
-            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            seen.Should().HaveCount(25);
+            seen.Count(ids => ids.Contains("slow")).Should().Be(2);
+            seen.Should().OnlyContain(ids => ids.Contains("fast"));
+            partial.Should().BeEmpty();
+            full.Should().BeEmpty();
+            return;
         }
-        else
+        verified.Should().BeTrue();
+        seen.Should().HaveCount(scenario == "restart-warning" ? 0 : 1);
+        var expected = scenario == "mixed" ? new[] { "fast", "slow", "missing" } : ["fast", "slow"];
+        if (seen.Count > 0) seen[0].Should().BeEquivalentTo(expected);
+        full.Should().HaveCount(scenario == "restart-warning" ? 2 : 1).And.OnlyContain(ids => ids.SetEquals(expected));
+        partial.Should().HaveCount(scenario == "unavailable" ? 7 : 1);
+        partial[0].At.Should().Be(DateTimeOffset.UnixEpoch.AddSeconds(5));
+        if (scenario == "mixed") partial[0].Ids.Should().BeEquivalentTo(["fast", "missing"]);
+        else partial[0].Ids.Should().Equal("slow");
+        if (scenario == "unavailable")
         {
-            using var manager = new ArrWorkerManager(NullLogger<ArrWorkerManager>.Instance, scopes, config, states,
-                connectivity.Object, reloader: reloader.Object, registry: registry.Object)
-            { Clock = clock };
-            var arr = new ArrInstanceConfig { Category = "movies", RssSyncTimer = 0, RefreshDownloadsTimer = 0 };
-            running = (Task)typeof(ArrWorkerManager).GetMethod("RunTorrentLoopAsync", flags)!
-                .Invoke(manager, ["Radarr", arr, "state", stop.Token])!;
-            await running;
+            partial.Single(p => p.At == DateTimeOffset.UnixEpoch.AddSeconds(30)).Ids.Should().BeEquivalentTo(["fast", "slow"]);
+            partial.Last().At.Should().Be(DateTimeOffset.UnixEpoch.AddSeconds(35));
+            partial.Last().Ids.Should().Equal("slow");
         }
-        seen.Should().HaveCount(25);
-        seen.Count(ids => ids.Contains("slow")).Should().Be(2);
-        seen.Should().OnlyContain(ids => ids.Contains("fast"));
-        if (failFirst && !qbitOnly)
-            seen[1].Should().Equal(new[] { "fast" }, "a client outage must not force a full rescan");
-        if (failFirst && qbitOnly)
-            logger.Invocations.Where(i => i.Method.Name == "Log")
-                .Should().Contain(i => (LogLevel)i.Arguments[0]! == LogLevel.Information)
-                .And.NotContain(i => (LogLevel)i.Arguments[0]! == LogLevel.Error);
+        logger.Invocations.Where(i => i.Method.Name == "Log").Should().NotContain(i => (LogLevel)i.Arguments[0]! == LogLevel.Error);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task QBitOnlyCategoryRecoveryWaitsForFullCadenceAndRetainsIssueUntilFullProof(bool missing)
+    {
+        var clock = new ScanClock();
+        var config = Configuration();
+        config.TorrentClients["fast"].TorrentScanIntervalSeconds = 30;
+        config.TorrentClients["slow"].TorrentScanIntervalSeconds = 600;
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var processor = new Mock<ITorrentProcessor>();
+        var seen = new List<(string Kind, DateTimeOffset At, HashSet<string> Ids)>();
+        bool recovered = false;
+        processor.Setup(p => p.ProcessTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
+            .Returns((string _, IReadOnlySet<string>? ids, CancellationToken _) =>
+            {
+                seen.Add(("normal", clock.Now, ids!.ToHashSet()));
+                throw new IOException("Synthetic genuine failure");
+            });
+        processor.Setup(p => p.ProcessDeferredTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
+            .Returns((string _, IReadOnlySet<string> ids, CancellationToken _) =>
+            {
+                seen.Add(("partial", clock.Now, ids.ToHashSet()));
+                return Task.CompletedTask;
+            });
+        processor.Setup(p => p.ProcessRecoveryTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
+            .Returns((string _, IReadOnlySet<string> ids, CancellationToken _) =>
+            {
+                seen.Add(("full", clock.Now, ids.ToHashSet()));
+                if (missing && seen.Count(s => s.Kind == "full") == 1)
+                    throw new TorrentProcessingUnavailableException("Slow client unavailable", unavailableClientIds: new HashSet<string> { "slow" });
+                recovered = true;
+                return Task.CompletedTask;
+            });
+        var reloader = new Mock<IConfigReloader>();
+        reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Returns((long _, TimeSpan delay, CancellationToken ct) =>
+            {
+                if (recovered) stop.Cancel();
+                ct.ThrowIfCancellationRequested();
+                clock.Now += delay;
+                return Task.CompletedTask;
+            });
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient>());
+        var connectivity = new Mock<IConnectivityService>();
+        connectivity.Setup(c => c.IsConnectedAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        using var provider = new ServiceCollection().AddSingleton(processor.Object).AddSingleton(Mock.Of<ISeedingService>())
+
+            .AddSingleton(new QBitCategoryEnsureService(NullLogger<QBitCategoryEnsureService>.Instance, config, registry.Object)).BuildServiceProvider();
+        using var manager = new QBitCategoryWorkerManager(NullLogger<QBitCategoryWorkerManager>.Instance, config,
+            provider.GetRequiredService<IServiceScopeFactory>(), new ProcessStateManager(), connectivity.Object, reloader.Object)
+        { Clock = clock };
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var running = (Task)typeof(QBitCategoryWorkerManager).GetMethod("RunCategoryLoopAsync", flags)!
+            .Invoke(manager, ["movies", "state", stop.Token])!;
+        try { await running; }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        recovered.Should().BeTrue();
+        seen.Where(s => s.Kind == "normal").Should().ContainSingle();
+        seen.Where(s => s.Kind == "partial" && s.At < DateTimeOffset.UnixEpoch.AddSeconds(600))
+            .Should().HaveCount(19).And.OnlyContain(s => s.Ids.Count == 1 && s.Ids.Contains("fast"));
+        var full = seen.Where(s => s.Kind == "full").ToList();
+        full.Should().HaveCount(missing ? 2 : 1);
+        full[0].At.Should().Be(DateTimeOffset.UnixEpoch.AddSeconds(600));
+        foreach (var scan in full) scan.Ids.Should().BeEquivalentTo(["fast", "slow"]);
+        if (missing)
+        {
+            var partial = seen.Single(s => s.Kind == "partial" && s.At >= DateTimeOffset.UnixEpoch.AddSeconds(600));
+            partial.At.Should().Be(DateTimeOffset.UnixEpoch.AddSeconds(605));
+            partial.Ids.Should().Equal("slow");
+            full[1].At.Should().Be(partial.At);
+        }
     }
 
     private static Mock<ITorrentClient> Client()

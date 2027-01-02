@@ -24,19 +24,22 @@ public class ArrTestConnectionEndpointTests : IClassFixture<TorrentarrWebApplica
 
 
     [Theory]
-    [InlineData("/web/arr/test-connection")]
-    [InlineData("/api/arr/test-connection")]
-    public async Task StoredCredentialTest_ValidatesEditedUriRatherThanPersistedUri(string endpoint)
+    [InlineData("/web/arr/test-connection", "sonarr", null, null)]
+    [InlineData("/api/arr/test-connection", "radarr", "http://127.0.0.1:2", null)]
+    [InlineData("/web/arr/test-connection", "radarr", null, true)]
+    public async Task StoredCredentialTest_RejectsEditedConnectionIdentity(string endpoint, string arrType,
+        string? uri, bool? skipTlsVerify)
     {
         using var client = _factory.CreateClientWithApiToken();
         var config = _factory.Services.GetRequiredService<Torrentarr.Core.Configuration.TorrentarrConfig>();
-        config.ArrInstances["Radarr-original"] = new() { URI = "http://127.0.0.1:1", APIKey = "stored-secret" };
+        config.ArrInstances["Radarr-original"] = new() { Type = "radarr", URI = "http://127.0.0.1:1", APIKey = "fixture-secret" };
         try
         {
-            var response = await client.PostAsJsonAsync(endpoint, new { arrType = "radarr", instanceKey = "Radarr-original", uri = "ftp://edited", skipTlsVerify = true });
+            using var response = await client.PostAsJsonAsync(endpoint, new { arrType, instanceKey = "Radarr-original", uri, skipTlsVerify });
             var result = await response.Content.ReadFromJsonAsync<JsonElement>();
-            result.GetProperty("message").GetString().Should().Be("URI must use http or https scheme");
-            (await response.Content.ReadAsStringAsync()).Should().NotContain("stored-secret");
+            result.GetProperty("success").GetBoolean().Should().BeFalse();
+            result.GetProperty("message").GetString().Should().Be("Enter the API key again to test changed connection settings.");
+            (await response.Content.ReadAsStringAsync()).Should().NotContain("fixture-secret");
         }
         finally { config.ArrInstances.Remove("Radarr-original"); }
     }

@@ -1,6 +1,7 @@
 const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
 const ALIASES: Record<string, string> = {
   INF: "INFO",
+  INFORMATION: "INFO",
   WRN: "WARNING",
   WARN: "WARNING",
   ERR: "ERROR",
@@ -10,12 +11,10 @@ const ALIASES: Record<string, string> = {
   FATAL: "CRITICAL",
   VERBOSE: "TRACE",
 };
+const LEVEL_HEADER =
+  /^(?:\[[^\]]+\]\s*|\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:\s*[+-]\d{2}:\d{2})?\s*(?:-\s*)?)?(?:\[(TRACE|DEBUG|INFORMATION|INFO|NOTICE|WARNING|WARN|ERROR|CRITICAL|FATAL|SUCCESS|INF|WRN|ERR|DBG|VRB|FTL|VERBOSE)\s*\]|(TRACE|DEBUG|INFORMATION|INFO|NOTICE|WARNING|WARN|ERROR|CRITICAL|FATAL|SUCCESS|INF|WRN|ERR|DBG|VRB|FTL|VERBOSE)\s*:)/i;
 export function logLevel(line: string): string | undefined {
-  const match = line
-    .replace(ANSI, "")
-    .match(
-      /\[(?:[^\]]*?\s)?(TRACE|DEBUG|INFO|NOTICE|WARNING|WARN|ERROR|CRITICAL|FATAL|SUCCESS|INF|WRN|ERR|DBG|VRB|FTL)\s*\]|\b(TRACE|DEBUG|INFO|NOTICE|WARNING|ERROR|CRITICAL|SUCCESS)\s*:/i,
-    );
+  const match = LEVEL_HEADER.exec(line.replace(ANSI, ""));
   const level = (match?.[1] ?? match?.[2])?.toUpperCase();
   return level ? ALIASES[level] ?? level : undefined;
 }
@@ -110,9 +109,73 @@ export function colourLog(text: string, dark: boolean): string {
     })
     .join("\n");
 }
-export function newestAggregate(files: string[]): string | undefined {
+const LOG_FILE = /^(.+?)(?:-(\d{8}))?(?:_(\d{3,}))?\.log(?:\.(\d+))?$/i;
+
+export function datedLogStream(file: string): string | null {
+  const match = LOG_FILE.exec(file);
+  if (!match?.[2]) return null;
+  return match[1].toLowerCase() === "all" ? "all" : match[1];
+}
+
+export function newestStreamLog(
+  files: string[],
+  stream: string,
+  day?: string,
+): string | undefined {
   return files
-    .filter((f) => /^all-\d{8}\.log$/.test(f))
-    .sort()
-    .at(-1);
+    .flatMap((file) => {
+      const match = LOG_FILE.exec(file);
+      if (
+        !match ||
+        (stream === "all"
+          ? match[1].toLowerCase() !== stream
+          : match[1] !== stream)
+      )
+        return [];
+      const date = match[2] ?? "";
+      const roll = match[4] ? -Number(match[4]) : Number(match[3] ?? 0);
+      return [{ file, date, roll }];
+    })
+    .sort(
+      (a, b) =>
+        Number(b.date === day) - Number(a.date === day) ||
+        b.date.localeCompare(a.date) ||
+        b.roll - a.roll ||
+        a.file.localeCompare(b.file),
+    )[0]?.file;
+}
+
+export function newestAggregate(files: string[]): string | undefined {
+  return newestStreamLog(files, "all");
+}
+
+const SERVICE_LABELS = new Map([
+  ["all", "All logs"],
+  ["torrentarr", "Host"],
+  ["webui", "WebUI"],
+  ["freespace", "Free space"],
+]);
+
+export function logFileLabel(file: string): string {
+  const match = LOG_FILE.exec(file);
+  if (!match) return file;
+  const [, stream, day, roll, archive] = match;
+  const label =
+    SERVICE_LABELS.get(stream.toLowerCase()) ??
+    (stream.startsWith("worker-") ? stream.slice(7) + " worker" : undefined);
+  if (!day && !archive && !label) return file;
+  const date = day
+    ? day.slice(0, 4) + "-" + day.slice(4, 6) + "-" + day.slice(6)
+    : "Legacy";
+  return [
+    label ?? stream,
+    date,
+    archive
+      ? "Archive " + Number(archive)
+      : roll
+        ? "Roll " + Number(roll)
+        : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 }

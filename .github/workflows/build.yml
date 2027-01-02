@@ -4,327 +4,221 @@ on:
   push:
     branches: [master, main, develop, releases/**]
   pull_request:
-    branches: [master, main, develop, releases/**, codex/**]
+    types: [opened, reopened, synchronize, ready_for_review]
   schedule:
   - cron: 0 0 * * *
   workflow_dispatch:
-
-defaults:
-  run:
-    shell: bash
+    inputs:
+      validate_only:
+        description: Run CI without publishing images
+        default: true
+        type: boolean
 
 permissions:
   contents: read
 
-env:
-  PROJECT_NAME: Torrentarr
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
-  build:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        node-version: [22.22.2]
+  native:
+    if: github.event_name != 'push' || !github.event.deleted
+    uses: ./.github/workflows/native-build.yml
+    with:
+      revision: ${{ github.sha }}
 
-    steps:
-    - name: Checkout code
-      uses: actions/checkout@v7
-      with:
-        ref: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('refs/heads/{0}', github.event.repository.default_branch) || '' }}
-        fetch-depth: 0
+  lint:
+    if: github.event_name != 'push' || !github.event.deleted
+    uses: ./.github/workflows/pre-commit.yml
+    with:
+      revision: ${{ github.sha }}
 
-    - name: Set .NET version from repo
-      id: dotnet_version
-      run: |
-        DOTNET_VERSION=$(bash scripts/ensure-global-json.sh "${{ github.workspace }}")
-        echo "version=$DOTNET_VERSION" >> $GITHUB_OUTPUT
-        echo "DOTNET_SDK_VERSION=$DOTNET_VERSION" >> $GITHUB_ENV
+  documentation:
+    if: github.event_name != 'push' || !github.event.deleted
+    uses: ./.github/workflows/docs-check.yml
+    with:
+      revision: ${{ github.sha }}
 
-    - name: Setup .NET
-      uses: actions/setup-dotnet@v6.1.0
-      with:
-        dotnet-version: ${{ env.DOTNET_SDK_VERSION }}.x
-
-    - name: Setup Node.js
-      uses: actions/setup-node@v7
-      with:
-        node-version: ${{ matrix.node-version }}
-        cache: npm
-        cache-dependency-path: webui/package-lock.json
-
-    - name: Restore .NET dependencies
-      run: dotnet restore
-
-    - name: Install webui dependencies
-      working-directory: webui
-      run: npm ci
-
-    - name: Check generated config schema
-      run: dotnet run --project tools/Torrentarr.ConfigSchemaGenerator/Torrentarr.ConfigSchemaGenerator.csproj -- --check
-
-    - name: Test workflow and parity tooling
-      if: matrix.os == 'ubuntu-latest'
-      run: python3 -m unittest discover -s tests/scripts -p 'test_*.py'
-
-    - name: Run frontend tests
-      working-directory: webui
-      run: npm test -- --run
-
-    - name: Build webui (production)
-      working-directory: webui
-      run: npm run build
-
-    - name: Build .NET solution
-      run: dotnet build --configuration Release --no-restore
-
-    - name: Publish and smoke-test standalone executable
-      env:
-        RUNNER_OS_NAME: ${{ runner.os }}
-        RUNNER_ARCH_NAME: ${{ runner.arch }}
-      run: |
-        case "$RUNNER_OS_NAME/$RUNNER_ARCH_NAME" in
-          Linux/X64) RUNNER_RID=linux-x64 ;;
-          Linux/ARM64) RUNNER_RID=linux-arm64 ;;
-          Windows/X64) RUNNER_RID=win-x64 ;;
-          macOS/X64) RUNNER_RID=osx-x64 ;;
-          macOS/ARM64) RUNNER_RID=osx-arm64 ;;
-          *) echo "Unsupported runner: $RUNNER_OS_NAME/$RUNNER_ARCH_NAME" >&2; exit 1 ;;
-        esac
-        dotnet publish src/Torrentarr.Host/Torrentarr.Host.csproj \
-          --configuration Release \
-          --runtime "$RUNNER_RID" \
-          --self-contained true \
-          --output "$RUNNER_TEMP/torrentarr-standalone"
-        dotnet publish src/Torrentarr.Workers/Torrentarr.Workers.csproj \
-          --configuration Release \
-          --runtime "$RUNNER_RID" \
-          --self-contained true \
-          -p:PublishSingleFile=true \
-          -p:IncludeNativeLibrariesForSelfExtract=true \
-          --output "$RUNNER_TEMP/torrentarr-standalone"
-        if [[ "$RUNNER_RID" == win-* ]]; then
-          test -f "$RUNNER_TEMP/torrentarr-standalone/Torrentarr.Workers.exe"
-        else
-          test -x "$RUNNER_TEMP/torrentarr-standalone/Torrentarr.Workers"
-        fi
-        if [[ "$RUNNER_RID" == win-* ]]; then
-          pwsh -NoLogo -NoProfile -NonInteractive -File scripts/smoke-standalone.ps1 \
-            -Binary "$RUNNER_TEMP/torrentarr-standalone/Torrentarr.Host.exe" \
-            -WorkerBinary "$RUNNER_TEMP/torrentarr-standalone/Torrentarr.Workers.exe"
-        else
-          bash scripts/smoke-standalone.sh "$RUNNER_TEMP/torrentarr-standalone/Torrentarr.Host" 6969 "$RUNNER_TEMP/torrentarr-standalone/Torrentarr.Workers"
-        fi
-
-    - name: Run .NET tests (non-live)
-      run: dotnet test --configuration Release --no-build --verbosity normal --filter "Category!=Live"
-
-    - name: Check OpenAPI parity vs qBitrr v5.14.6-1
-      if: matrix.os == 'ubuntu-latest'
-      run: bash scripts/check-openapi-drift.sh docs/assets/openapi.json
-
-    - name: Upload build artifacts
-      if: matrix.os == 'ubuntu-latest'
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-      with:
-        name: torrentarr-build
-        path: src/*/bin/Release/
-        retention-days: 7
-
-  docker-permissions:
-    name: Docker permission smoke test
-    runs-on: ubuntu-latest
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-
-    steps:
-    - name: Checkout code
-      uses: actions/checkout@v7
-      with:
-        repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
-        ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('refs/heads/{0}', github.event.repository.default_branch) || github.sha) }}
-        persist-credentials: false
-
-    - name: Run Docker permission smoke test
-      run: bash scripts/smoke-docker-permissions.sh
-
-  docker-nightly:
-    name: Build and push Docker image (nightly)
-    needs: [build, docker-permissions]
-    runs-on: ubuntu-latest
-    if: >
-      (
-        github.event_name == 'push' &&
-        (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') &&
-        !startsWith(github.event.head_commit.message, '[patch]') &&
-        !startsWith(github.event.head_commit.message, '[minor]') &&
-        !startsWith(github.event.head_commit.message, '[major]') &&
-        !startsWith(github.event.head_commit.message, '[build]') &&
-        !startsWith(github.event.head_commit.message, '[skip ci]')
-      ) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+  codeql:
+    if: github.event_name != 'push' || !github.event.deleted
+    uses: ./.github/workflows/codeql.yml
     permissions:
-      packages: write
+      actions: read
       contents: read
+      security-events: write
+    with:
+      revision: ${{ github.sha }}
 
+  publication:
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.mode.outputs.value }}
     steps:
-    - id: repo
-      uses: ASzc/change-string-case-action@v8
-      with:
-        string: ${{ github.repository }}
-
-    - name: Checkout code
-      uses: actions/checkout@v7
-      with:
-        ref: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('refs/heads/{0}', github.event.repository.default_branch) || github.ref }}
-        fetch-depth: 0
-
-    - name: Set build version
-      id: version
+    - name: Select permitted publication channel
+      id: mode
+      env:
+        EVENT: ${{ github.event_name }}
+        REF: ${{ github.ref }}
+        TITLE: ${{ github.event.head_commit.message || '' }}
+        PR_REPO: ${{ github.event.pull_request.head.repo.full_name || '' }}
+        PR_AUTHOR: ${{ github.event.pull_request.user.login || '' }}
+        DRAFT: ${{ github.event.pull_request.draft || false }}
+        VALIDATE_ONLY: ${{ inputs.validate_only || false }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       run: |
-        version=$(bash scripts/build-version.sh)
-        echo "value=$version" >> "$GITHUB_OUTPUT"
+        mode=none
+        if [[ "$EVENT" == pull_request && "$PR_REPO" == "$GITHUB_REPOSITORY" && "$DRAFT" == false && "$PR_AUTHOR" != 'dependabot[bot]' ]]; then
+          mode=preview
+        elif [[ "$REF" == "refs/heads/$DEFAULT_BRANCH" ]]; then
+          case "$EVENT" in
+            schedule) mode=nightly ;;
+            workflow_dispatch) [[ "$VALIDATE_ONLY" == true ]] || mode=nightly ;;
+            push)
+              case "$TITLE" in
+                '[patch]'*|'[minor]'*|'[major]'*|'[build]'*|'chore(release):'*) ;;
+                *) mode=nightly ;;
+              esac
+              ;;
+          esac
+        fi
+        echo "value=$mode" >> "$GITHUB_OUTPUT"
 
-    - name: Set up QEMU
-      uses: docker/setup-qemu-action@v4
+  docker:
+    needs: publication
+    uses: ./.github/workflows/docker-test.yml
+    with:
+      revision: ${{ github.sha }}
+      upload_images: ${{ needs.publication.outputs.mode != 'none' }}
 
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v4
+  validation:
+    name: Validation complete
+    if: always() && (github.event_name != 'push' || !github.event.deleted)
+    needs: [native, lint, documentation, codeql, publication, docker]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+    - name: Require every validation result
+      env:
+        RESULTS: ${{ toJSON(needs) }}
+      run: |
+        jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
 
-    - name: Login to Docker Hub
-      uses: docker/login-action@v4
-      with:
-        username: ${{ secrets.DOCKERHUB_USERNAME }}
-        password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-    - name: Login to GitHub Container Registry
-      uses: docker/login-action@v4
-      with:
-        registry: ghcr.io
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-
-    - name: Extract Docker metadata
-      id: meta
-      uses: docker/metadata-action@v6
-      with:
-        images: |
-          feramance/torrentarr
-          ghcr.io/${{ steps.repo.outputs.lowercase }}
-        tags: |
-          type=raw,value=nightly
-        labels: |
-          org.opencontainers.image.version=${{ steps.version.outputs.value }}
-
-    - name: Build and push Docker image
-      uses: docker/build-push-action@v7
-      with:
-        context: .
-        platforms: linux/amd64,linux/arm64
-        push: true
-        build-args: |
-          VERSION=${{ steps.version.outputs.value }}
-        tags: ${{ steps.meta.outputs.tags }}
-        labels: ${{ steps.meta.outputs.labels }}
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
+  preview-candidate:
+    needs: [validation, publication]
+    if: needs.publication.outputs.mode == 'preview'
+    uses: ./.github/workflows/docker-candidate.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      revision: ${{ github.sha }}
 
   docker-pr:
     name: Build and push Docker image (PR)
-    needs: docker-permissions
-    runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    needs: preview-candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
-      packages: write
       contents: read
-
+      pull-requests: read
+      packages: write
+    concurrency:
+      group: preview-publish-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     steps:
-    - id: repo
-      uses: ASzc/change-string-case-action@v8
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       with:
-        string: ${{ github.repository }}
-
-    - name: Checkout
-      uses: actions/checkout@v7
-      with:
-        ref: ${{ github.event.pull_request.head.sha }}
-        repository: ${{ github.event.pull_request.head.repo.full_name }}
-
-    - name: Set build version
-      id: version
-      run: |
-        version=$(bash scripts/build-version.sh)
-        echo "value=$version" >> "$GITHUB_OUTPUT"
-
-    - name: Set up QEMU
-      uses: docker/setup-qemu-action@v4
-
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v4
-
-    - name: Login to GitHub Container Registry
-      uses: docker/login-action@v4
+        ref: ${{ github.sha }}
+        persist-credentials: false
+    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+    - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
       with:
         registry: ghcr.io
         username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-
-    - name: Extract Docker metadata
-      id: meta
-      uses: docker/metadata-action@v6
-      with:
-        images: ghcr.io/${{ steps.repo.outputs.lowercase }}
-        tags: |
-          type=raw,value=pr-${{ github.event.pull_request.number }}
-        labels: |
-          org.opencontainers.image.version=${{ steps.version.outputs.value }}
-
-    - name: Build and push Docker image
-      uses: docker/build-push-action@v7
-      with:
-        context: .
-        platforms: linux/amd64,linux/arm64
-        push: true
-        build-args: |
-          VERSION=${{ steps.version.outputs.value }}
-        tags: ${{ steps.meta.outputs.tags }}
-        labels: ${{ steps.meta.outputs.labels }}
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
-
-  lint:
-    runs-on: ubuntu-latest
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-
-    steps:
-    - name: Checkout code
-      uses: actions/checkout@v7
-
-    - name: Set .NET version from repo
-      id: dotnet_version
+        password: ${{ github.token }}
+    - name: Promote the verified current PR image
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        IMAGE: ${{ needs.preview-candidate.outputs.ghcr_image }}
+        DIGEST: ${{ needs.preview-candidate.outputs.ghcr_digest }}
       run: |
-        DOTNET_VERSION=$(bash scripts/ensure-global-json.sh "${{ github.workspace }}")
-        echo "DOTNET_SDK_VERSION=$DOTNET_VERSION" >> $GITHUB_ENV
+        current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")
+        jq -e --arg head "$HEAD_SHA" --arg base "$BASE_SHA" '.state == "open" and .head.sha == $head and .base.sha == $base' <<< "$current"
+        bash scripts/promote-docker-image.sh "$IMAGE" "$DIGEST" mutable "pr-$PR_NUMBER"
 
-    - name: Setup .NET
-      uses: actions/setup-dotnet@v6.1.0
+  gate:
+    name: CI gate
+    if: always() && (github.event_name != 'push' || !github.event.deleted)
+    needs: [validation, publication, preview-candidate, docker-pr]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+    - name: Require validation and applicable preview publication
+      env:
+        RESULTS: ${{ toJSON(needs) }}
+      run: |
+        jq -e '.validation.result == "success" and .publication.result == "success" and
+          (if .publication.outputs.mode == "preview"
+           then .["preview-candidate"].result == "success" and .["docker-pr"].result == "success"
+           else .["preview-candidate"].result == "skipped" and .["docker-pr"].result == "skipped"
+           end)' <<< "$RESULTS"
+
+  nightly-candidate:
+    needs: [gate, publication]
+    if: needs.publication.outputs.mode == 'nightly'
+    uses: ./.github/workflows/docker-candidate.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      revision: ${{ github.sha }}
+      dockerhub: true
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  docker-nightly:
+    name: Build and push Docker image (nightly)
+    environment: release-publish
+    needs: nightly-candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: nightly-publish
+      cancel-in-progress: false
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       with:
-        dotnet-version: ${{ env.DOTNET_SDK_VERSION }}.x
-
-    - name: Setup Node.js
-      uses: actions/setup-node@v7
+        ref: ${{ github.sha }}
+        persist-credentials: false
+    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+    - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
       with:
-        node-version: 22.22.2
-        cache: npm
-        cache-dependency-path: webui/package-lock.json
-
-    - name: Install webui dependencies
-      working-directory: webui
-      run: npm ci
-
-    - name: Lint frontend code
-      working-directory: webui
-      run: npm run lint
-
-    - name: Format check .NET code
-      run: dotnet format --verify-no-changes --verbosity diagnostic
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+      with:
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_TOKEN }}
+    - name: Promote verified nightly images
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GHCR_IMAGE: ${{ needs.nightly-candidate.outputs.ghcr_image }}
+        GHCR_DIGEST: ${{ needs.nightly-candidate.outputs.ghcr_digest }}
+        DOCKERHUB_IMAGE: ${{ needs.nightly-candidate.outputs.dockerhub_image }}
+        DOCKERHUB_DIGEST: ${{ needs.nightly-candidate.outputs.dockerhub_digest }}
+      run: |
+        current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha)
+        test "$current" = "$GITHUB_SHA"
+        bash scripts/promote-docker-image.sh "$GHCR_IMAGE" "$GHCR_DIGEST" mutable nightly
+        bash scripts/promote-docker-image.sh "$DOCKERHUB_IMAGE" "$DOCKERHUB_DIGEST" mutable nightly

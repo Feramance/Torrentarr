@@ -1,3 +1,4 @@
+using System.IO.Pipelines;
 using FluentAssertions;
 using Microsoft.AspNetCore.Http;
 using Torrentarr.Infrastructure.Endpoints;
@@ -7,6 +8,33 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public class LogFileApiTests
 {
+    [Fact]
+    public void SearchLevels_KeepMatchingContinuationsAndReadOnlySelectedRotations()
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-log-levels-");
+        try
+        {
+            var primary = "worker-A-20261117_001.log";
+            var archive = "worker-A-20261117.log.1";
+            File.WriteAllText(Path.Combine(directory.FullName, primary),
+                "[2026-11-17 12:00:00][INFO    ][Worker]match with [ERROR] in the message\n" +
+                "[2026-11-17 12:00:01][ERR     ][Worker]failure\n    at MatchError()\n");
+            File.WriteAllText(Path.Combine(directory.FullName, archive),
+                "2026-11-17 11:59:00 +00:00 [ERR] archive match\n");
+            File.WriteAllText(Path.Combine(directory.FullName, "worker-B-20261117.log"), "[ERROR] other stream match\n");
+
+            var request = new DefaultHttpContext().Request;
+            request.QueryString = new QueryString("?q=match&levels=ERROR&context=0");
+            var result = (IValueHttpResult)LogFileApi.SearchFromRequest(directory.FullName, primary, request);
+            var response = System.Text.Json.JsonSerializer.Serialize(result.Value);
+            response.Should().Contain("MatchError").And.Contain("archive match");
+            response.Should().NotContain("in the message").And.NotContain("other stream match");
+            LogFileApi.ListFiles(directory.FullName).Select(Path.GetFileName).Should().Contain(archive);
+            LogFileApi.ResolveLogFile(directory.FullName, archive).Should().Be(Path.Combine(directory.FullName, archive));
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
     [Fact]
     public void Search_FindsMatchingLines()
     {
@@ -60,6 +88,129 @@ public class LogFileApiTests
         LogFileApi.IsValidLogFileName("../secret.log").Should().BeFalse();
         LogFileApi.IsValidLogFileName("All.log").Should().BeTrue();
     }
+    [Theory]
+    [InlineData("")]
+    [InlineData("one")]
+    [InlineData("\n")]
+    [InlineData("\r")]
+    [InlineData("\r\n")]
+    [InlineData("a\r\nb\r\nc\r\n")]
+    [InlineData("a\rb\nc\r\n\n")]
+    [InlineData("café\n😀\rno separator")]
+    public async Task LegacyTail_PreservesPlainAndSplitLineSemantics(string text)
+    {
+        var dir = Directory.CreateTempSubdirectory("torrentarr-legacy-tail-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "all.log");
+            await File.WriteAllTextAsync(path, text, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+            var plain = await File.ReadAllLinesAsync(path);
+            var split = (await File.ReadAllTextAsync(path)).Split('\n');
+            foreach (var count in new[] { -1, 0, 1, 2, 100 })
+            {
+                var host = await LogFileApi.ReadLegacyTailAsync(path, count, splitLf: false, default, detectEncoding: false);
+                host.PlainText.Should().Be(string.Join("\n", plain.TakeLast(count)));
+                host.Truncated.Should().BeFalse();
+                var standalone = await LogFileApi.ReadLegacyTailAsync(path, count, splitLf: true, default);
+                standalone.Lines.Should().Equal(split.TakeLast(count));
+                standalone.TotalLines.Should().Be(split.Length);
+                standalone.Truncated.Should().BeFalse();
+            }
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task LegacyTail_PreservesEncodingsAndDelimitersAcrossReadBoundaries()
+    {
+        var dir = Directory.CreateTempSubdirectory("torrentarr-legacy-encoding-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "all.log");
+            var encodings = new[] { System.Text.Encoding.UTF8, System.Text.Encoding.Unicode,
+                System.Text.Encoding.BigEndianUnicode, System.Text.Encoding.UTF32, new System.Text.UTF32Encoding(true, true) };
+            foreach (var encoding in encodings)
+            {
+                await File.WriteAllTextAsync(path, "a\r\nb\n😀\r最後", encoding);
+                var plain = await LogFileApi.ReadLegacyTailAsync(path, 3, splitLf: false, default);
+                plain.Lines.Should().Equal((await File.ReadAllLinesAsync(path)).TakeLast(3));
+                var split = await LogFileApi.ReadLegacyTailAsync(path, 3, splitLf: true, default);
+                split.Lines.Should().Equal((await File.ReadAllTextAsync(path)).Split('\n').TakeLast(3));
+            }
+            // CR and LF straddle the byte buffer boundary; the UTF-8 scalar straddles the next read.
+            var boundary = new string('x', 65535) + "\r\n" + new string('y', 65533) + "😀\nlast";
+            await File.WriteAllTextAsync(path, boundary, new System.Text.UTF8Encoding(false));
+            (await LogFileApi.ReadLegacyTailAsync(path, 3, splitLf: false, default)).Lines
+                .Should().Equal(await File.ReadAllLinesAsync(path));
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task LegacyTail_LargeRotatedFileUsesExactTailAndStandaloneTotal()
+    {
+        var dir = Directory.CreateTempSubdirectory("torrentarr-legacy-rotate-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "all.log");
+            var padding = new string('x', 180);
+            const int count = 50000;
+            string Line(int n) => $"{n}: {padding}";
+            await using (var writer = new StreamWriter(path, append: false) { NewLine = "\n" })
+                for (var n = 0; n < count; n++) await writer.WriteLineAsync(Line(n));
+            var host = await LogFileApi.ReadLegacyTailAsync(path, 500, splitLf: false, default);
+            host.Lines.Should().Equal(Enumerable.Range(count - 500, 500).Select(Line));
+            host.Truncated.Should().BeFalse();
+            var reading = LogFileApi.ReadLegacyTailAsync(path, 3, splitLf: true, default);
+            File.Move(path, path + ".1");
+            await File.WriteAllTextAsync(path, "replacement");
+            var old = await reading;
+            old.TotalLines.Should().Be(count + 1);
+            old.Lines.Should().Equal(Line(count - 2), Line(count - 1), "");
+            old.Truncated.Should().BeFalse();
+            (await LogFileApi.ReadLegacyTailAsync(path, 3, splitLf: false, default)).PlainText.Should().Be("replacement");
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task LegacyTail_BoundsHugeRecordsTotalTailAndCallerCount()
+    {
+        var dir = Directory.CreateTempSubdirectory("torrentarr-legacy-bounds-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "all.log");
+            await using (var huge = File.Create(path)) huge.SetLength(9 * 1024 * 1024);
+            var host = await LogFileApi.ReadLegacyTailAsync(path, 500, splitLf: false, default);
+            host.Truncated.Should().BeTrue();
+            host.PlainText.Should().StartWith(LogFileApi.LegacyTailTruncationNotice);
+            host.Lines.Single().Length.Should().BeLessThan(66 * 1024);
+            var split = await LogFileApi.ReadLegacyTailAsync(path, int.MaxValue, splitLf: true, default);
+            split.TotalLines.Should().Be(1);
+            split.Truncated.Should().BeTrue();
+            split.Lines.Single().Should().EndWith("[Log line truncated]");
+            var line = new string('x', 64 * 1024);
+            await using (var writer = new StreamWriter(path, append: false) { NewLine = "\n" })
+                for (var n = 0; n < 80; n++) await writer.WriteLineAsync(line);
+            var limited = await LogFileApi.ReadLegacyTailAsync(path, 100, splitLf: true, default);
+            limited.TotalLines.Should().Be(81);
+            limited.Truncated.Should().BeTrue();
+            limited.Lines.Sum(text => text.Length + 1).Should().BeLessThanOrEqualTo(4 * 1024 * 1024);
+            limited.Lines[^2].Should().Be(line);
+            limited.Lines[^1].Should().BeEmpty();
+            await File.WriteAllTextAsync(path, string.Concat(Enumerable.Repeat("x\n", 20005)));
+            var capped = await LogFileApi.ReadLegacyTailAsync(path, int.MaxValue, splitLf: true, default);
+            capped.TotalLines.Should().Be(20006);
+            capped.Lines.Should().HaveCount(20000);
+            capped.Truncated.Should().BeTrue();
+            using var cancelled = new CancellationTokenSource();
+            cancelled.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => LogFileApi.ReadLegacyTailAsync(path, 5, splitLf: false, cancelled.Token));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => LogFileApi.ReadLegacyTailAsync(path, 5, splitLf: true, cancelled.Token));
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
     [Fact]
     public async Task StructuredTail_SupportsHistoryDeltasAndTruncation()
     {
@@ -88,6 +239,40 @@ public class LogFileApiTests
             rotated.content.Should().Be("reset");
         }
         finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public async Task StructuredTail_RecoversAfterAnOversizedRecord()
+    {
+        const int window = 8 * 1024 * 1024;
+        var path = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllTextAsync(path, "ready\n");
+            var request = new DefaultHttpContext().Request;
+            var initial = await LogFileApi.ReadWindowAsync(path, request, default);
+
+            async Task<LogFileApi.TailPayload> ReadFollowingAsync(LogFileApi.TailPayload prior)
+            {
+                request.QueryString = new($"?since_bytes={prior.next_bytes}&inode={prior.inode}");
+                return await LogFileApi.ReadWindowAsync(path, request, default);
+            }
+
+            await File.AppendAllTextAsync(path, new string('x', window) + "discard me");
+            var skipped = await ReadFollowingAsync(initial);
+            skipped.content.Should().BeEmpty();
+            skipped.next_bytes.Should().Be(initial.next_bytes + window);
+            var partial = await ReadFollowingAsync(skipped);
+            partial.content.Should().BeEmpty();
+            partial.next_bytes.Should().Be(skipped.next_bytes);
+
+            await File.AppendAllTextAsync(path, "\ncafé\n");
+            var next = await ReadFollowingAsync(partial);
+            next.content.Should().Be("café\n");
+            next.next_bytes.Should().Be(new FileInfo(path).Length);
+            next.rotated.Should().BeFalse();
+        }
+        finally { File.Delete(path); }
     }
 
     [Fact]
@@ -151,6 +336,86 @@ public class LogFileApiTests
     }
 
     [Fact]
+    public async Task SearchCursorFindsCompleteUtf8MatchPastAnOversizedRecordAndRejectsRotation()
+    {
+        const string filename = "all.log";
+        using var scratch = new TempLogDirectory();
+        var path = Path.Combine(scratch.Directory.FullName, filename);
+        await File.WriteAllTextAsync(path, "old\r\n" + new string('é', 5 * 1024 * 1024) + "\nmatch café\r\nnext\n");
+        var result = (IValueHttpResult)LogFileApi.Search(scratch.Directory.FullName, filename, "match café", null, null, null, null, null);
+        using var response = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(result.Value));
+        response.RootElement.GetProperty("truncated").GetBoolean().Should().BeTrue("the oversized record was deliberately skipped");
+        var match = response.RootElement.GetProperty("matches").EnumerateArray().Should().ContainSingle().Subject;
+        var start = match.GetProperty("start_bytes").GetInt64();
+        var end = match.GetProperty("end_bytes").GetInt64();
+        var inode = match.GetProperty("inode").GetInt64();
+        var line = match.GetProperty("line").GetInt64();
+        line.Should().Be(3);
+        start.Should().Be(5 + 10L * 1024 * 1024 + 1);
+        var context = new DefaultHttpContext();
+        context.Request.QueryString = new($"?lines=4&around_line={line}&around_byte={start}&match_end={end}&match_inode={inode}");
+        await File.AppendAllTextAsync(path, "newer\n");
+        var payload = await LogFileApi.ReadWindowAsync(path, context.Request, default);
+        payload.content.Should().Be("match café\r\nnext\nnewer");
+        payload.start_line.Should().Be(3);
+        payload.line_start_bytes![0].Should().Be(start);
+        await File.WriteAllTextAsync(path, "replacement\n");
+        var stale = await LogFileApi.TailFromRequestAsync(scratch.Directory.FullName, filename, context.Request, default);
+        ((IStatusCodeHttpResult)stale).StatusCode.Should().Be(409);
+    }
+
+    [Fact]
+    public async Task HistoryEmptyByteWindowsAdvanceUntilEarlierRecordsAreReachable()
+    {
+        using var scratch = new TempLogDirectory();
+        var path = Path.Combine(scratch.Directory.FullName, "all.log");
+        await File.WriteAllTextAsync(path, "early café\r\n");
+        await using (var file = new FileStream(path, FileMode.Open))
+            file.SetLength(file.Length + 19 * 1024 * 1024);
+        await File.AppendAllTextAsync(path, "\nlatest\n");
+        var context = new DefaultHttpContext();
+        context.Request.QueryString = new("?lines=2");
+        var initial = await LogFileApi.ReadWindowAsync(path, context.Request, default);
+        initial.content.Should().Be("latest");
+        var before = initial.older_bytes!.Value;
+        for (var skip = 0; skip < 2; skip++)
+        {
+            context.Request.QueryString = new($"?lines=2&before_bytes={before}&since_bytes={initial.next_bytes}&inode={initial.inode}");
+            var empty = await LogFileApi.ReadWindowAsync(path, context.Request, default);
+            empty.content.Should().BeEmpty();
+            empty.older_bytes.Should().BeLessThan(before).And.BeGreaterThan(0);
+            before = empty.older_bytes!.Value;
+        }
+        context.Request.QueryString = new($"?lines=2&before_bytes={before}&since_bytes={initial.next_bytes}&inode={initial.inode}");
+        var older = await LogFileApi.ReadWindowAsync(path, context.Request, default);
+        older.content.Should().Be("early café\r");
+        older.older_bytes.Should().Be(0);
+    }
+
+    [Fact]
+    public void SearchBudgetUsesBytesRatherThanUtf16Characters()
+    {
+        using var scratch = new TempLogDirectory();
+        var path = Path.Combine(scratch.Directory.FullName, "all.log");
+        using (var writer = new StreamWriter(path, append: false, new System.Text.UTF8Encoding(false)))
+        {
+            var line = new string('é', 8191) + "\r\n";
+            for (var i = 0; i < 80 * 64; i++) writer.Write(line); // exactly 80 MiB of UTF-8 bytes
+            writer.Write("outside budget match\n");
+        }
+        var result = (IValueHttpResult)LogFileApi.Search(scratch.Directory.FullName, "all.log", "outside budget match", null, null, null, null, null);
+        using var response = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(result.Value));
+        response.RootElement.GetProperty("truncated").GetBoolean().Should().BeTrue();
+        response.RootElement.GetProperty("matches").GetArrayLength().Should().Be(0);
+    }
+
+    private sealed class TempLogDirectory : IDisposable
+    {
+        internal DirectoryInfo Directory { get; } = System.IO.Directory.CreateTempSubdirectory("torrentarr-byte-search-");
+        public void Dispose() => Directory.Delete(recursive: true);
+    }
+
+    [Fact]
     public async Task SearchWindow_HasAccurateUtf8HistoryBoundary_AndRejectsRotatedHistory()
     {
         var path = Path.GetTempFileName();
@@ -171,6 +436,149 @@ public class LogFileApiTests
         finally { File.Delete(path); }
     }
 
+
+    [Fact]
+    public async Task PlainStreamWaitsForCompleteUtf8Line()
+    {
+        var dir = Directory.CreateTempSubdirectory("torrentarr-log-stream-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "all.log");
+            await File.WriteAllTextAsync(path, "old\n");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            var context = new DefaultHttpContext();
+            var pipe = new Pipe();
+            await using var response = pipe.Writer.AsStream();
+            context.Response.Body = response;
+            using var reader = new StreamReader(pipe.Reader.AsStream());
+            var streaming = LogFileApi.StreamAsync(context, dir.FullName, Path.GetFileName(path), timeout.Token);
+            try
+            {
+                async Task AppendAsync(byte[] bytes)
+                {
+                    await using var file = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                    await file.WriteAsync(bytes, timeout.Token);
+                }
+
+                await AppendAsync([.. "ready\ncaf"u8, 0xC3]);
+                (await reader.ReadLineAsync(timeout.Token)).Should().Be("data: ready");
+                (await reader.ReadLineAsync(timeout.Token)).Should().BeEmpty();
+
+                // Give a full poll time before completing the already-read UTF-8 character.
+                await Task.Delay(TimeSpan.FromSeconds(2 * LogFileApi.SsePollSeconds), timeout.Token);
+                await AppendAsync([0xA9, (byte)'\r', (byte)'\n', .. "next\n"u8]);
+                (await reader.ReadLineAsync(timeout.Token)).Should().Be("data: café");
+                (await reader.ReadLineAsync(timeout.Token)).Should().BeEmpty();
+                (await reader.ReadLineAsync(timeout.Token)).Should().Be("data: next");
+                (await reader.ReadLineAsync(timeout.Token)).Should().BeEmpty();
+
+                // An over-limit line cannot pin the stream or turn its tail into a record.
+                var oversized = new byte[8 * 1024 * 1024 + 30];
+                oversized.AsSpan().Fill((byte)'x');
+                await AppendAsync(oversized);
+                await AppendAsync("\nfinal\n"u8.ToArray());
+                (await reader.ReadLineAsync(timeout.Token)).Should().Be("data: final");
+            }
+            finally
+            {
+                await timeout.CancelAsync();
+                await streaming;
+            }
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task PlainStreamDoesNotReplayHistoryAfterInitialReadFailure()
+    {
+        var dir = Directory.CreateTempSubdirectory("torrentarr-log-stream-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "all.log");
+            await File.WriteAllTextAsync(path, "old\n");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var context = new DefaultHttpContext();
+            var pipe = new Pipe();
+            await using var response = pipe.Writer.AsStream();
+            context.Response.Body = response;
+            using var reader = new StreamReader(pipe.Reader.AsStream());
+            var reads = 0;
+            var streaming = LogFileApi.StreamAsync(context, dir.FullName, Path.GetFileName(path), timeout.Token, log =>
+            {
+                // Fail the first read, allow EOF initialization on the second, then append before the third opens.
+                if (++reads == 1) throw new IOException("Simulated initial log read failure.");
+                if (reads == 3) File.AppendAllText(log, "new\n");
+                return new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            });
+
+            try
+            {
+                (await reader.ReadLineAsync(timeout.Token)).Should().Be("data: new");
+            }
+            finally
+            {
+                await timeout.CancelAsync();
+                await streaming;
+            }
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PlainStreamFollowsReplacementWithoutReconnecting(bool deleteFirst)
+    {
+        var dir = Directory.CreateTempSubdirectory("torrentarr-log-stream-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "all.log");
+            await File.WriteAllTextAsync(path, new string('x', 500) + "\n");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var context = new DefaultHttpContext();
+            var pipe = new Pipe();
+            await using var response = pipe.Writer.AsStream();
+            context.Response.Body = response;
+            using var reader = new StreamReader(pipe.Reader.AsStream());
+
+            var streaming = LogFileApi.StreamAsync(context, dir.FullName, Path.GetFileName(path), timeout.Token);
+            async Task ReadUntilAsync(string message)
+            {
+                string? line;
+                do { line = await reader.ReadLineAsync(timeout.Token); }
+                while (line != null && !line.StartsWith("data: " + message, StringComparison.Ordinal));
+                line.Should().NotBeNull();
+            }
+
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(LogFileApi.SsePollSeconds), timeout.Token);
+                await File.AppendAllTextAsync(path, "old stream append\n", timeout.Token);
+                await ReadUntilAsync("old stream append");
+
+                var replacement = "replacement";
+                if (deleteFirst)
+                {
+                    File.Delete(path);
+                    await Task.Delay(TimeSpan.FromSeconds(2 * LogFileApi.SsePollSeconds), timeout.Token);
+                }
+                else
+                {
+                    replacement = replacement.PadRight((int)new FileInfo(path).Length - 1, 'y');
+                }
+                await File.WriteAllTextAsync(path, replacement + "\n", timeout.Token);
+                await ReadUntilAsync("replacement");
+                await File.AppendAllTextAsync(path, "new stream append\n", timeout.Token);
+                await ReadUntilAsync("new stream append");
+            }
+            finally
+            {
+                await timeout.CancelAsync();
+                await streaming;
+            }
+        }
+        finally { dir.Delete(recursive: true); }
+    }
 
     [Fact]
     public async Task DownloadSnapshot_IsStableWhenTheActiveLogGrows()

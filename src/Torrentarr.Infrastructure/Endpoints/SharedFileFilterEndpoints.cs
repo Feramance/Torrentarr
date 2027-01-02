@@ -27,16 +27,18 @@ public static class SharedFileFilterEndpoints
                     var options = arr.Torrent.CaseSensitiveMatches ? RegexOptions.None : RegexOptions.IgnoreCase;
                     reason = FileFilterMatcher.LocalReason(path, arr.Torrent, options) ?? view.Match(path);
                 }
+                catch (FileFilterMatcher.PatternException ex) { return Results.BadRequest(new { error = ex.Message }); }
                 catch (RegexMatchTimeoutException) { return Results.BadRequest(new { error = "Pattern evaluation exceeded its time limit." }); }
             }
 
+            var status = lists.Status.ToDictionary(item => item.Name, StringComparer.Ordinal);
             return Results.Ok(new
             {
                 available,
                 reason,
                 lists = arr.Torrent.SharedFileFilters.Select(name =>
                 {
-                    var state = lists.Status.SingleOrDefault(item => item.Name == name);
+                    var state = status.GetValueOrDefault(name);
                     var current = config.Settings.SharedFileFilters.FirstOrDefault(item => item.Name == name);
                     return new
                     {

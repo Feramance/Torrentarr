@@ -13,7 +13,10 @@ public enum TorrentRemovalIntent
     StalledDownload,
     RejectedByAllowlist,
     RejectedByCustomFormat,
-    OrdinaryRetirement
+    OrdinaryRetirement,
+    UnregisteredDownload,
+    RedundantUnprotectedDownload,
+    OrphanedCompletedQueue
 }
 
 public interface ISeedingService
@@ -142,4 +145,6 @@ public class RemovalResult
     public int TorrentsProtected { get; set; }
     public List<string> RemovedHashes { get; set; } = new();
     public List<string> Errors { get; set; } = new();
+    public HashSet<string> DeferredClients { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> BusyClients { get; } = new(StringComparer.OrdinalIgnoreCase);
 }

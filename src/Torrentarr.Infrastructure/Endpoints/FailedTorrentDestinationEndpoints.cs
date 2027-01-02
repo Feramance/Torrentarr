@@ -28,8 +28,8 @@ public static class FailedTorrentDestinationEndpoints
                         var categories = await client.GetCategoriesAsync(timeout.Token);
                         return new ClientOptions(pair.Key, categories.Keys.Order(StringComparer.OrdinalIgnoreCase).Select(name =>
                         {
-                            var owner = CategoryOwnershipHelper.ResolveOwningCategory(config, name, pair.Key);
-                            return new CategoryOption(name, owner == null ? null : CategoryOwnershipHelper.FindArrSectionForCategory(config, owner),
+                            var owner = CategoryRoutingHelper.ResolveProcessingCategory(config, name, pair.Key);
+                            return new CategoryOption(name, owner == null ? null : CategoryRoutingHelper.FindArrForProcessingCategory(config, owner),
                                 FailedTorrentRouting.DestinationError(config, source, pair.Key, name));
                         }).ToArray(), true);
                     }

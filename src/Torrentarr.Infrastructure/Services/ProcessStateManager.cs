@@ -3,7 +3,7 @@ using System.Collections.Concurrent;
 namespace Torrentarr.Infrastructure.Services;
 
 /// <summary>
-/// Per-instance runtime state tracked by ArrWorkerManager and exposed via /web/processes
+/// Per-instance runtime state exposed via /web/processes
 /// </summary>
 public class ArrProcessState
 {
@@ -33,25 +33,33 @@ public class ArrProcessState
 
 /// <summary>
 /// Singleton that tracks per-Arr-instance runtime state. Thread-safe.
-/// Populated by ArrWorkerManager and by the Host's ProcessOrchestratorService (Recheck, Failed, FreeSpaceManager).
+/// Populated by the Host's ProcessOrchestratorService and qBittorrent-only category workers; Arr child process states are supplied by WorkerProcessSupervisor.
 /// Read by /web/processes and /api/processes endpoints.
 /// </summary>
 public class ProcessStateManager
 {
     private readonly ConcurrentDictionary<string, ArrProcessState> _states =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ArrProcessState> _categoryStates = new(StringComparer.Ordinal);
+
+    // qbit- identifies a native category worker, whose suffix is case-sensitive.
+    private ConcurrentDictionary<string, ArrProcessState> StatesFor(string name) =>
+        name.StartsWith("qbit-", StringComparison.Ordinal) ? _categoryStates : _states;
 
     public void Initialize(string instanceName, ArrProcessState state) =>
-        _states[instanceName] = state;
+        StatesFor(instanceName)[instanceName] = state;
 
     public void Update(string instanceName, Action<ArrProcessState> update)
     {
-        if (_states.TryGetValue(instanceName, out var state))
+        if (StatesFor(instanceName).TryGetValue(instanceName, out var state))
             update(state);
     }
 
     public ArrProcessState? GetState(string instanceName) =>
-        _states.TryGetValue(instanceName, out var s) ? s : null;
+        StatesFor(instanceName).TryGetValue(instanceName, out var s) ? s : null;
 
-    public ICollection<ArrProcessState> GetAll() => _states.Values;
+    internal void RemoveIfCurrent(ArrProcessState state) =>
+        StatesFor(state.Name).TryRemove(new KeyValuePair<string, ArrProcessState>(state.Name, state));
+
+    public ICollection<ArrProcessState> GetAll() => _states.Values.Concat(_categoryStates.Values).ToArray();
 }

@@ -124,8 +124,8 @@ public class LogLevelEndpointTests : IClassFixture<TorrentarrWebApplicationFacto
     {
         using var client = _factory.CreateClientWithApiToken();
         var config = _factory.Services.GetRequiredService<Torrentarr.Core.Configuration.TorrentarrConfig>();
-        config.ArrInstances["logging-test"] = new();
-        var signal = Path.Combine(Torrentarr.Core.Configuration.ConfigurationLoader.GetDataDirectoryPath(), "logs", "worker-logging-test.loglevel");
+        config.ArrInstances["Radarr-logging-test"] = new() { Type = "radarr" };
+        var signal = Path.Combine(Torrentarr.Core.Configuration.ConfigurationLoader.GetDataDirectoryPath(), "logs", "worker-Radarr-logging-test.loglevel");
         try
         {
             var response = await client.PostAsJsonAsync(route, new { level });
@@ -136,7 +136,7 @@ public class LogLevelEndpointTests : IClassFixture<TorrentarrWebApplicationFacto
         }
         finally
         {
-            config.ArrInstances.Remove("logging-test");
+            config.ArrInstances.Remove("Radarr-logging-test");
             File.Delete(signal);
             await client.PostAsJsonAsync(route, new { level = "INFO" });
         }

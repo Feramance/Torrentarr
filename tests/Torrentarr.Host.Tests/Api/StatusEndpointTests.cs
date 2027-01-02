@@ -37,6 +37,24 @@ public class StatusEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
         json.GetProperty("qbitInstances").EnumerateObject().Should().BeEmpty();
     }
 
+    [Theory]
+    [InlineData("status")]
+    [InlineData("qbit/categories")]
+    [InlineData("processes")]
+    [InlineData("arr")]
+    [InlineData("torrents/distribution")]
+    public async Task ReadOnlyAliases_ReturnEquivalentJson(string route)
+    {
+        using var client = _factory.CreateClientWithApiToken();
+        using var web = await client.GetAsync($"/web/{route}");
+        using var api = await client.GetAsync($"/api/{route}");
+        web.EnsureSuccessStatusCode();
+        api.EnsureSuccessStatusCode();
+        using var webJson = JsonDocument.Parse(await web.Content.ReadAsStringAsync());
+        using var apiJson = JsonDocument.Parse(await api.Content.ReadAsStringAsync());
+        JsonElement.DeepEquals(webJson.RootElement, apiJson.RootElement).Should().BeTrue();
+    }
+
     [Fact]
     public async Task GetStatus_ArrsMatchConfiguredInstances()
     {

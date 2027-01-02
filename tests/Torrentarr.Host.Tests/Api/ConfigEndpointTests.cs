@@ -16,7 +16,7 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
 {
     [Theory]
     [InlineData("/web/config", "Trackers.Protection.PartialPolicy")]
-    [InlineData("/api/config", "qBit.CategorySeeding.HitAndRunMode")]
+    [InlineData("/api/config", "TorrentClient.qBit.CategorySeeding.HitAndRunMode")]
     public async Task RemovedProtectionKeysAreRejectedWithoutSaving(string endpoint, string key)
     {
         using var client = _factory.CreateClientWithApiToken();
@@ -25,6 +25,39 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
         using var response = await client.PostAsJsonAsync(endpoint, new { changes = new Dictionary<string, object> { [key] = "ratio" } });
         response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
         (await response.Content.ReadAsStringAsync()).Should().Contain("removed").And.Contain("Protection");
+        File.ReadAllText(loader.ConfigPath).Should().Be(before);
+    }
+
+    [Theory]
+    [InlineData("/web/config")]
+    [InlineData("/api/config")]
+    public async Task RejectedTrackerPresetsDoNotExposeAnnouncePasskeys(string endpoint)
+    {
+        using var client = _factory.CreateClientWithApiToken();
+        var loader = _factory.Services.GetRequiredService<ConfigurationLoader>();
+        var before = File.ReadAllText(loader.ConfigPath);
+        const string passkey = "fake-announce-passkey-for-regression";
+        using var response = await client.PostAsJsonAsync(endpoint, new
+        {
+            changes = new Dictionary<string, object>
+            {
+                ["TorrentClient.preset-fixture.Host"] = "fixture",
+                ["TorrentClient.preset-fixture.Disabled"] = true,
+                ["Trackers"] = new[]
+                {
+                    new
+                    {
+                        ClientIds = new[] { "preset-fixture" },
+                        URI = $"https://tracker.example/{passkey}/announce",
+                        Protection = new { Policy = "onlyencodes" }
+                    }
+                }
+            }
+        });
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await response.Content.ReadAsStringAsync()).Should()
+            .Contain("tracker.example").And.Contain("Remove Protection.Policy").And.NotContain(passkey);
         File.ReadAllText(loader.ConfigPath).Should().Be(before);
     }
 
@@ -111,11 +144,15 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
                 [$"{secondArr}.Category"] = "tracker-tv",
                 [$"{firstArr}.Managed"] = false,
                 [$"{secondArr}.Managed"] = false,
+                [$"TorrentClient.{second}.Trackers"] = new[]
+                {
+                    new { Name = "Migrated", URI = "https://legacy.example", Protection = new { CompletionMode = "time", MinimumSeedHours = 36 } }
+                },
                 ["Trackers"] = new object[]
                 {
                     new
                     {
-                        Name = "Shared", URI = "https://tracker.example", ClientIds = new[] { first, second },
+                        Name = "Shared", URI = "https://tracker.example", ClientIds = new[] { first, second }, Aliases = new[] { "alternate.example" },
 
                         Protection = new { Enabled = true, CompletionMode = "ratio", AllowClientRatioClearance = true, MinimumRatio = 1.5,  MinimumSeedHours = 48 }
                     },
@@ -124,10 +161,19 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
             });
             (await save.Content.ReadAsStringAsync()).Should().Contain("applied");
             save.EnsureSuccessStatusCode();
-            cfg.Trackers.Should().HaveCount(2);
+            cfg.Trackers.Should().HaveCount(3);
             using var document = JsonDocument.Parse(await client.GetStringAsync(endpoint));
             var rules = document.RootElement.GetProperty("Trackers");
-            rules.GetArrayLength().Should().Be(2);
+            rules.GetArrayLength().Should().Be(3);
+            var migratedRule = rules.EnumerateArray().Single(rule => rule.GetProperty("Name").GetString() == "Migrated");
+            migratedRule.GetProperty("ClientIds").EnumerateArray().Select(id => id.GetString()).Should().Equal(second);
+            migratedRule.GetProperty("Protection").GetProperty("MinimumSeedHours").GetDouble().Should().Be(36);
+            migratedRule.GetProperty("Protection").TryGetProperty("AllowClientRatioClearance", out _).Should().BeFalse("an inherited field must remain unset");
+            var fromDisk = loader.Load(false);
+            fromDisk.Trackers.Single(rule => rule.Name == "Migrated").ClientIds.Should().Equal(second);
+            fromDisk.GetTorrentClient(second)!.Trackers.Should().BeEmpty("legacy nested rules are normalized to the scoped list");
+            rules[0].GetProperty("Aliases").EnumerateArray().Select(alias => alias.GetString()).Should().Equal("alternate.example");
+            fromDisk.Trackers.Single(rule => rule.Name == "Shared").Aliases.Should().Equal("alternate.example");
             rules[0].GetProperty("Protection").GetProperty("CompletionMode").GetString().Should().Be("ratio");
             rules[1].GetProperty("Protection").GetProperty("CompletionMode").GetString().Should().Be("time");
             rules[0].GetProperty("Protection").TryGetProperty("RequireLegacyClearance", out _).Should().BeFalse();
@@ -217,7 +263,7 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
 
     [Theory]
     [InlineData("/web/config", "TorrentClient.storage-migration-fixture")]
-    [InlineData("/api/config", "qBit-storage-migration-fixture")]
+    [InlineData("/api/config", "TorrentClient.qBit-storage-migration-fixture")]
     public async Task KeepFreeSpaceProtectionOff_RequiresValidExplicitSave(string endpoint, string section)
     {
         using var client = _factory.CreateClientWithApiToken();
@@ -331,11 +377,12 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
         var client = _factory.CreateClientWithApiToken();
         using var scope = _factory.Services.CreateScope();
         var config = scope.ServiceProvider.GetRequiredService<Torrentarr.Core.Configuration.TorrentarrConfig>();
-        var prefix = canonical ? "TorrentClient." : "";
+        const string prefix = "TorrentClient.";
         var suffix = Guid.NewGuid().ToString("N")[..8];
-        var sourceName = $"qBit-before-{suffix}";
-        var targetName = $"qBit-after-{suffix}";
-        var source = new Torrentarr.Core.Configuration.QBitConfig()
+        var namePrefix = canonical ? "client" : "qBit";
+        var sourceName = $"{namePrefix}-before-{suffix}";
+        var targetName = $"{namePrefix}-after-{suffix}";
+        var source = new Torrentarr.Core.Configuration.TorrentClientInstanceConfig()
         {
             Host = "fixture",
             Disabled = true,
@@ -343,8 +390,7 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
             AuthMode = "api-key",
             APIKey = "qbt_ABCDEFGHIJKLMNOPQRSTUVWXYZ01",
         };
-        if (canonical) config.TorrentClients[sourceName] = source;
-        else config.QBitInstances[sourceName] = source;
+        config.TorrentClients[sourceName] = source;
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         db.TorrentLibrary.Add(new()
         {
@@ -367,6 +413,7 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
                     [prefix + sourceName] = null,
                     [$"{prefix}{targetName}.Host"] = "fixture",
                     [$"{prefix}{targetName}.Disabled"] = true,
+                    [$"{prefix}{targetName}.AuthMode"] = source.AuthMode,
                     [$"{prefix}{targetName}.Password"] = "[redacted]",
                     [$"{prefix}{targetName}.APIKey"] = "[redacted]",
                 }
@@ -388,8 +435,6 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
         {
             await db.OperationalIssues.Where(i => i.Code == "rename.test").ExecuteDeleteAsync();
             await db.TorrentLibrary.Where(t => t.Hash == "rename-state").ExecuteDeleteAsync();
-            config.QBitInstances.Remove(sourceName);
-            config.QBitInstances.Remove(targetName);
             config.TorrentClients.Remove(sourceName);
             config.TorrentClients.Remove(targetName);
         }
@@ -452,7 +497,7 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
         var body = await response.Content.ReadAsStringAsync();
         var json = JsonDocument.Parse(body).RootElement;
 
-        // qBit should be absent because no [qBit] section in test config (QBitInstances is empty)
+        // qBit should be absent because no [qBit] section in test config (TorrentClients is empty)
         json.TryGetProperty("qBit", out _).Should().BeFalse();
     }
 
@@ -535,7 +580,8 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
         {
             changes = new Dictionary<string, object>
             {
-                ["qbit.host"] = "192.168.1.1"
+                ["TorrentClient.qBit.Host"] = "192.168.1.1",
+                ["TorrentClient.qBit.Disabled"] = true
             }
         };
         var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
@@ -546,6 +592,23 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
         var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
         json.GetProperty("reloadType").GetString().Should().Be("live");
         json.GetProperty("restartRequirements").GetArrayLength().Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData("/web/config")]
+    [InlineData("/api/config")]
+    public async Task ObsoleteRootClientUpdatesAreRejectedWithoutWriting(string endpoint)
+    {
+        using var client = _factory.CreateClientWithApiToken();
+        var loader = _factory.Services.GetRequiredService<ConfigurationLoader>();
+        var before = File.ReadAllText(loader.ConfigPath);
+        var response = await client.PostAsJsonAsync(endpoint, new
+        {
+            changes = new Dictionary<string, object> { ["qBit-old.Host"] = "fixture" }
+        });
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await response.Content.ReadAsStringAsync()).Should().Contain("TorrentClient.<id>");
+        File.ReadAllText(loader.ConfigPath).Should().Be(before);
     }
 
     [Fact]

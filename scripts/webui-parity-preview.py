@@ -7,6 +7,7 @@ from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
 import argparse
+from copy import deepcopy
 import json
 import threading
 import math
@@ -31,7 +32,7 @@ arrs = fixtures['arrs']
 assert len({a['name'] for a in arrs}) == len(arrs)
 assert {a['type'] for a in arrs} == {'radarr', 'sonarr', 'lidarr', 'readarr'}
 counts, artist, album, author, book, movie, series, torrent, category = (fixtures[name] for name in ['counts', 'artist', 'album', 'author', 'book', 'movie', 'series', 'torrent', 'category'])
-config = {'Settings': defaults('Settings'), 'WebUI': defaults('WebUI'), 'qBit-main': defaults('qBit')}
+config = {'Settings': defaults('Settings'), 'WebUI': defaults('WebUI'), 'TorrentClient': {'qBit-main': defaults('TorrentClient')}}
 config['WebUI'].update(LiveArr=False, Theme='Dark', AuthDisabled=True)
 for a in arrs:
     config[a['name']] = defaults('Arr')
@@ -45,6 +46,14 @@ elif scenario == 'no-readarr':
 elif scenario == 'offline':
     for a in arrs:
         a['alive'] = False
+
+# The separate qBitrr reference still consumes its own historical wire format.
+reference_schema = deepcopy(schema)
+reference_schema["sections"]["qBit"] = [dict(field, section="qBit") for field in reference_schema["sections"]["TorrentClient"] if field["key"] != "Type"]
+reference_config = deepcopy(config)
+for client, settings in reference_config.pop('TorrentClient', {}).items():
+    settings.pop('Type', None)
+    reference_config[client] = settings
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -65,7 +74,7 @@ class Handler(SimpleHTTPRequestHandler):
         if self.path.endswith('/config'):
             for path, val in data.get('changes', {}).items():
                 keys = path.split('.')
-                target = config
+                target = reference_config if self.server.reference else config
                 for key in keys[:-1]:
                     target = target.setdefault(key, {})
                 if val is None:
@@ -83,12 +92,17 @@ class Handler(SimpleHTTPRequestHandler):
         if p.startswith('/prefix/'):
             p = p[7:]
         if p.startswith('/web/') or p.startswith('/api/'):
+            if p == '/web/session':
+                auth_required = scenario in ('login', 'setup')
+                return self.reply(dict(authenticated=not auth_required, cookieAuthenticated=False, csrfToken=None,
+                    auth_required=auth_required, local_auth_enabled=True, oidc_enabled=False,
+                    setup_required=scenario == 'setup', url_base='/prefix' if u.path.startswith('/prefix/') else ''))
             if scenario in ('login', 'setup') and p != '/web/meta':
                 return self.reply(dict(error='Authentication required'), 401)
             if p == '/web/config/schema':
-                return self.reply(schema)
+                return self.reply(reference_schema if self.server.reference else schema)
             if p == '/web/config':
-                return self.reply(config)
+                return self.reply(reference_config if self.server.reference else config)
             if p == '/web/meta':
                 return self.reply(dict(current_version='6.15.2', ready=True, auth_required=scenario in ('login', 'setup'), local_auth_enabled=True, setup_required=scenario == 'setup', url_base='/prefix' if u.path.startswith('/prefix/') else '', repository_url='https://github.com/Feramance/Torrentarr', installation_type='docker', auto_update_supported=False, update_available=scenario == 'update', latest_version='6.15.3', changelog='Fixture release notes'))
             if p == '/web/statistics/arr-activity':

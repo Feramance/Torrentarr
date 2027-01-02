@@ -18,6 +18,9 @@ public static class WebUIAuthHelpers
     {
         foreach (var property in config.Descendants().OfType<JProperty>())
         {
+            // Quality profile names are user-defined dictionary keys, not credential fields.
+            if (property.Parent?.Parent is JProperty parent && parent.Name.Equals("QualityProfileMappings", StringComparison.OrdinalIgnoreCase))
+                continue;
             if (property.Value.Type != JTokenType.String ||
                 !Regex.IsMatch(property.Name, SensitiveKeyPattern, RegexOptions.IgnoreCase))
                 continue;
@@ -77,27 +80,6 @@ public static class WebUIAuthHelpers
         return CryptographicOperations.FixedTimeEquals(aHash, bHash);
     }
 
-    /// <summary>Returns true for wildcard listener addresses.</summary>
-    public static bool IsPublicBindHost(string? host) =>
-        host is "0.0.0.0" or "::" or "[::]";
-
-    /// <summary>
-    /// qBitrr: when AuthDisabled + public bind and AllowInsecureExposure is explicitly false, refuse.
-    /// Missing key (null) is legacy warn-only.
-    /// </summary>
-    public static string? CheckInsecureExposure(WebUIConfig webUi)
-    {
-        if (!webUi.AuthDisabled || !IsPublicBindHost(webUi.Host))
-            return null;
-        if (webUi.AllowInsecureExposure is null or true)
-            return null;
-        return
-            $"WebUI authentication is disabled while listening on a public interface ({webUi.Host}) " +
-            "and WebUI.AllowInsecureExposure is false. Set AllowInsecureExposure = true to acknowledge " +
-            "that the full admin API is reachable without credentials; bind WebUI.Host to 127.0.0.1; " +
-            "or set AuthDisabled = false.";
-    }
-
     public static string? GetBearerToken(HttpRequest request)
     {
         var values = request.Headers.Authorization;
@@ -132,6 +114,7 @@ public static class WebUIAuthHelpers
         if (path.Equals("/web/meta", StringComparison.OrdinalIgnoreCase)) return true;
         if (path.Equals("/web/login", StringComparison.OrdinalIgnoreCase) && (method == "GET" || method == "POST")) return true;
         if (path.Equals("/web/session", StringComparison.OrdinalIgnoreCase) && method == "GET") return true;
+        if (path.Equals("/web/listener-proof", StringComparison.OrdinalIgnoreCase) && method == "GET") return true;
         if (path.Equals("/web/token", StringComparison.OrdinalIgnoreCase) && method == "GET") return true;
         if (path.Equals("/web/auth/set-password", StringComparison.OrdinalIgnoreCase) && method == "POST") return true;
         // The OIDC handler processes callbacks before this access check.
@@ -148,6 +131,9 @@ public static class WebUIAuthHelpers
         string? setupToken,
         bool isAuthenticated,
         string? bearerOrQueryToken)
+        => IsSetPasswordAllowed(cfg.WebUI, setupToken, isAuthenticated, bearerOrQueryToken);
+
+    internal static bool IsSetPasswordAllowed(WebUIConfig web, string? setupToken, bool isAuthenticated, string? bearerOrQueryToken)
     {
         if (isAuthenticated)
             return true;
@@ -155,9 +141,9 @@ public static class WebUIAuthHelpers
         // WebUI.Token as Bearer/query is for /api/* auth. Allow it for first-time bootstrap only;
         // password resets require setupToken (env) or an authenticated session.
         if (!string.IsNullOrWhiteSpace(bearerOrQueryToken)
-            && !string.IsNullOrWhiteSpace(cfg.WebUI.Token)
-            && TokenEquals(bearerOrQueryToken, cfg.WebUI.Token)
-            && string.IsNullOrEmpty(cfg.WebUI.PasswordHash))
+            && !string.IsNullOrWhiteSpace(web.Token)
+            && TokenEquals(bearerOrQueryToken, web.Token)
+            && string.IsNullOrEmpty(web.PasswordHash))
             return true;
 
         if (string.IsNullOrWhiteSpace(setupToken))
@@ -169,9 +155,9 @@ public static class WebUIAuthHelpers
             return true;
 
         // WebUI.Token in setupToken is bootstrap-only; password resets require TORRENTARR_SETUP_TOKEN.
-        if (!string.IsNullOrWhiteSpace(cfg.WebUI.Token)
-            && TokenEquals(setupToken, cfg.WebUI.Token)
-            && string.IsNullOrEmpty(cfg.WebUI.PasswordHash))
+        if (!string.IsNullOrWhiteSpace(web.Token)
+            && TokenEquals(setupToken, web.Token)
+            && string.IsNullOrEmpty(web.PasswordHash))
             return true;
 
         return false;

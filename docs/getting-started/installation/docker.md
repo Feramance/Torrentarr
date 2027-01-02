@@ -257,8 +257,8 @@ docker rm torrentarr
 # Run the docker run command again
 ```
 
-!!! tip "Auto-Updates"
-    Torrentarr has a built-in auto-update feature that works in Docker. It will pull the latest image and restart the container automatically if configured.
+!!! tip "Docker updates"
+    Torrentarr can show when a new release is available, but its built-in updater cannot update Docker installations. Pull the updated image and recreate the container using the commands above or your container manager, keeping the existing volume mappings and configuration.
 
 ## Troubleshooting Quick Reference
 
@@ -295,7 +295,7 @@ docker exec torrentarr ls -la /downloads
 
 **Network connectivity:**
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "qbittorrent"  # Use container name
 Port = 8080
 
@@ -340,17 +340,7 @@ services:
 
 ### Resource Limits
 
-Limit CPU and memory usage:
-
-```yaml
-services:
-  torrentarr:
-    deploy:
-      resources:
-        limits:
-          cpus: '0.5'
-          memory: 512M
-```
+Docker resource limits are optional. If required for your host, size them from measured startup/catalog-refresh peaks and sustained CPU usage with all enabled workers. A low memory cap can kill a worker; a low CPU quota can delay protection and recovery. Confirm ordinary and peak processing after applying limits.
 
 ### Health Checks
 

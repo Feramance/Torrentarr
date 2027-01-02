@@ -171,7 +171,7 @@ Need assistance with installation?
 
 - [Troubleshooting Guide →](../../troubleshooting/index.md)
 - [FAQ →](../../faq.md)
-- [GitHub Discussions](https://github.com/Feramance/Torrentarr/discussions)
+- [GitHub Issues](https://github.com/Feramance/Torrentarr/issues)
 - [Docker Issues →](../../troubleshooting/docker.md)
 
 ## Next Steps

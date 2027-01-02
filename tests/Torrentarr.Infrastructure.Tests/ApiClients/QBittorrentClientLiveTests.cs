@@ -26,7 +26,7 @@ public class QBittorrentClientLiveTests : IAsyncLifetime
             return;
         }
 
-        var qbit = config.QBitInstances.GetValueOrDefault("qBit") ?? config.QBitInstances.Values.FirstOrDefault();
+        var qbit = config.TorrentClients.GetValueOrDefault("qBit") ?? config.TorrentClients.Values.FirstOrDefault();
         if (qbit == null) { _skipReason = "No qBit instance found in config — skipping live test."; return; }
 
         _client = new QBittorrentClient(
@@ -50,7 +50,7 @@ public class QBittorrentClientLiveTests : IAsyncLifetime
             if (!File.Exists(path)) return null;
 
             var config = new ConfigurationLoader(path).Load();
-            var primary = config.QBitInstances.GetValueOrDefault("qBit") ?? config.QBitInstances.Values.FirstOrDefault();
+            var primary = config.TorrentClients.GetValueOrDefault("qBit") ?? config.TorrentClients.Values.FirstOrDefault();
             return primary == null || primary.Host == "CHANGE_ME" ? null : config;
         }
         catch

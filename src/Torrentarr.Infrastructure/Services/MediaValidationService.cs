@@ -4,7 +4,6 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Globalization;
-using System.Text.RegularExpressions;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Services;
 using Microsoft.Extensions.Logging;
@@ -22,13 +21,29 @@ public class MediaValidationService : IMediaValidationService
     private readonly IOperationalIssueReporter? _issues;
     private readonly string _ffprobePath;
     private readonly string _ffprobeVersionPath;
-    private readonly HashSet<string> _probedFiles = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _mediaExtensions = new(StringComparer.OrdinalIgnoreCase)
+    internal static string ProbeDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "torrentarr");
+    internal static string ProbeExecutableName => OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe";
+    internal const string ProbeVersionName = "ffprobe_info.json";
+    private static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm",
-        ".mp3", ".flac", ".wav", ".aac", ".ogg", ".m4a", ".wma",
-        ".m2ts", ".ts", ".vob", ".mpg", ".mpeg"
+        ".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m2ts", ".ts", ".vob", ".mpg", ".mpeg",
+        ".m4v", ".mts", ".m2v", ".ogm", ".ogv", ".3gp", ".3g2", ".asf", ".avc", ".divx", ".dv", ".dvr-ms",
+        ".fli", ".mk3d", ".nsv", ".nuv", ".pva", ".qt", ".rm", ".rmvb", ".svq3", ".ty", ".viv", ".vp3", ".wtv", ".xvid", ".bivx"
     };
+    private static readonly HashSet<string> AudioExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".mp3", ".flac", ".wav", ".aac", ".ogg", ".m4a", ".wma", ".opus", ".aiff", ".alac", ".ape", ".dsf",
+        ".dff", ".wv", ".wavpack", ".mp2", ".m4b", ".m4p", ".mp4a", ".oga", ".aif", ".aifc", ".vorbis"
+    };
+
+    // Only self-contained demuxers may read an untrusted native payload. Playlist/manifest
+    // formats (concat, HLS, SDP, DASH, image sequences, scripts) can open other paths.
+    // Unsupported formats remain an inconclusive probe, never deletion evidence.
+    private const string SelfContainedDemuxers = "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,asf,flv,ogg,mpegts,mpegtsraw,mpeg,mpegvideo,h264,hevc,m4v,mjpeg,dv,flic,nsv,nuv,pva,rm,ty,vivo,wtv,"
+        + "aac,ac3,eac3,dts,dtshd,flac,mp3,wav,aiff,ape,dsf,iff,wv,amr,au,caf,tta,"
+        + "png_pipe,jpeg_pipe,bmp_pipe,tiff_pipe,webp_pipe,gif,apng,ico";
+
+    internal static bool RequiresProbe(string path) => VideoExtensions.Contains(Path.GetExtension(path)) || AudioExtensions.Contains(Path.GetExtension(path));
 
     public bool IsFFprobeAvailable => File.Exists(_ffprobePath);
 
@@ -46,8 +61,8 @@ public class MediaValidationService : IMediaValidationService
         _config = config;
         _issues = issues;
 
-        _ffprobePath = Path.Combine(appDataPath, RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "ffprobe.exe" : "ffprobe");
-        _ffprobeVersionPath = Path.Combine(appDataPath, "ffprobe_info.json");
+        _ffprobePath = Path.Combine(appDataPath, ProbeExecutableName);
+        _ffprobeVersionPath = Path.Combine(appDataPath, ProbeVersionName);
     }
 
     public async Task<MediaValidationResult> ValidateFileAsync(string filePath, CancellationToken cancellationToken = default)
@@ -73,13 +88,6 @@ public class MediaValidationService : IMediaValidationService
             return result;
         }
 
-        if (_probedFiles.Contains(filePath))
-        {
-            result.IsValid = true;
-            _logger.LogTrace("File already probed: {File}", filePath);
-            return result;
-        }
-
         if (filePath.EndsWith(".!qB", StringComparison.OrdinalIgnoreCase))
         {
             result.IsValid = false;
@@ -97,7 +105,7 @@ public class MediaValidationService : IMediaValidationService
             return result;
         }
 
-        if (!_mediaExtensions.Contains(extension))
+        if (!RequiresProbe(filePath))
         {
             result.IsValid = true;
             result.IsMediaFile = false;
@@ -107,7 +115,9 @@ public class MediaValidationService : IMediaValidationService
 
         try
         {
-            var probeResult = await RunFFprobeAsync(filePath, cancellationToken);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromMinutes(1));
+            var probeResult = await RunFFprobeAsync(filePath, timeout.Token);
 
             if (probeResult == null)
             {
@@ -117,17 +127,23 @@ public class MediaValidationService : IMediaValidationService
                 return result;
             }
 
+            var stream = RecognizedStream(probeResult, extension);
+            if (stream == null)
+            {
+                result.ErrorMessage = "File contains no usable stream of the expected media type.";
+                await ReportValidationFailureAsync(result, FailureDiagnostics.Create("ffprobe", "validate media", "media-rejected"), cancellationToken);
+                return result;
+            }
             result.IsValid = true;
             result.IsMediaFile = true;
             result.Format = probeResult.Format?.FormatName;
             result.Duration = ParseDuration(probeResult.Format?.Duration);
-            result.Codec = probeResult.Streams?.FirstOrDefault()?.CodecName;
-            result.Width = probeResult.Streams?.FirstOrDefault()?.Width;
-            result.Height = probeResult.Streams?.FirstOrDefault()?.Height;
+            result.Codec = stream.CodecName;
+            result.Width = stream.Width;
+            result.Height = stream.Height;
 
             if (_issues != null) await _issues.ResolveAsync(ProbeIssue, cancellationToken);
             if (_issues != null) await _issues.ResolveAsync(FileIssue(filePath), cancellationToken);
-            _probedFiles.Add(filePath);
             _logger.LogTrace("Validated media file: {File} (Format: {Format}, Duration: {Duration})",
                 filePath, result.Format, result.Duration);
         }
@@ -137,23 +153,59 @@ public class MediaValidationService : IMediaValidationService
             result.IsValid = false;
             result.ErrorMessage = ex.Message;
             var failure = FailureDiagnostics.FromException(ex, "ffprobe", "validate media");
-            if (ex.Message.Contains("Invalid data found when processing input", StringComparison.OrdinalIgnoreCase))
+            if (ex is DefinitivelyRejectedMediaException)
                 failure = FailureDiagnostics.Create("ffprobe", "validate media", "media-rejected");
-            else if (failure.Cause == "unknown" || failure.Cause == "malformed-response")
+            else if (ex is ProbeExecutionException or InvalidDataException || failure.Cause == "unknown" || failure.Cause == "malformed-response")
                 failure = FailureDiagnostics.Create("ffprobe", "validate media", "probe-execution");
             await ReportValidationFailureAsync(result, failure, cancellationToken);
 
-            if (ex.Message.Contains("Invalid data found when processing input"))
-            {
-                _logger.LogWarning("Invalid media file: {File}", filePath);
-            }
-            else
+            if (failure.Cause != "media-rejected")
             {
                 _logger.LogError(ex, "Error probing file: {File}", filePath);
             }
         }
 
         return result;
+    }
+
+    private static FFprobeStream? RecognizedStream(FFprobeResult result, string extension)
+    {
+        if (result.Streams == null || string.IsNullOrWhiteSpace(result.Format?.FormatName) || result.Error != null)
+            throw new InvalidDataException("FFprobe did not return a complete format and stream inventory.");
+        var video = VideoExtensions.Contains(extension);
+        if (result.Format.FormatName.Split(',').Any(name => name is "concat" or "hls" or "dash" or "sdp" or "webm_dash_manifest" or "avisynth"))
+            throw new InvalidDataException("FFprobe returned an indirect media format.");
+        if (result.Streams.Any(stream => stream == null || stream.CodecType is not ("video" or "audio" or "subtitle" or "data" or "attachment")
+                || stream.CodecType == (video ? "video" : "audio") && (string.IsNullOrWhiteSpace(stream.CodecName)
+                    || video && (stream.Width == null || stream.Height == null || stream.Disposition?.AttachedPicture == null))))
+            throw new InvalidDataException("FFprobe returned incomplete stream metadata.");
+        // FFprobe exposes standalone still/animated image demuxers as video streams. A PNG
+        // renamed to .mkv is not a movie; a genuine MOV/AVI containing MJPEG remains valid.
+        if (video && result.Format.FormatName.Split(',').Any(name => name.EndsWith("_pipe", StringComparison.OrdinalIgnoreCase)
+                || name is "image2" or "image2pipe" or "gif" or "apng" or "ico")) return null;
+        return result.Streams.FirstOrDefault(stream => video
+            ? stream.CodecType == "video" && stream.Width > 0 && stream.Height > 0 && stream.Disposition?.AttachedPicture == 0
+            : stream.CodecType == "audio");
+    }
+
+    public async Task<bool?> RecognizePartialMediaAsync(string verifiedPrefixPath, CancellationToken cancellationToken = default)
+    {
+        if (!IsFFprobeAvailable || !RequiresProbe(verifiedPrefixPath)) return null;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        budget.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            var result = await RunFFprobeAsync(verifiedPrefixPath, budget.Token);
+            return result == null ? null : RecognizedStream(result, Path.GetExtension(verifiedPrefixPath)) != null;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (DefinitivelyRejectedMediaException) { return false; }
+        catch (Exception ex) when (ex is not OperationCanceledException || budget.IsCancellationRequested)
+        {
+            // Missing bytes or an unrecognized header cannot establish invalid media.
+            _logger.LogDebug("Preliminary media probe is inconclusive ({ErrorType})", ex.GetType().Name);
+            return null;
+        }
     }
 
     private static OperationalIssueReport FileIssue(string path) => new("media.inspection", "automation",
@@ -163,93 +215,17 @@ public class MediaValidationService : IMediaValidationService
     private async Task ReportValidationFailureAsync(MediaValidationResult result, FailureDiagnosis failure, CancellationToken ct)
     {
         result.Failure = failure;
+        if (failure.Cause == "media-rejected")
+        {
+            // A definitive negative verdict completed inspection; cleanup is governed separately.
+            _logger.LogDebug("Media rejected by completed inspection: {File}", DiagnosticText.Safe(result.FilePath));
+            if (_issues != null) await _issues.ResolveAsync(FileIssue(result.FilePath), ct);
+            return;
+        }
         _logger.LogWarning("Media inspection: {Summary}; cause={Cause}; file={File}; existing cleanup policy is unchanged",
             failure.Summary, failure.Cause, DiagnosticText.Safe(result.FilePath));
         if (_issues != null) await _issues.ReportAsync(FileIssue(result.FilePath).WithFailure(failure)
             .WithEvidence($"File={DiagnosticText.Safe(result.FilePath)}; IsValid={result.IsValid}; {failure.Summary}"), ct);
-    }
-
-    public async Task<DirectoryValidationResult> ValidateDirectoryAsync(
-        string directoryPath,
-        CancellationToken cancellationToken = default,
-        IReadOnlyCollection<string>? extensionAllowlist = null)
-    {
-        var result = new DirectoryValidationResult { DirectoryPath = directoryPath };
-
-        if (!Directory.Exists(directoryPath))
-        {
-            result.Failure = FailureDiagnostics.Create("storage", "enumerate media", "storage-access");
-            if (_issues != null) await _issues.ReportAsync(FileIssue(directoryPath).WithFailure(result.Failure), cancellationToken);
-            _logger.LogWarning("Directory not found: {Directory}", directoryPath);
-            return result;
-        }
-
-        string[] files;
-        try { files = Directory.GetFiles(directoryPath, "*.*", SearchOption.AllDirectories); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            if (_issues != null) await _issues.ReportAsync(FileIssue(directoryPath)
-                .WithFailure(ex, "storage", "enumerate media"), cancellationToken);
-            throw;
-        }
-        if (_issues != null) await _issues.ResolveAsync(FileIssue(directoryPath), cancellationToken);
-        result.TotalFiles = files.Length;
-
-        foreach (var file in files)
-        {
-            var fileName = Path.GetFileName(file);
-
-            if (fileName is "desktop.ini" or ".DS_Store")
-                continue;
-
-            var extension = Path.GetExtension(file);
-            if (extension.Equals(".parts", StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            if (extensionAllowlist != null && extensionAllowlist.Count > 0 &&
-                !MatchesExtensionAllowlist(file, extensionAllowlist))
-                continue;
-
-            var validationResult = await ValidateFileAsync(file, cancellationToken);
-            result.Results.Add(validationResult);
-
-            // qBitrr folder_cleanup: ebooks/comics and missing-ffprobe count as valid
-            if (validationResult.IsValid)
-                result.ValidFiles++;
-            else
-                result.InvalidFiles++;
-        }
-
-        _logger.LogInformation("Directory validation complete: {Directory} - {Valid}/{Total} valid media files",
-            directoryPath, result.ValidFiles, result.TotalFiles);
-
-        return result;
-    }
-
-    internal static bool MatchesExtensionAllowlist(string filePath, IReadOnlyCollection<string> allowlist)
-    {
-        var ext = Path.GetExtension(filePath);
-        foreach (var allowed in allowlist)
-        {
-            if (string.IsNullOrWhiteSpace(allowed))
-                continue;
-            if (string.Equals(allowed, ext, StringComparison.OrdinalIgnoreCase))
-                return true;
-            var dotted = allowed.StartsWith('.') ? allowed : "." + allowed;
-            if (string.Equals(dotted, ext, StringComparison.OrdinalIgnoreCase))
-                return true;
-            try
-            {
-                if (Regex.IsMatch(ext, "^(?:" + allowed + ")$", RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(100)))
-                    return true;
-            }
-            catch (ArgumentException)
-            {
-                // skip invalid regex patterns
-            }
-            catch (RegexMatchTimeoutException) { }
-        }
-        return false;
     }
 
     public async Task<bool> UpdateFFprobeAsync(CancellationToken cancellationToken = default)
@@ -290,22 +266,7 @@ public class MediaValidationService : IMediaValidationService
             _logger.LogInformation("Downloading ffprobe from: {Url}", downloadUrl);
             await DownloadAndExtractAsync(downloadUrl, cancellationToken);
 
-            await File.WriteAllTextAsync(_ffprobeVersionPath,
-                JsonSerializer.Serialize(new { version = latestVersion.Version }), cancellationToken);
-
-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            {
-                try
-                {
-                    File.SetUnixFileMode(_ffprobePath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-                        UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Failed to set ffprobe permissions");
-                }
-            }
+            ConfigMutationGuard.WriteAtomic(_ffprobeVersionPath, JsonSerializer.Serialize(new { version = latestVersion.Version }));
 
             if (_issues != null) await _issues.ResolveAsync(UpdateIssue, cancellationToken);
             _logger.LogInformation("FFprobe updated to version {Version}", latestVersion.Version);
@@ -325,7 +286,8 @@ public class MediaValidationService : IMediaValidationService
         var startInfo = new ProcessStartInfo
         {
             FileName = _ffprobePath,
-            Arguments = $"-v error -print_format json -show_format -show_streams \"{filePath}\"",
+            ArgumentList = { "-v", "error", "-protocol_whitelist", "file,pipe", "-format_whitelist", SelfContainedDemuxers, "-print_format", "json", "-show_error", "-show_entries",
+                "format=format_name,duration:stream=codec_name,codec_type,width,height:stream_disposition=attached_pic:error=code,string", "-i", filePath },
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
@@ -334,21 +296,53 @@ public class MediaValidationService : IMediaValidationService
 
         using var process = new Process { StartInfo = startInfo };
         process.Start();
-
-        var outputTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        var errorTask = process.StandardError.ReadToEndAsync(cancellationToken);
-        await Task.WhenAll(outputTask, errorTask);
-        var output = await outputTask;
-        var error = await errorTask;
-
-        await process.WaitForExitAsync(cancellationToken);
-
-        if (process.ExitCode != 0)
+        try
         {
-            throw new Exception($"ffprobe failed: {error}");
-        }
+            using var readers = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var outputTask = ReadProbeOutputAsync(process.StandardOutput, 256 * 1024, readers);
+            var errorTask = ReadProbeOutputAsync(process.StandardError, 32 * 1024, readers);
+            await Task.WhenAll(outputTask, errorTask);
+            await process.WaitForExitAsync(cancellationToken);
 
-        return JsonSerializer.Deserialize<FFprobeResult>(output);
+            var result = JsonSerializer.Deserialize<FFprobeResult>(await outputTask);
+            if (process.ExitCode != 0)
+            {
+                // Only the structured AVERROR_INVALIDDATA code is definitive. A path or
+                // unrelated diagnostic containing the message is never proof of corruption.
+                if (result?.Error?.Code == -1094995529) throw new DefinitivelyRejectedMediaException();
+                throw new ProbeExecutionException($"FFprobe exited with status {process.ExitCode} without a definitive invalid-media result.");
+            }
+            return result;
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                try { process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) { }
+                await process.WaitForExitAsync(CancellationToken.None);
+            }
+        }
+    }
+
+    private sealed class DefinitivelyRejectedMediaException() : IOException("FFprobe reported invalid media data.");
+    private sealed class ProbeExecutionException(string message) : IOException(message);
+
+    private static async Task<string> ReadProbeOutputAsync(StreamReader reader, int limit, CancellationTokenSource cancellation)
+    {
+        try
+        {
+            var result = new System.Text.StringBuilder();
+            var buffer = new char[4096];
+            int count;
+            while ((count = await reader.ReadAsync(buffer.AsMemory(), cancellation.Token)) != 0)
+            {
+                if (result.Length + count > limit) throw new InvalidDataException("FFprobe output exceeded the inspection budget.");
+                result.Append(buffer, 0, count);
+            }
+            return result.ToString();
+        }
+        catch { cancellation.Cancel(); throw; }
     }
 
     private string GetCurrentVersion()
@@ -419,34 +413,114 @@ public class MediaValidationService : IMediaValidationService
     private async Task DownloadAndExtractAsync(string url, CancellationToken cancellationToken)
     {
         using var client = new HttpClient();
-        var zipData = await client.GetByteArrayAsync(url, cancellationToken);
-
         var tempPath = Path.Combine(Path.GetTempPath(), $"ffprobe-{Guid.NewGuid()}.zip");
-        await File.WriteAllBytesAsync(tempPath, zipData, cancellationToken);
+        await DownloadAndInstallProbeAsync(client, url, tempPath, _ffprobePath, VerifyProbeAsync, cancellationToken);
+    }
 
+    internal static async Task DownloadAndInstallProbeAsync(HttpClient client, string url, string tempPath, string destination,
+        Func<string, CancellationToken, Task> verify, CancellationToken ct)
+    {
+        var created = false;
         try
         {
-            using var archive = ZipFile.OpenRead(tempPath);
-            var ffprobeEntry = archive.Entries.FirstOrDefault(e =>
-                e.Name.StartsWith("ffprobe", StringComparison.OrdinalIgnoreCase));
-
-            if (ffprobeEntry != null)
+            // ResponseHeadersRead alone limits only the headers; retain the original download timeout for the entire body.
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(_ffprobePath)!);
-                ffprobeEntry.ExtractToFile(_ffprobePath, overwrite: true);
+                deadline.CancelAfter(client.Timeout);
+                using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+                response.EnsureSuccessStatusCode();
+                var limit = client.MaxResponseContentBufferSize;
+                var expected = response.Content.Headers.ContentLength;
+                if (expected > limit) throw new IOException("The ffprobe archive exceeds the download size limit.");
+                await using (var target = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                    81920, FileOptions.Asynchronous | FileOptions.SequentialScan))
+                {
+                    created = true;
+                    await using var body = await response.Content.ReadAsStreamAsync(deadline.Token);
+                    var buffer = new byte[81920];
+                    long received = 0;
+                    // Preserve GetByteArrayAsync's size ceiling even when Content-Length is absent or inaccurate.
+                    while (true)
+                    {
+                        var count = await body.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, limit - received + 1)), deadline.Token);
+                        if (count == 0) break;
+                        if (count > limit - received) throw new IOException("The ffprobe archive exceeds the download size limit.");
+                        await target.WriteAsync(buffer.AsMemory(0, count), deadline.Token);
+                        received += count;
+                    }
+                    if (expected.HasValue && received != expected.Value)
+                        throw new IOException("The downloaded ffprobe archive is incomplete.");
+                    await target.FlushAsync(deadline.Token);
+                }
+                deadline.Token.ThrowIfCancellationRequested();
             }
+            using var archive = ZipFile.OpenRead(tempPath);
+            await InstallProbeArchiveAsync(archive, destination, verify, ct);
+        }
+        finally { if (created) File.Delete(tempPath); }
+    }
+
+    internal static async Task InstallProbeArchiveAsync(ZipArchive archive, string destination,
+        Func<string, CancellationToken, Task> verify, CancellationToken ct)
+    {
+        var name = Path.GetFileName(destination);
+        var entries = archive.Entries.Where(entry => entry.Name.Equals(name, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+        if (entries is not [var binary] || binary.Length == 0)
+            throw new InvalidDataException("The update must contain exactly one non-empty ffprobe executable.");
+
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        var stage = Path.Combine(Path.GetDirectoryName(destination)!, $".ffprobe-{Guid.NewGuid():N}{Path.GetExtension(destination)}");
+        try
+        {
+            await using (var source = binary.Open())
+            await using (var target = new FileStream(stage, FileMode.CreateNew, FileAccess.Write))
+            {
+                await source.CopyToAsync(target, ct);
+                if (target.Length != binary.Length)
+                    throw new InvalidDataException("The staged ffprobe copy is incomplete.");
+            }
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(stage, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                    | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            await verify(stage, ct);
+            ct.ThrowIfCancellationRequested();
+            File.Move(stage, destination, overwrite: true);
+        }
+        finally { File.Delete(stage); }
+    }
+
+    internal static async Task VerifyProbeAsync(string stage, CancellationToken ct)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TimeSpan.FromSeconds(5));
+        using var process = Process.Start(new ProcessStartInfo(stage)
+        {
+            ArgumentList = { "-version" },
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            CreateNoWindow = true
+        }) ?? throw new IOException("Unable to start the staged ffprobe.");
+        try
+        {
+            var line = await process.StandardOutput.ReadLineAsync(limit.Token);
+            await process.WaitForExitAsync(limit.Token);
+            if (process.ExitCode != 0 || line?.StartsWith("ffprobe version ", StringComparison.Ordinal) != true)
+                throw new IOException("The staged ffprobe did not pass its version check.");
         }
         finally
         {
-            if (File.Exists(tempPath))
-                File.Delete(tempPath);
+            if (!process.HasExited)
+            {
+                try { process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) { }
+                await process.WaitForExitAsync(CancellationToken.None);
+            }
         }
     }
 
     private static string GetAppDataPath()
     {
-        var homePath = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var configPath = Path.Combine(homePath, ".config", "torrentarr");
+        var configPath = ProbeDirectory;
 
         if (!Directory.Exists(configPath))
             Directory.CreateDirectory(configPath);
@@ -454,7 +528,7 @@ public class MediaValidationService : IMediaValidationService
         return configPath;
     }
 
-    private static readonly OperationalIssueReport ProbeIssue = new("media.validation-unavailable", "automation", "Media inspection is unavailable",
+    internal static readonly OperationalIssueReport ProbeIssue = new("media.validation-unavailable", "automation", "Media inspection is unavailable",
         "Files are accepted without ffprobe inspection.", "Install ffprobe or enable its automatic update, then validate a media file.", Severity: "warning", Target: "config");
     private static readonly OperationalIssueReport UpdateIssue = new("ffprobe.update", "system", "ffprobe update failed",
         "Media inspection may be unavailable or out of date.", "Check network access and the ffprobe installation directory.", Target: "logs");
@@ -474,6 +548,14 @@ public class MediaValidationService : IMediaValidationService
         public FFprobeFormat? Format { get; set; }
         [JsonPropertyName("streams")]
         public List<FFprobeStream>? Streams { get; set; }
+        [JsonPropertyName("error")]
+        public FFprobeError? Error { get; set; }
+    }
+
+    private sealed class FFprobeError
+    {
+        [JsonPropertyName("code")]
+        public int? Code { get; set; }
     }
 
     private class FFprobeFormat
@@ -488,10 +570,20 @@ public class MediaValidationService : IMediaValidationService
     {
         [JsonPropertyName("codec_name")]
         public string? CodecName { get; set; }
+        [JsonPropertyName("codec_type")]
+        public string? CodecType { get; set; }
+        [JsonPropertyName("disposition")]
+        public FFprobeDisposition? Disposition { get; set; }
         [JsonPropertyName("width")]
         public int? Width { get; set; }
         [JsonPropertyName("height")]
         public int? Height { get; set; }
+    }
+
+    private class FFprobeDisposition
+    {
+        [JsonPropertyName("attached_pic")]
+        public int? AttachedPicture { get; set; }
     }
 
     private class FFprobeVersionInfo

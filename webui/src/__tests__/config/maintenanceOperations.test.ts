@@ -7,11 +7,11 @@ import {
 } from "../../config/maintenanceOperations";
 import type { MaintenanceOperationResult } from "../../api/types";
 
-it("keeps all ten tools in three compact groups", () => {
-  expect(maintenanceOperations).toHaveLength(10);
+it("keeps all eleven tools in three compact groups", () => {
+  expect(maintenanceOperations).toHaveLength(11);
   expect(
     new Set(maintenanceOperations.map((tool) => tool.operation)).size,
-  ).toBe(10);
+  ).toBe(11);
   expect(maintenanceCategories).toEqual([
     "Recovery",
     "Organization",
@@ -33,6 +33,9 @@ it("distinguishes unchecked, empty, available, blocked and incomplete results", 
   };
   expect(inspectionOutcome()).toBe("Not checked");
   expect(inspectionOutcome(result)).toBe("Nothing found");
+  expect(inspectionOutcome({ ...result, state: "partial" })).toBe(
+    "Inspection continues",
+  );
   expect(inspectionOutcome({ ...result, actionable: 1 })).toBe(
     "Changes available",
   );
@@ -72,6 +75,19 @@ it("names concrete tag and category changes", () => {
   ).toBe(
     "Permanently delete content and remove torrent entry (recycling disabled)",
   );
+  expect(
+    maintenanceActionTitle({
+      ...action,
+      kind: "DeleteExpiredRecycleItem",
+      arguments: { emptyDirectory: "true" },
+    }),
+  ).toBe("Remove empty expired recycle directory");
+  expect(
+    maintenanceActionTitle({
+      ...action,
+      kind: "DeleteExpiredRecycleItem",
+    }),
+  ).toBe("Permanently delete expired recycle files");
   expect(
     maintenanceActionTitle({
       ...action,

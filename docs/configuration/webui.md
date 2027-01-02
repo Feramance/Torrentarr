@@ -1,5 +1,11 @@
 # WebUI Configuration
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
+
+Host and standalone WebUI cannot share a data directory at the same time: both publish
+configuration and initialize the SQLite schema. Use the Host's built-in UI or give the
+standalone instance a separate data directory.
+
 Configure Torrentarr's modern React-based web interface for monitoring and managing your Torrentarr instance.
 
 ---
@@ -136,6 +142,12 @@ sudo netstat -tulpn | grep 6969
 Port = 6970
 ```
 
+When a live listener change fails to bind, Torrentarr keeps serving the previous
+address for the current process. The failed address is still saved in the
+configuration. Correct the saved address before restarting Torrentarr, or free
+the occupied port first. A change to the bind IP on the same port requires a
+restart.
+
 ---
 
 ## Token
@@ -196,7 +208,7 @@ curl -H "Authorization: Bearer my-secure-token-12345" \
 
 ## Authentication
 
-When **AuthDisabled** = `true` (default for existing configs), there is no login screen; the WebUI and API are protected only by the Token (or are public if Token was empty and has not yet been auto-generated). When **AuthDisabled** = `false`, browser users must either log in (local username/password and/or OIDC) or present the Bearer token. At least one of **LocalAuthEnabled** or **OIDCEnabled** should be true so the login page can offer a sign-in method.
+When **AuthDisabled** = `true` (default for existing configs), there is no login screen; the WebUI and administrative `/web/*` endpoints are open. Direct `/api/*` requests still require the token. A non-loopback IP bind requires `AllowInsecureExposure = true` when authentication is disabled, or logs a warning if the setting is omitted by an existing configuration. When **AuthDisabled** = `false`, browser users must either log in (local username/password and/or OIDC) or present the Bearer token. At least one of **LocalAuthEnabled** or **OIDCEnabled** should be true so the login page can offer a sign-in method.
 
 **New installs:** If Torrentarr creates the config file on first run (it did not exist before), the generated config has **AuthDisabled = false** and **LocalAuthEnabled = true**. Users see a welcome screen to set an admin username and password before accessing the rest of the WebUI. Existing configs are unchanged unless you edit auth settings.
 
@@ -302,7 +314,7 @@ Optional array of exact HTTP(S) browser origins, without paths, trailing slashes
 
 ## Complete Configuration Examples
 
-### Example 1: Default (Public Access)
+### Example 1: Intentional Public Access
 
 ```toml
 [WebUI]
@@ -310,6 +322,7 @@ Host = "0.0.0.0"
 Port = 6969
 Token = ""  # Auto-generated at startup if empty
 AuthDisabled = true
+AllowInsecureExposure = true
 LiveArr = true
 
 Theme = "Dark"
@@ -322,23 +335,25 @@ ViewDensity = "Comfortable"
 
 ---
 
-### Example 2: Secured with Token
+### Example 2: Secured with Authentication
 
 ```toml
 [WebUI]
 Host = "0.0.0.0"
 Port = 6969
 Token = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6"
-AuthDisabled = true
+AuthDisabled = false
+LocalAuthEnabled = true
+AllowInsecureExposure = false
 LiveArr = true
 
 Theme = "Dark"
 ViewDensity = "Comfortable"
 ```
 
-**Access:** `http://localhost:6969/ui` (token handled automatically by WebUI)
+**Access:** `http://localhost:6969/ui` (sign in with local credentials; API clients send the bearer token)
 
-**Use case:** Exposed to internet or untrusted network.
+**Use case:** Access from an untrusted network, with HTTPS and appropriate network protections.
 
 ---
 
@@ -598,7 +613,7 @@ WebUI settings (Host, Port, Token) are read from `config.toml` only. Torrentarr 
    docker logs torrentarr | grep -i webui
 
    # Native
-   tail -f ~/logs/WebUI.log
+   tail -f "$LOG_DIR"/webui-$(date +%Y%m%d)*.log
    ```
 
 4. **Verify configuration:**
@@ -626,7 +641,7 @@ WebUI settings (Host, Port, Token) are read from `config.toml` only. Torrentarr 
 4. **Clear browser cache and cookies**
 5. **Check WebUI logs:**
    ```bash
-   tail -f ~/logs/WebUI.log | grep -i "401\|auth"
+   tail -f "$LOG_DIR"/webui-$(date +%Y%m%d)*.log | grep -i "401\|auth"
    ```
 
 For more authentication troubleshooting, see [WebUI Authentication](webui-authentication.md).

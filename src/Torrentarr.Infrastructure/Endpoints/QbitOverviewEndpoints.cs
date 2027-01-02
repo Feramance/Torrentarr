@@ -14,7 +14,7 @@ public static class QbitOverviewEndpoints
             TorrentStatisticsSnapshots snapshots, CancellationToken ct, string? instance, bool? summary_only, string? q) =>
         {
             using var operation = config.BeginOperation();
-            await registry.EnsureAllConnectedAsync(config.GetAllTorrentClients(), ct);
+            // Reconnection belongs to the background registry; the overview must report what it can observe.
             return Results.Ok(await QbitOverviewBuilder.BuildAsync(config, registry, instance, ct, snapshots, summary_only == true, q));
         });
 
@@ -26,7 +26,7 @@ public static class QbitOverviewEndpoints
 
             using var operation = config.BeginOperation();
             var result = await QbitOverviewBuilder.BuildTorrentPageAsync(config, registry, snapshots,
-                instance.Trim(), category.Trim(), page ?? 0, Math.Min(page_size ?? 50, 100), q, ct);
+                instance, category.Trim(), page ?? 0, Math.Min(page_size ?? 50, 100), q, ct);
             return result is null ? Results.NotFound(new { error = "Monitored category not found for this client." }) : Results.Ok(result);
         });
     }

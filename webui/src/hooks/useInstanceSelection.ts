@@ -6,6 +6,9 @@ import {
   type SetStateAction,
 } from "react";
 
+// Client IDs cannot contain | (the persisted state delimiter).
+export const TORRENT_AGGREGATE_SELECTION = "|aggregate";
+
 export interface InstanceSelectionProps {
   selectedInstance?: string;
   onSelectInstance?: (instance: string) => void;

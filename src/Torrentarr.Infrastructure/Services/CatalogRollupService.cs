@@ -154,7 +154,7 @@ public class CatalogRollupService
 
         foreach (var kvp in config.ArrInstances)
         {
-            var keys = ArrCatalogIdentity.QueryKeys(kvp);
+            var keys = ArrCatalogIdentity.QueryKeys(config, kvp.Key);
             switch (kvp.Value.Type?.ToLowerInvariant())
             {
                 case "radarr":
@@ -185,22 +185,6 @@ public class CatalogRollupService
         a.Missing + b.Missing,
         a.QualityMet + b.QualityMet,
         a.Requests + b.Requests);
-
-    public void Invalidate(string? instanceName = null)
-    {
-        if (instanceName is null)
-        {
-            _cache.Clear();
-            return;
-        }
-
-        var keys = _cache.Keys.Where(k =>
-            k.EndsWith($":{instanceName}", StringComparison.Ordinal)
-            || k.Contains($":{instanceName}|", StringComparison.Ordinal)
-            || k.Contains($"|{instanceName}", StringComparison.Ordinal)).ToList();
-        foreach (var k in keys)
-            _cache.Remove(k);
-    }
 
     private bool TryGetCache(string key, out object? snapshot)
     {

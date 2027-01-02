@@ -429,7 +429,7 @@ def determine_flags(
         author = str((pull.get("user") or {}).get("login") or "")
         if author == policy["managed_app_bot_login"]:
             flags.add("managed_n8n_app")
-        if (pull.get("head") or {}).get("repo", {}).get("full_name") != (
+        if ((pull.get("head") or {}).get("repo") or {}).get("full_name") != (
             pull.get("base") or {}
         ).get("repo", {}).get("full_name"):
             flags.add("fork_head")
@@ -575,9 +575,11 @@ def ensure_labels(api: GitHubAPI) -> None:
     for name, (color, description) in definitions.items():
         payload = {"name": name, "color": color, "description": description}
         if name in existing:
-            api.request(
-                "PATCH", f"/labels/{urllib.parse.quote(name, safe='')}", payload
-            )
+            label = existing[name]
+            if str(label.get("color", "")).lower() != color.lower() or label.get("description") != description:
+                api.request(
+                    "PATCH", f"/labels/{urllib.parse.quote(name, safe='')}", payload
+                )
         else:
             try:
                 api.request("POST", "/labels", payload)
@@ -595,23 +597,20 @@ def update_classification_labels(
     api: GitHubAPI, number: int, existing: Sequence[str], category: str, ready: bool
 ) -> None:
     """Replace prior managed type/state labels while preserving all other labels."""
-    retained = [
-        label
-        for label in existing
-        if not label.startswith("automation/type:")
-        and label
-        not in {"automation/classification:pending", "automation/classification:ready"}
-    ]
-    retained.append(CATEGORY_LABEL[category])
-    retained.append(
-        "automation/classification:ready"
-        if ready
-        else "automation/classification:pending"
-    )
-    # PUT is GitHub's set-labels operation. POST only adds labels and leaves
-    # stale managed state behind, which can produce both pending/ready or
-    # multiple type labels after reclassification.
-    api.request("PUT", f"/issues/{number}/labels", {"labels": sorted(set(retained))})
+    managed = {label for label in existing if label.startswith("automation/type:")
+               or label in {"automation/classification:pending", "automation/classification:ready"}}
+    desired = {CATEGORY_LABEL[category], "automation/classification:ready"
+               if ready else "automation/classification:pending"}
+    for label in sorted(managed - desired):
+        try:
+            api.request("DELETE", f"/issues/{number}/labels/{urllib.parse.quote(label, safe='')}")
+        except GitHubAPIError as error:
+            if error.status != 404:
+                raise
+    additions = sorted(desired - managed)
+    if additions:
+        api.request("POST", f"/issues/{number}/labels", {"labels": additions})
+
 
 
 def upsert_contract_comment(
@@ -628,9 +627,31 @@ def upsert_contract_comment(
         and MARKER_PREFIX in str(comment.get("body") or "")
     ]
     if owned:
+        previous = read_contract_comment(owned[-1])
+        if previous is not None and same_contract(previous, contract):
+            return
         api.request("PATCH", f"/issues/comments/{owned[-1]['id']}", {"body": body})
     else:
         api.request("POST", f"/issues/{number}/comments", {"body": body})
+
+
+def read_contract_comment(comment: Mapping[str, Any]) -> dict[str, Any] | None:
+    if (comment.get("user") or {}).get("login") != "github-actions[bot]":
+        return None
+    match = re.search(re.escape(MARKER_PREFIX) + r"([A-Za-z0-9_-]+) -->", str(comment.get("body") or ""))
+    if not match:
+        return None
+    try:
+        value = decode_contract(match.group(1))
+        return value if isinstance(value, dict) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def same_contract(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    return {key: value for key, value in left.items() if key != "generated_at"} == {
+        key: value for key, value in right.items() if key != "generated_at"
+    }
 
 
 def now_iso() -> str:
@@ -712,6 +733,8 @@ def classify_live_issue(api: GitHubAPI, number: int, policy: Mapping[str, Any]) 
 
 def create_check(api: GitHubAPI, head_sha: str, source_hint: str) -> int:
     """Create the in-progress PR classification check."""
+    if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        raise ValueError("Invalid pull request head revision")
     value = api.request(
         "POST",
         "/check-runs",
@@ -758,65 +781,91 @@ def current_base_sha(api: GitHubAPI, pull: Mapping[str, Any]) -> str:
     return base_sha
 
 
+def current_classifier_checks(api: GitHubAPI, head_sha: str) -> list[Mapping[str, Any]]:
+    result = api.request(
+        "GET", f"/commits/{head_sha}/check-runs?check_name={urllib.parse.quote(CHECK_NAME, safe='')}&filter=all&per_page=100"
+    )
+    return [check for check in result.get("check_runs", [])
+            if (check.get("app") or {}).get("slug") == "github-actions"]
+
+
+def pr_contract(api: GitHubAPI, number: int, pull: Mapping[str, Any], policy: Mapping[str, Any]) -> dict[str, Any]:
+    base_sha = current_base_sha(api, pull)
+    head_sha = str((pull.get("head") or {}).get("sha") or "")
+    files = api.pages(f"/pulls/{number}/files")
+    if len(files) != int(pull.get("changed_files", len(files))):
+        raise RuntimeError("Pull request file list is incomplete")
+    labels = labels_from_item(pull)
+    links = []
+    for linked_number in linked_issue_numbers(
+        str(pull.get("title") or ""), str(pull.get("body") or ""), number
+    ):
+        linked = current_issue_classification(api, linked_number)
+        if linked:
+            links.append(linked)
+    override = authorized_override(api, number, labels, PR_CATEGORIES)
+    category, evidence = classify_pr(pull, files, labels, links, policy, override)
+    policy_hash = policy_digest(policy)
+    source = digest(pr_digest_input(api.repository, pull, files, labels, links, policy_hash, base_sha))
+    flags = determine_flags(pull, files, policy, f"{pull.get('title') or ''}\n{pull.get('body') or ''}")
+    return contract("pull_request", category, flags, source, policy_hash, base_sha, head_sha, evidence)
+
+
+def verify_live_pr(api: GitHubAPI, number: int, policy: Mapping[str, Any]) -> bool:
+    pull = api.request("GET", f"/pulls/{number}")
+    if pull.get("state") != "open":
+        return False
+    result = pr_contract(api, number, pull, policy)
+    labels = labels_from_item(pull)
+    expected_type = CATEGORY_LABEL[result["category"]]
+    if "automation/classification:ready" not in labels or "automation/classification:pending" in labels:
+        return False
+    if {label for label in labels if label.startswith("automation/type:")} != {expected_type}:
+        return False
+    for comment in reversed(api.pages(f"/issues/{number}/comments")):
+        existing = read_contract_comment(comment)
+        if existing is not None:
+            if not same_contract(existing, result):
+                return False
+            checks = current_classifier_checks(api, result["head_sha"])
+            latest = max(checks, key=lambda check: check["id"], default={})
+            return (latest.get("status") == "completed" and latest.get("conclusion") == "success"
+                    and latest.get("external_id") == f"{CLASSIFIER_VERSION}:{result['source_digest']}")
+    return False
+
+
 def classify_live_pr(api: GitHubAPI, number: int, policy: Mapping[str, Any]) -> None:
     """Fetch, classify, and persist one pull-request contract and head check."""
     pull = api.request("GET", f"/pulls/{number}")
     head_sha = str((pull.get("head") or {}).get("sha") or "")
     check_id = create_check(api, head_sha, "pending")
     try:
-        base_sha = current_base_sha(api, pull)
-        files = api.pages(f"/pulls/{number}/files")
-        labels = labels_from_item(pull)
-        links = []
-        for linked_number in linked_issue_numbers(
-            str(pull.get("title") or ""), str(pull.get("body") or ""), number
-        ):
-            linked = current_issue_classification(api, linked_number)
-            if linked:
-                links.append(linked)
-        override = authorized_override(api, number, labels, PR_CATEGORIES)
-        category, evidence = classify_pr(pull, files, labels, links, policy, override)
-        policy_hash = policy_digest(policy)
-        source = digest(
-            pr_digest_input(
-                api.repository, pull, files, labels, links, policy_hash, base_sha
-            )
-        )
-        flags = determine_flags(
-            pull, files, policy, f"{pull.get('title') or ''}\n{pull.get('body') or ''}"
-        )
-        result = contract(
-            "pull_request",
-            category,
-            flags,
-            source,
-            policy_hash,
-            base_sha,
-            head_sha,
-            evidence,
-        )
+        for previous in current_classifier_checks(api, head_sha):
+            if previous["id"] != check_id and previous.get("status") != "completed":
+                finish_check(api, previous["id"], "cancelled", "Superseded", "A newer classification attempt has started.")
+        ensure_labels(api)
+        result = pr_contract(api, number, pull, policy)
+        refreshed = api.request("GET", f"/pulls/{number}")
+        if not same_contract(result, pr_contract(api, number, refreshed, policy)):
+            raise RuntimeError("Pull request changed during classification; classify the current revision again")
         upsert_contract_comment(api, number, result)
-        update_classification_labels(api, number, labels, category, True)
-        api.request(
-            "PATCH",
-            f"/check-runs/{check_id}",
-            {"external_id": f"{CLASSIFIER_VERSION}:{source}"},
-        )
-        finish_check(
-            api, check_id, "success", f"Classified as {category}", compact_json(result)
-        )
+        update_classification_labels(api, number, labels_from_item(refreshed), result["category"], True)
+        api.request("PATCH", f"/check-runs/{check_id}", {"external_id": f"{CLASSIFIER_VERSION}:{result['source_digest']}"})
+        finish_check(api, check_id, "success", f"Classified as {result['category']}", compact_json(result))
     except Exception as error:
-        update_classification_labels(
-            api, number, labels_from_item(pull), "ambiguous", False
-        )
-        finish_check(api, check_id, "failure", "Classification failed", str(error))
+        try:
+            current = api.request("GET", f"/pulls/{number}")
+            update_classification_labels(api, number, labels_from_item(current), "ambiguous", False)
+        finally:
+            finish_check(api, check_id, "failure", "Classification failed", str(error))
         raise
+
 
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("kind", choices=("issue", "pr", "ensure-labels"))
+    parser.add_argument("kind", choices=("issue", "pr", "ensure-labels", "verify-pr", "stale-prs"))
     parser.add_argument("--number", type=int)
     parser.add_argument(
         "--policy", default=".github/automation/classification-policy.json"
@@ -832,13 +881,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not repository or not token:
         raise RuntimeError("GITHUB_REPOSITORY and GITHUB_TOKEN are required")
     api = GitHubAPI(repository, token)
-    ensure_labels(api)
     if args.kind == "ensure-labels":
+        ensure_labels(api)
+        return 0
+    policy = load_policy(args.policy)
+    if args.kind == "stale-prs":
+        for pull in api.pages("/pulls?state=open"):
+            number = int(pull["number"])
+            if not verify_live_pr(api, number, policy):
+                print(number)
         return 0
     if not args.number or args.number < 1:
         raise ValueError("--number must be a positive integer")
-    policy = load_policy(args.policy)
+    if args.kind == "verify-pr":
+        return 0 if verify_live_pr(api, args.number, policy) else 1
     if args.kind == "issue":
+        ensure_labels(api)
         classify_live_issue(api, args.number, policy)
     else:
         classify_live_pr(api, args.number, policy)

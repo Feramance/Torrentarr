@@ -1,6 +1,10 @@
 # Process Management
 
-Torrentarr runs Arr automation as **in-process worker tasks** inside `Torrentarr.Host`. Each Arr instance gets a search task and a torrent task (the WebUI still shows `{name}-search` / `{name}-torrent` rows). Tasks are isolated from each other with their own loops and restart limits so a stuck torrent loop does not block search. This is the .NET equivalent of qBitrr’s multiprocessing design — Host does **not** spawn `Torrentarr.Workers` as OS processes.
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
+
+Torrentarr Host supervises a **separate `Torrentarr.Workers` process for each
+managed Arr instance**. Each Worker runs its own search and torrent loops.
+The WebUI and Host-managed jobs remain separate from those processes.
 
 ## Overview
 
@@ -21,27 +25,25 @@ Torrentarr's process management provides:
 ```
 Torrentarr.Host
 ├── Web UI (Kestrel, always online)
-├── Per-Arr ArrWorkerManager tasks
-│   ├── Radarr search task + torrent task
-│   ├── Sonarr search task + torrent task
-│   ├── Lidarr search task + torrent task
-│   └── Readarr search task + torrent task
+├── WorkerProcessSupervisor
+│   ├── Radarr Worker process (search and torrent loops)
+│   ├── Sonarr Worker process (search and torrent loops)
+│   ├── Lidarr Worker process (search and torrent loops)
+│   └── Readarr Worker process (search and torrent loops)
 ├── QBit-only category tasks
 ├── Free space / failed / recheck orchestrator
 └── Auto-update background service
 ```
 
-### Why in-process tasks?
+### Process and storage boundaries
 
-**Benefits:**
-- ✅ **Isolation of loops**: Search is not blocked behind torrent processing
-- ✅ **WebUI stays up**: Host does not die if a worker task faults
-- ✅ **Shared WAL database**: SQLite retry replaces qBitrr’s cross-process `db_lock`
-- ✅ **Crash recovery**: Individual instance tasks restart without recycling the Host
-
-**Trade-offs vs qBitrr pathos forks:**
-- ⚠️ Not a separate OS process per Arr instance (intentional architecture)
-- ⚠️ `Torrentarr.Workers` exists for a standalone entry point but is unused by Host
+- Search and torrent loops run within their Arr Worker. A failed Worker does
+  not stop the Host or the WebUI.
+- The supervisor uses process identity and heartbeats to restart failed Workers.
+  An isolated missing heartbeat read is not by itself proof of a failed Worker.
+- Host and Workers share the SQLite WAL database and the Host's published
+  configuration. Stop the Host and its Workers before offline database repair.
+- The separate WebUI-only mode does not start Arr Workers.
 
 ---
 
@@ -180,7 +182,7 @@ Navigate to the **Processes** tab in the WebUI:
 
 ### Via Logs
 
-**Main Log (`Main.log`):**
+**Main Log (`torrentarr-YYYYMMDD.log`):**
 ```
 INFO - Starting Radarr-Movies process (PID: 12345)
 WARNING - Radarr-Movies process (PID: 12345) terminated unexpectedly
@@ -188,7 +190,7 @@ INFO - Restarting Radarr-Movies process (attempt 1/5)
 INFO - Radarr-Movies process restarted successfully (PID: 12346)
 ```
 
-**Category-Specific Logs (`Radarr-Movies.log`):**
+**Category-Specific Logs (`worker-Radarr-Movies-YYYYMMDD.log`):**
 ```
 INFO - Radarr-Movies manager starting
 ERROR - Connection to Radarr failed: [Errno 111] Connection refused
@@ -253,19 +255,18 @@ sudo systemctl restart torrentarr
 
 ## Graceful Shutdown
 
-Torrentarr implements graceful shutdown to ensure data consistency:
+Torrentarr uses cooperative shutdown and durable recovery evidence to preserve consistency:
 
 ### Shutdown Sequence
 
-1. **Signal Received**: SIGTERM or SIGINT
-2. **WebUI Shutdown**: Flask server stops accepting requests
-3. **Arr Process Shutdown**: Each Arr process completes current operation
-4. **Database Flush**: Pending database writes are committed
-5. **Process Termination**: All processes exit cleanly
+1. **Signal Received**: SIGTERM or SIGINT requests host shutdown.
+2. **WebUI Shutdown**: ASP.NET Core stops accepting requests as the application shuts down.
+3. **Worker Shutdown**: The supervisor sends a shutdown command over standard input; workers cancel their processing loops and stop cooperatively.
+4. **Recovery**: Interrupted or uncertain external operations are reconciled on the next startup from durable receipts and current observations.
 
 ### Shutdown Timeout
 
-If a process doesn't terminate within 30 seconds, it's forcefully killed (SIGKILL).
+The supervisor waits up to 10 seconds for each worker to exit gracefully, then terminates its process tree if necessary and waits up to 10 more seconds for exit. Shutdown does not guarantee every in-flight operation finished.
 
 ---
 
@@ -282,7 +283,7 @@ If a process doesn't terminate within 30 seconds, it's forcefully killed (SIGKIL
 4. ✅ Missing dependencies (ffprobe, etc.)
 
 **Solutions:**
-1. Check category-specific log (`~/logs/Radarr-Movies.log`)
+1. Check category-specific log (`logs/worker-Radarr-Movies-YYYYMMDD.log`)
 2. Verify Arr connectivity:
    ```bash
    curl -H "X-Api-Key: your-api-key" http://localhost:7878/api/v3/system/status
@@ -303,7 +304,7 @@ If a process doesn't terminate within 30 seconds, it's forcefully killed (SIGKIL
 **Solutions:**
 1. ✅ Check logs for root cause:
    ```bash
-   tail -f ~/logs/Radarr-Movies.log
+   tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log
    ```
 2. ✅ Fix underlying issue (connectivity, configuration, etc.)
 3. ✅ Manually restart Torrentarr after fixing:
@@ -319,12 +320,7 @@ If a process doesn't terminate within 30 seconds, it's forcefully killed (SIGKIL
 
 **Symptoms:** Torrentarr consuming excessive RAM
 
-**Explanation:** Each Arr process runs a separate Python interpreter
-
-**Memory Estimates:**
-- Base process: ~100MB
-- Per Arr process: ~50-100MB
-- Total (3 Arr instances): ~250-400MB
+**Explanation:** Each enabled Arr instance has a separate .NET worker process. The host and workers share the database; catalog size, active workload, and process count affect memory usage. Compare cold-start peaks and warmed-up usage for your own workload.
 
 **Solutions:**
 1. ✅ Monitor per-process memory:
@@ -333,7 +329,7 @@ If a process doesn't terminate within 30 seconds, it's forcefully killed (SIGKIL
    ps aux | grep Torrentarr  # Native
    ```
 2. ✅ Disable unused Arr instances (`Managed = false` in config)
-3. ✅ Reduce search limits (`SearchLimit`) to lower memory pressure
+3. ✅ Reduce `EntrySearch.SearchLimit` only if fewer concurrent search commands suit your automation needs.
 
 ---
 
@@ -354,7 +350,7 @@ If a process doesn't terminate within 30 seconds, it's forcefully killed (SIGKIL
 ```
 2. ✅ Check for database locks:
    ```bash
-   tail -f ~/logs/Main.log | grep -i "lock"
+   tail -f "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log | grep -i "lock"
    ```
 3. ✅ Restart process via WebUI or CLI
 
@@ -506,7 +502,7 @@ ProcessRestartDelay = 15
 
 ## Logging
 
-Process management events are logged to `Main.log`:
+Process management events are logged to `torrentarr-YYYYMMDD.log`:
 
 ```
 INFO - Starting Radarr-Movies process (category: radarr-movies, role: manager)

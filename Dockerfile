@@ -1,5 +1,5 @@
 # Stage 1: Build React Frontend
-FROM node:26-alpine AS frontend-build
+FROM node:22.24.0-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS frontend-build
 WORKDIR /app/frontend
 
 # Set npm timeout settings to prevent hanging
@@ -22,8 +22,10 @@ COPY webui/ ./
 RUN npm run build
 
 # Stage 2: Build .NET Backend
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS backend-build
+FROM mcr.microsoft.com/dotnet/sdk:10.0.405@sha256:75e4e163eab3277548a21815b44d3ac4aef3ecfd86150ab7543ba9074555dc2e AS backend-build
 WORKDIR /app
+# Optional build-only budget; the runtime container remains unrestricted.
+ARG DOTNET_PROCESSOR_COUNT
 
 # Copy solution and project files for restore layer caching
 COPY Torrentarr.slnx ./
@@ -34,16 +36,18 @@ COPY src/Torrentarr.WebUI/*.csproj ./src/Torrentarr.WebUI/
 COPY src/Torrentarr.Workers/*.csproj ./src/Torrentarr.Workers/
 COPY Directory.Build.props ./
 COPY Directory.Build.targets ./
+COPY global.json nuget.config ./
 
 # Restore only the Host project and its transitive dependencies
 RUN dotnet restore src/Torrentarr.Host/Torrentarr.Host.csproj
-RUN dotnet restore src/Torrentarr.Workers/Torrentarr.Workers.csproj
+# Worker ReadyToRun uses the image architecture, not the build host's architecture.
+ARG TARGETARCH
+RUN case "$TARGETARCH" in amd64) arch=x64 ;; arm64) arch=arm64 ;; *) exit 1 ;; esac \
+    && dotnet restore src/Torrentarr.Workers/Torrentarr.Workers.csproj -r "linux-$arch" -p:SelfContained=false -p:PublishReadyToRun=true
 
 # Copy source code
 COPY src/ ./src/
 COPY docs/assets/openapi.json ./docs/assets/openapi.json
-COPY nuget.config ./
-
 # Overlay the built React app from the frontend stage
 COPY --from=frontend-build /app/src/Torrentarr.Host/wwwroot ./src/Torrentarr.Host/wwwroot
 
@@ -54,14 +58,16 @@ RUN dotnet publish src/Torrentarr.Host/Torrentarr.Host.csproj \
     -o /app/publish \
     ${VERSION:+-p:InformationalVersion="$VERSION"} \
     --no-restore
-RUN dotnet publish src/Torrentarr.Workers/Torrentarr.Workers.csproj \
+RUN case "$TARGETARCH" in amd64) arch=x64 ;; arm64) arch=arm64 ;; *) exit 1 ;; esac \
+    && dotnet publish src/Torrentarr.Workers/Torrentarr.Workers.csproj \
     -c Release \
+    -r "linux-$arch" --self-contained false -p:PublishReadyToRun=true \
     -o /app/publish \
     ${VERSION:+-p:InformationalVersion="$VERSION"} \
     --no-restore
 
 # Stage 3: Runtime Image
-FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16@sha256:48d998547a4ababd526e52f9d11420393ca8671648025978813ec7f46feae8b4 AS runtime
 ARG VERSION="7.1.0-1"
 LABEL Name="Torrentarr"
 LABEL Maintainer="feramance"

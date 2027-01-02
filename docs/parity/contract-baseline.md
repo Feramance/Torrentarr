@@ -60,14 +60,14 @@ Torrentarr implementation surface:
 - `src/Torrentarr.Host/Program.cs` (`ProcessTorrentPolicyAsync`, `ProcessFreeSpaceManagerAsync`, tracker sort)
 - `src/Torrentarr.Infrastructure/Services/FreeSpaceService.cs`
 - `src/Torrentarr.Infrastructure/Services/SeedingService.cs` (queue-sort priority + tracker actions)
-- `src/Torrentarr.Infrastructure/Services/TorrentProcessor.cs` (skips duplicate tracker sync when policy owns it)
+- `src/Torrentarr.Infrastructure/Services/TorrentProcessor.cs` (skips duplicate tracker sync when the policy handles it)
 
 Required parity guarantees:
 
 - Equivalent monitored-category scope.
 - Equivalent queue ordering algorithm and pause/resume boundaries.
 - Equivalent tracker-priority sort behavior (`SortTorrents`).
-- Equivalent ownership semantics between policy engine and worker tracker sync.
+- Equivalent routing semantics between policy engine and worker tracker sync.
 
 ## 4) Web/API Contract Baseline
 

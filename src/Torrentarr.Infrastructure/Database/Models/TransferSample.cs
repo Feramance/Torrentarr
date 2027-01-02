@@ -6,6 +6,7 @@ namespace Torrentarr.Infrastructure.Database.Models;
 public sealed class TransferSample
 {
     public string ClientInstance { get; set; } = "";
+    public string EndpointBinding { get; set; } = "";
     public long Minute { get; set; }
     public long DownloadRate { get; set; }
     public long UploadRate { get; set; }

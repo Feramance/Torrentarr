@@ -11,9 +11,9 @@ graph TB
     Host["🎛️ Generic Host<br/>(Torrentarr.Host)"]
 
     Host -->|registers| WebAPI["🌐 ASP.NET Core API<br/>(minimal API endpoints)"]
-    Host -->|registers| Radarr["📽️ Arr Manager Service<br/>(Radarr-4K)"]
-    Host -->|registers| Sonarr["📺 Arr Manager Service<br/>(Sonarr-TV)"]
-    Host -->|registers| Lidarr["🎵 Arr Manager Service<br/>(Lidarr-Music)"]
+    Host -->|supervises OS process| Radarr["📽️ Torrentarr.Workers<br/>(Radarr-4K)"]
+    Host -->|supervises OS process| Sonarr["📺 Torrentarr.Workers<br/>(Sonarr-TV)"]
+    Host -->|supervises OS process| Lidarr["🎵 Torrentarr.Workers<br/>(Lidarr-Music)"]
 
     WebAPI -->|API calls| QBT["⚙️ qBittorrent<br/>(Torrent Client)"]
     Radarr -->|API calls| QBT
@@ -61,9 +61,9 @@ graph TB
 
 **Key Architecture Principles:**
 
-- **Service Isolation**: Each Arr instance runs as an independent `BackgroundService` — one failure doesn't affect others
-- **Fault Tolerance**: The host monitors and restarts failed services via `CancellationToken` and retry policies
-- **Simplicity**: No complex IPC — coordination via SQLite and external APIs
+- **Service Isolation**: Each managed Arr instance runs in its own Worker process; other instances and the WebUI can stay available when it exits
+- **Fault Tolerance**: The Host monitors worker exits and heartbeats and uses the configured restart policy
+- **Simplicity**: The Host sends worker control messages and publishes configuration snapshots; workers share SQLite and report heartbeats
 - **Dependency Injection**: All components are registered in the DI container for testability
 
 ### Core Components
@@ -92,7 +92,7 @@ Responsibilities:
 #### Arr Manager Services
 **Project:** `Torrentarr.Core` — `ArrManagerBase` and subclasses
 
-Each configured Arr instance (Radarr/Sonarr/Lidarr) runs as an `IHostedService`:
+Each managed Arr instance (Radarr/Sonarr/Lidarr) runs its own background loops inside a supervised `Torrentarr.Workers` process:
 
 - Independent background loop checking qBittorrent every N seconds
 - Queries Arr API for media information
@@ -605,18 +605,9 @@ Port = 6969
 
 ### Resource Usage
 
-**Typical Load (4 Arr instances, 50 torrents):**
+The Host and per-Arr workers are separate .NET processes. Resource usage depends on the number of enabled workers, catalog and torrent sizes, and the work running at the time. Catalog refreshes can have higher memory peaks than ordinary torrent checks.
 
-- CPU: 1-2% average, 5-10% during health checks
-- RAM: 150-300 MB (.NET runtime + application)
-- Disk I/O: Minimal (SQLite writes are infrequent)
-- Network: 1-5 KB/s (API polling)
-
-**Scaling:**
-
-- Each Arr instance adds ~20-30 MB RAM (background service overhead)
-- Check interval trades CPU for responsiveness
-- Database size grows with torrent history
+Compare idle, active and startup measurements on the same workload. Torrent scan intervals trade API load for responsiveness. Database size also depends on catalog and retained history.
 
 ### Bottlenecks
 

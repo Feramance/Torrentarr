@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using FluentAssertions;
 using Torrentarr.Infrastructure.ApiClients.Arr;
@@ -20,11 +19,8 @@ public sealed class ArrQualityProfilePutTests : IDisposable
 
     public ArrQualityProfilePutTests()
     {
-        var port = GetFreePort();
+        _listener = LoopbackHttpListener.Start(out var port);
         _baseUrl = $"http://127.0.0.1:{port}/";
-        _listener = new HttpListener();
-        _listener.Prefixes.Add(_baseUrl);
-        _listener.Start();
         _loop = Task.Run(ListenLoopAsync);
     }
 
@@ -109,15 +105,15 @@ public sealed class ArrQualityProfilePutTests : IDisposable
                 _lastPath == "/api/v3/system/status" ? "{\"version\":\"4.0.0\"}" : "{}";
             if (_lastPath.StartsWith("/api/v3/movie/", StringComparison.Ordinal))
             {
-                json = PutOrGet("""{"id":1,"title":"Dune","qualityProfileId":1,"tags":[3,8],"minimumAvailability":"released"}""");
+                json = PutOrGet("""{"id":1,"title":"Dune","tmdbId":42,"qualityProfileId":1,"tags":[3,8],"minimumAvailability":"released"}""");
             }
             else if (_lastPath.StartsWith("/api/v3/series/", StringComparison.Ordinal))
             {
-                json = PutOrGet("""{"id":1,"title":"Show","qualityProfileId":1,"tags":[3,8],"seasonFolder":true}""");
+                json = PutOrGet("""{"id":1,"title":"Show","tvdbId":42,"qualityProfileId":1,"tags":[3,8],"seasonFolder":true}""");
             }
             else if (_lastPath.StartsWith("/api/v1/artist/", StringComparison.Ordinal))
             {
-                json = PutOrGet("""{"id":1,"artistName":"Ada","qualityProfileId":1,"tags":[3,8],"metadataProfileId":7}""");
+                json = PutOrGet("""{"id":1,"artistName":"Ada","foreignArtistId":"fixture-artist","qualityProfileId":1,"tags":[3,8],"metadataProfileId":7}""");
             }
 
             var bytes = Encoding.UTF8.GetBytes(json);
@@ -134,12 +130,4 @@ public sealed class ArrQualityProfilePutTests : IDisposable
             ? _lastBody
             : getJson;
 
-    private static int GetFreePort()
-    {
-        var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        listener.Stop();
-        return port;
-    }
 }

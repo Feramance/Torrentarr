@@ -265,7 +265,10 @@
                   "RegisterRecycleEntry",
                   "DeleteContent",
                   "DeleteOrphanFile",
-                  "DeleteEmptyOrphanDirectory"
+                  "DeleteEmptyOrphanDirectory",
+                  "ParkTorrent",
+                  "RemoveUnregisteredEntry",
+                  "RemoveDuplicateEntry"
                 ],
                 "type": "string"
               },
@@ -275,7 +278,7 @@
             ]
           },
           "operation": {
-            "description": "Unknown numeric IDs are retained in historical results; preview accepts all ten defined maintenance operations.",
+            "description": "Unknown numeric IDs are retained in historical results; preview accepts all eleven defined maintenance operations.",
             "oneOf": [
               {
                 "enum": [
@@ -288,7 +291,8 @@
                   "TrackerErrorTagging",
                   "RepairPaused",
                   "RecycleRetention",
-                  "ErrorRecovery"
+                  "ErrorRecovery",
+                  "DuplicateTorrentCleanup"
                 ],
                 "type": "string"
               },
@@ -356,7 +360,7 @@
           },
           "operations": {
             "items": {
-              "description": "Unknown numeric IDs are retained in historical results; preview accepts all ten defined maintenance operations.",
+              "description": "Unknown numeric IDs are retained in historical results; preview accepts all eleven defined maintenance operations.",
               "oneOf": [
                 {
                   "enum": [
@@ -369,7 +373,8 @@
                     "TrackerErrorTagging",
                     "RepairPaused",
                     "RecycleRetention",
-                    "ErrorRecovery"
+                    "ErrorRecovery",
+                    "DuplicateTorrentCleanup"
                   ],
                   "type": "string"
                 },
@@ -410,7 +415,7 @@
           },
           "operations": {
             "items": {
-              "description": "Unknown numeric IDs are retained in historical results; preview accepts all ten defined maintenance operations.",
+              "description": "Unknown numeric IDs are retained in historical results; preview accepts all eleven defined maintenance operations.",
               "oneOf": [
                 {
                   "enum": [
@@ -423,7 +428,8 @@
                     "TrackerErrorTagging",
                     "RepairPaused",
                     "RecycleRetention",
-                    "ErrorRecovery"
+                    "ErrorRecovery",
+                    "DuplicateTorrentCleanup"
                   ],
                   "type": "string"
                 },
@@ -439,10 +445,6 @@
           },
           "severity": {
             "type": "string"
-          },
-          "torrentHashes": {
-            "additionalProperties": true,
-            "type": "object"
           }
         },
         "type": "object"
@@ -516,7 +518,7 @@
             "type": "integer"
           },
           "operation": {
-            "description": "Unknown numeric IDs are retained in historical results; preview accepts all ten defined maintenance operations.",
+            "description": "Unknown numeric IDs are retained in historical results; preview accepts all eleven defined maintenance operations.",
             "oneOf": [
               {
                 "enum": [
@@ -529,7 +531,8 @@
                   "TrackerErrorTagging",
                   "RepairPaused",
                   "RecycleRetention",
-                  "ErrorRecovery"
+                  "ErrorRecovery",
+                  "DuplicateTorrentCleanup"
                 ],
                 "type": "string"
               },
@@ -575,7 +578,7 @@
             "type": "string"
           },
           "operation": {
-            "description": "Unknown numeric IDs are retained in historical results; preview accepts all ten defined maintenance operations.",
+            "description": "Unknown numeric IDs are retained in historical results; preview accepts all eleven defined maintenance operations.",
             "oneOf": [
               {
                 "enum": [
@@ -588,7 +591,8 @@
                   "TrackerErrorTagging",
                   "RepairPaused",
                   "RecycleRetention",
-                  "ErrorRecovery"
+                  "ErrorRecovery",
+                  "DuplicateTorrentCleanup"
                 ],
                 "type": "string"
               },
@@ -614,6 +618,9 @@
           "blockedCount": {
             "format": "int32",
             "type": "integer"
+          },
+          "canContinueInspection": {
+            "type": "boolean"
           },
           "candidateBytes": {
             "format": "int64",
@@ -666,7 +673,7 @@
           },
           "operations": {
             "items": {
-              "description": "Unknown numeric IDs are retained in historical results; preview accepts all ten defined maintenance operations.",
+              "description": "Unknown numeric IDs are retained in historical results; preview accepts all eleven defined maintenance operations.",
               "oneOf": [
                 {
                   "enum": [
@@ -679,7 +686,8 @@
                     "TrackerErrorTagging",
                     "RepairPaused",
                     "RecycleRetention",
-                    "ErrorRecovery"
+                    "ErrorRecovery",
+                    "DuplicateTorrentCleanup"
                   ],
                   "type": "string"
                 },
@@ -719,7 +727,7 @@
           },
           "operations": {
             "items": {
-              "description": "Unknown numeric IDs are retained in historical results; preview accepts all ten defined maintenance operations.",
+              "description": "Unknown numeric IDs are retained in historical results; preview accepts all eleven defined maintenance operations.",
               "oneOf": [
                 {
                   "enum": [
@@ -732,7 +740,8 @@
                     "TrackerErrorTagging",
                     "RepairPaused",
                     "RecycleRetention",
-                    "ErrorRecovery"
+                    "ErrorRecovery",
+                    "DuplicateTorrentCleanup"
                   ],
                   "type": "string"
                 },
@@ -761,7 +770,7 @@
             "type": "string"
           },
           "operation": {
-            "description": "Unknown numeric IDs are retained in historical results; preview accepts all ten defined maintenance operations.",
+            "description": "Unknown numeric IDs are retained in historical results; preview accepts all eleven defined maintenance operations.",
             "oneOf": [
               {
                 "enum": [
@@ -774,7 +783,8 @@
                   "TrackerErrorTagging",
                   "RepairPaused",
                   "RecycleRetention",
-                  "ErrorRecovery"
+                  "ErrorRecovery",
+                  "DuplicateTorrentCleanup"
                 ],
                 "type": "string"
               },
@@ -785,6 +795,9 @@
           },
           "reason": {
             "type": "string"
+          },
+          "requiresAttention": {
+            "type": "boolean"
           },
           "stage": {
             "type": "string"
@@ -896,7 +909,7 @@
           "armedOperations": {
             "additionalProperties": {
               "items": {
-                "description": "Unknown numeric IDs are retained in historical results; preview accepts all ten defined maintenance operations.",
+                "description": "Unknown numeric IDs are retained in historical results; preview accepts all eleven defined maintenance operations.",
                 "oneOf": [
                   {
                     "enum": [
@@ -909,7 +922,8 @@
                       "TrackerErrorTagging",
                       "RepairPaused",
                       "RecycleRetention",
-                      "ErrorRecovery"
+                      "ErrorRecovery",
+                      "DuplicateTorrentCleanup"
                     ],
                     "type": "string"
                   },
@@ -936,6 +950,12 @@
           "currentRun": {
             "$ref": "#/components/schemas/MaintenanceRunSummary",
             "nullable": true
+          },
+          "currentRuns": {
+            "items": {
+              "$ref": "#/components/schemas/MaintenanceRunSummary"
+            },
+            "type": "array"
           },
           "inspections": {
             "items": {
@@ -992,10 +1012,29 @@
           "code": {
             "type": "string"
           },
+          "configuredArrInstance": {
+            "description": "Current configured Arr section ID, if uniquely matched; null when unavailable. The historical arrInstance is unchanged.",
+            "nullable": true,
+            "type": "string"
+          },
+          "configuredClientInstance": {
+            "description": "Current configured torrent-client ID, if uniquely matched; null when unavailable. The historical clientInstance is unchanged.",
+            "nullable": true,
+            "type": "string"
+          },
           "dismissedAt": {
             "format": "date-time",
             "nullable": true,
             "type": "string"
+          },
+          "evidence": {
+            "description": "Stored issue evidence, or null when absent or unreadable.",
+            "nullable": true,
+            "type": "object"
+          },
+          "evidenceUnavailable": {
+            "description": "True when stored issue evidence could not be decoded; the issue and its history remain recorded.",
+            "type": "boolean"
           },
           "firstObserved": {
             "format": "date-time",
@@ -1015,6 +1054,11 @@
           "occurrences": {
             "format": "int64",
             "type": "integer"
+          },
+          "relatedLogStream": {
+            "description": "Related worker, Host, or aggregate log stream when identified.",
+            "nullable": true,
+            "type": "string"
           },
           "remediation": {
             "type": "string"
@@ -1106,6 +1150,7 @@
       "OperationalIssueSummary": {
         "properties": {
           "activeGroups": {
+            "description": "Distinct active issue groups across saved and pending reports; null when history is unavailable.",
             "nullable": true,
             "type": "integer"
           },
@@ -1113,6 +1158,7 @@
             "type": "boolean"
           },
           "counts": {
+            "description": "Affected subjects counted once across saved and pending evidence.",
             "items": {
               "properties": {
                 "affected": {
@@ -1145,6 +1191,7 @@
             "type": "array"
           },
           "pending": {
+            "description": "Current visible pending reports without duplicate saved subjects.",
             "items": {
               "$ref": "#/components/schemas/PendingOperationalIssue"
             },
@@ -1171,12 +1218,14 @@
             "type": "integer"
           },
           "pending": {
+            "description": "Current visible pending reports matching the requested active filters.",
             "items": {
               "$ref": "#/components/schemas/PendingOperationalIssue"
             },
             "type": "array"
           },
           "total": {
+            "description": "Saved issue groups matching the requested filters; pending reports are separate.",
             "nullable": true,
             "type": "integer"
           }
@@ -1214,6 +1263,11 @@
             "format": "date-time",
             "nullable": true,
             "type": "string"
+          },
+          "clearanceGraceSeconds": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
           },
           "clientInstanceId": {
             "type": "string"
@@ -1277,6 +1331,11 @@
             "format": "double",
             "type": "number"
           },
+          "ratioClearsTimeAt": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
           "reason": {
             "type": "string"
           },
@@ -1288,6 +1347,10 @@
             "type": "string"
           },
           "remainingSeedSeconds": {
+            "format": "double",
+            "type": "number"
+          },
+          "requiredSeedSeconds": {
             "format": "double",
             "type": "number"
           },
@@ -1309,9 +1372,22 @@
           "tracker": {
             "type": "string"
           },
+          "trackerCause": {
+            "nullable": true,
+            "type": "string"
+          },
           "trackerMessage": {
             "nullable": true,
             "type": "string"
+          },
+          "trackerMessageReported": {
+            "type": "boolean"
+          },
+          "trackerNetworkFailure": {
+            "type": "boolean"
+          },
+          "trackerRegistrationLost": {
+            "type": "boolean"
           },
           "trackerRegistrationRejected": {
             "type": "boolean"
@@ -1772,6 +1848,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Host shutdown or worker suspension is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -1782,6 +1861,110 @@
         "summary": "Reload Arr configuration (/api)",
         "tags": [
           "WebUI"
+        ]
+      }
+    },
+    "/api/arr/rejection-rules": {
+      "post": {
+        "description": "Probes the configured or draft Arr connection's actual application and version. Returns only verified wording for the detected release. Unavailable or unverified integrations return no options and never alter saved selections.",
+        "operationId": "api_arr_rejection_rules",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "apiKey": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "arrType": {
+                    "enum": [
+                      "sonarr",
+                      "radarr",
+                      "lidarr",
+                      "readarr"
+                    ],
+                    "type": "string"
+                  },
+                  "instanceKey": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "skipTlsVerify": {
+                    "nullable": true,
+                    "type": "boolean"
+                  },
+                  "uri": {
+                    "nullable": true,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "arrType"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "message": {
+                      "nullable": true,
+                      "type": "string"
+                    },
+                    "options": {
+                      "items": {
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "label": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "label"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "version": {
+                      "nullable": true,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "options",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Authentication required"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read version-verified Arr rejection rules",
+        "tags": [
+          "Torrentarr automation"
         ]
       }
     },
@@ -1978,6 +2161,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Host shutdown or worker suspension is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -2073,7 +2259,7 @@
     },
     "/api/config/failed-torrent-destinations": {
       "get": {
-        "description": "Returns one result per enabled qBittorrent client with its existing categories, Arr ownership and unavailable reasons.",
+        "description": "Returns one result per enabled qBittorrent client with its existing categories, Arr processing routes and unavailable reasons.",
         "parameters": [
           {
             "in": "query",
@@ -2305,7 +2491,7 @@
     },
     "/api/history": {
       "get": {
-        "description": "Returns entries, workers (including retained former workers), types and nextCursor. Filter by exact worker instance and action type. Newest first; pass nextCursor as cursor for older entries. Retention defaults to 30 days via Settings.HistoryRetentionDays. Entries distinguish worker actions from observed item changes and preserve submitted commands until completion evidence is available.",
+        "description": "Returns entries, workers (including retained former workers), types and nextCursor. Filter by exact worker instance and action type. Newest first; pass nextCursor as cursor for older entries. Retention defaults to 30 days via Settings.HistoryRetentionDays. Entries distinguish worker actions from observed item changes and preserve submitted commands until completion evidence is available or the seven-day evidence window expires.",
         "parameters": [
           {
             "in": "query",
@@ -2601,7 +2787,7 @@
     },
     "/api/issues/{id}/dismissal": {
       "put": {
-        "description": "Dismiss or restore current warning subjects in the issue group. Protection and notification rules continue to apply.",
+        "description": "Dismiss or restore saved warning subjects in the issue group matching the optional list filters. Without filters, changes all saved warnings in the group. Protection and notification rules continue to apply.",
         "parameters": [
           {
             "in": "path",
@@ -2618,8 +2804,28 @@
             "application/json": {
               "schema": {
                 "properties": {
+                  "category": {
+                    "enum": [
+                      "automation",
+                      "system"
+                    ],
+                    "type": "string"
+                  },
                   "dismissed": {
                     "type": "boolean"
+                  },
+                  "instance": {
+                    "type": "string"
+                  },
+                  "q": {
+                    "type": "string"
+                  },
+                  "severity": {
+                    "enum": [
+                      "warning",
+                      "error"
+                    ],
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -2657,6 +2863,7 @@
     },
     "/api/lidarr/{category}/albums": {
       "get": {
+        "description": "Filters apply to albums and, in flat mode, tracks belonging to matching albums. Total counts the filtered rows; catalog-wide monitored availability counts remain unfiltered.",
         "operationId": "api_lidarr_albums",
         "parameters": [
           {
@@ -2682,10 +2889,54 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
+            "in": "query",
+            "name": "pageSize",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "monitored",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "has_file",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "quality_met",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "is_request",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "flat_mode",
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -2856,6 +3107,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -2939,6 +3191,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -3353,7 +3606,7 @@
     },
     "/api/maintenance/apply": {
       "post": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -3424,7 +3677,7 @@
     },
     "/api/maintenance/cancel": {
       "post": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "responses": {
           "202": {
             "description": "Accepted"
@@ -3439,6 +3692,41 @@
           }
         ],
         "summary": "Maintenance cancel",
+        "tags": [
+          "Torrentarr Maintenance"
+        ]
+      }
+    },
+    "/api/maintenance/cancel/{runId}": {
+      "post": {
+        "description": "Request cancellation of the active maintenance run with this ID.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "runId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Active run not found"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Cancel a maintenance run",
         "tags": [
           "Torrentarr Maintenance"
         ]
@@ -3469,7 +3757,7 @@
     },
     "/api/maintenance/history": {
       "get": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "parameters": [
           {
             "in": "query",
@@ -3513,7 +3801,7 @@
     },
     "/api/maintenance/preview": {
       "post": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -3555,7 +3843,7 @@
     },
     "/api/maintenance/run": {
       "post": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -3597,7 +3885,7 @@
     },
     "/api/maintenance/status": {
       "get": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "responses": {
           "200": {
             "content": {
@@ -3740,6 +4028,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Host shutdown or worker suspension is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -3789,6 +4080,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Host shutdown or worker suspension is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -3950,6 +4244,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -4166,6 +4461,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -4250,6 +4546,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -4807,6 +5104,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Host shutdown or worker suspension is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -4817,6 +5117,113 @@
         "summary": "Reload Arr configuration (/web)",
         "tags": [
           "WebUI"
+        ]
+      }
+    },
+    "/web/arr/rejection-rules": {
+      "post": {
+        "description": "Probes the configured or draft Arr connection's actual application and version. Returns only verified wording for the detected release. Unavailable or unverified integrations return no options and never alter saved selections.",
+        "operationId": "web_arr_rejection_rules",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "apiKey": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "arrType": {
+                    "enum": [
+                      "sonarr",
+                      "radarr",
+                      "lidarr",
+                      "readarr"
+                    ],
+                    "type": "string"
+                  },
+                  "instanceKey": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "skipTlsVerify": {
+                    "nullable": true,
+                    "type": "boolean"
+                  },
+                  "uri": {
+                    "nullable": true,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "arrType"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "message": {
+                      "nullable": true,
+                      "type": "string"
+                    },
+                    "options": {
+                      "items": {
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "label": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "label"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "version": {
+                      "nullable": true,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "options",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Invalid or missing antiforgery token for a browser session"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read version-verified Arr rejection rules",
+        "tags": [
+          "Torrentarr automation"
         ]
       }
     },
@@ -5005,6 +5412,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Host shutdown or worker suspension is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -5169,7 +5579,7 @@
     },
     "/web/config/failed-torrent-destinations": {
       "get": {
-        "description": "Returns one result per enabled qBittorrent client with its existing categories, Arr ownership and unavailable reasons.",
+        "description": "Returns one result per enabled qBittorrent client with its existing categories, Arr processing routes and unavailable reasons.",
         "parameters": [
           {
             "in": "query",
@@ -5391,7 +5801,7 @@
     },
     "/web/history": {
       "get": {
-        "description": "Returns entries, workers (including retained former workers), types and nextCursor. Filter by exact worker instance and action type. Newest first; pass nextCursor as cursor for older entries. Retention defaults to 30 days via Settings.HistoryRetentionDays. Entries distinguish worker actions from observed item changes and preserve submitted commands until completion evidence is available.",
+        "description": "Returns entries, workers (including retained former workers), types and nextCursor. Filter by exact worker instance and action type. Newest first; pass nextCursor as cursor for older entries. Retention defaults to 30 days via Settings.HistoryRetentionDays. Entries distinguish worker actions from observed item changes and preserve submitted commands until completion evidence is available or the seven-day evidence window expires.",
         "parameters": [
           {
             "in": "query",
@@ -5672,7 +6082,7 @@
     },
     "/web/issues/{id}/dismissal": {
       "put": {
-        "description": "Dismiss or restore current warning subjects in the issue group. Protection and notification rules continue to apply.",
+        "description": "Dismiss or restore saved warning subjects in the issue group matching the optional list filters. Without filters, changes all saved warnings in the group. Protection and notification rules continue to apply.",
         "parameters": [
           {
             "in": "path",
@@ -5689,8 +6099,28 @@
             "application/json": {
               "schema": {
                 "properties": {
+                  "category": {
+                    "enum": [
+                      "automation",
+                      "system"
+                    ],
+                    "type": "string"
+                  },
                   "dismissed": {
                     "type": "boolean"
+                  },
+                  "instance": {
+                    "type": "string"
+                  },
+                  "q": {
+                    "type": "string"
+                  },
+                  "severity": {
+                    "enum": [
+                      "warning",
+                      "error"
+                    ],
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -5723,6 +6153,7 @@
     },
     "/web/lidarr/{category}/albums": {
       "get": {
+        "description": "Filters apply to albums and, in flat mode, tracks belonging to matching albums. Total counts the filtered rows; catalog-wide monitored availability counts remain unfiltered.",
         "operationId": "web_lidarr_albums",
         "parameters": [
           {
@@ -5748,10 +6179,54 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
+            "in": "query",
+            "name": "pageSize",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "monitored",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "has_file",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "quality_met",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "is_request",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "flat_mode",
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -5922,6 +6397,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -6005,6 +6481,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -6486,7 +6963,7 @@
     },
     "/web/maintenance/apply": {
       "post": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -6547,7 +7024,7 @@
     },
     "/web/maintenance/cancel": {
       "post": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "responses": {
           "202": {
             "description": "Accepted"
@@ -6557,6 +7034,36 @@
           }
         },
         "summary": "Maintenance cancel",
+        "tags": [
+          "Torrentarr Maintenance"
+        ]
+      }
+    },
+    "/web/maintenance/cancel/{runId}": {
+      "post": {
+        "description": "Request cancellation of the active maintenance run with this ID.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "runId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Active run not found"
+          }
+        },
+        "summary": "Cancel a maintenance run",
         "tags": [
           "Torrentarr Maintenance"
         ]
@@ -6582,7 +7089,7 @@
     },
     "/web/maintenance/history": {
       "get": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "parameters": [
           {
             "in": "query",
@@ -6621,7 +7128,7 @@
     },
     "/web/maintenance/preview": {
       "post": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -6658,7 +7165,7 @@
     },
     "/web/maintenance/run": {
       "post": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -6695,7 +7202,7 @@
     },
     "/web/maintenance/status": {
       "get": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "responses": {
           "200": {
             "content": {
@@ -6826,6 +7333,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Host shutdown or worker suspension is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -6875,6 +7385,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Host shutdown or worker suspension is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -6954,7 +7467,7 @@
         "operationId": "web_qbit_overview",
         "parameters": [
           {
-            "description": "qBittorrent instance name, or omit/`all` for every instance",
+            "description": "Configured torrent-client ID; omit for every instance. Legacy all selects every instance only when no client named all is configured.",
             "in": "query",
             "name": "instance",
             "required": false,
@@ -7079,6 +7592,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -7295,6 +7809,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -7414,6 +7929,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -7692,7 +8208,7 @@
         "description": "Follows configured WebUI authentication. Transfer rates are bytes/second, collected once per minute and retained seven days. Completed buckets use 1, 5, or 30 minutes. Null rates indicate no observations; samples below expectedSamples indicate partial coverage. Catalog availability is monitored media with files; missing is monitored minus available. Catalog counts ignore page and text filters.",
         "parameters": [
           {
-            "description": "Enabled client name; omitted or all selects all enabled clients.",
+            "description": "Enabled client ID; omit for all enabled clients. Legacy all selects all enabled clients only when no client named all is configured.",
             "in": "query",
             "name": "instance",
             "schema": {

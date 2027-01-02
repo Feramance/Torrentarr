@@ -51,14 +51,19 @@ public static class ConfigMutationMiddleware
                 || route.StartsWith("torrent-tag-migration/") || route.StartsWith("config/rename-jobs/"));
     }
 
-    public static void UseConfigPublication(this WebApplication app, string path, bool host = false)
+    public static void UseConfigPublication(this WebApplication app, string path)
     {
         app.Use(async (context, next) =>
         {
             if (!IsWrite(context)) { await next(context); return; }
             await ConfigMutationGuard.RunPublicationAsync(path, async () =>
             {
-                using var ownership = host ? null : HostConfigOwnership.Acquire(path);
+                if (!context.HasCurrentWebUIStreamPolicy())
+                {
+                    context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                    await context.Response.WriteAsJsonAsync(new { error = "Unauthorized" });
+                    return false;
+                }
                 await next(context);
                 return true;
             }, context.RequestAborted);

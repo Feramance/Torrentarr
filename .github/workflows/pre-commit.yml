@@ -1,57 +1,69 @@
-# Run pre-commit hooks in CI (parity with qBitrr pre-commit workflow).
-
 name: pre-commit
 
 on:
-  pull_request:
-  push:
-    branches: [main, master]
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  pre-commit:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        shell: bash
-    permissions:
-      contents: read
+  validate:
+    name: Lint, hooks and automation tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-    - uses: actions/checkout@v7
-
-    - name: Set .NET version from repo
-      id: dotnet_version
-      run: |
-        DOTNET_VERSION=$(bash scripts/ensure-global-json.sh "${{ github.workspace }}")
-        echo "version=$DOTNET_VERSION" >> $GITHUB_OUTPUT
-        echo "DOTNET_SDK_VERSION=$DOTNET_VERSION" >> $GITHUB_ENV
-
-    - name: Setup .NET
-      uses: actions/setup-dotnet@v6.1.0
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       with:
-        dotnet-version: ${{ env.DOTNET_SDK_VERSION }}.x
-
-    - name: Setup Node.js
-      uses: actions/setup-node@v7
+        ref: ${{ inputs.revision || github.sha }}
+        persist-credentials: false
+    - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
       with:
-        node-version: 22.22.2
-        cache: npm
-        cache-dependency-path: webui/package-lock.json
-
-    - name: Set up Python
-      uses: actions/setup-python@v7.1.0
+        global-json-file: .github/dotnet-sdk.json
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      with:
+        node-version-file: .node-version
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: '3.12'
-
-    - name: Validate release workflow
+    - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+      with:
+        go-version: stable
+        cache: false
+    - name: Install validation tooling
       run: |
-        python -m pip install bump2version pyyaml
-        python .github/scripts/tests/test_release_workflow.py
-
-    - name: Restore .NET dependencies
+        python -m pip install pre-commit==4.6.2 bump2version==1.0.1 pyyaml==6.0.3
+        go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+    - name: Validate workflow syntax
+      # Actionlint 1.7.12 predates GitHub's documented concurrency queue option.
+      run: actionlint -color -shellcheck='' -ignore 'unexpected key "queue" for "concurrency" section'
+    - name: Test release, classifier and parity scripts
+      run: |
+        python -m unittest discover -s .github/scripts/tests -p 'test_*.py'
+        python -m unittest discover -s tests/scripts -p 'test_*.py'
+    - name: Check OpenAPI parity
+      run: bash scripts/check-openapi-drift.sh docs/assets/openapi.json
+    - name: Restore .NET dependencies for formatting
       run: dotnet restore
-
-    - name: Install webui dependencies
-      working-directory: webui
-      run: npm ci
-
-    - uses: pre-commit/action@v3.0.1
+    - name: Validate and format files
+      env:
+        # The native matrix separately runs both complete build hooks.
+        SKIP: dotnet-build,webui-build
+      run: pre-commit run --all-files
+    - name: Make formatting patch
+      id: patch
+      if: failure()
+      run: |
+        git diff --binary --full-index --no-ext-diff > pre-commit.patch
+        if test -s pre-commit.patch; then echo "changed=true" >> "$GITHUB_OUTPUT"; fi
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      if: failure() && steps.patch.outputs.changed == 'true'
+      with:
+        name: pre-commit-patch
+        path: pre-commit.patch
+        retention-days: 7
+        overwrite: true

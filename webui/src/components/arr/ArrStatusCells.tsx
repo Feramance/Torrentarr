@@ -28,6 +28,13 @@ export function ArrHasFileBadge({
   );
 }
 
+/** Lidarr's held reason remains unchanged in storage and search eligibility. */
+export function lidarrReasonLabel(reason: string | null | undefined) {
+  return reason?.trim() === "FileMetadataUnavailable"
+    ? "Awaiting automatic verification"
+    : reason;
+}
+
 export function ArrReasonBadge({
   reason,
 }: {

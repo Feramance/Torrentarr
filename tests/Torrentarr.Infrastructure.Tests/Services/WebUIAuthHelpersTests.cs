@@ -6,6 +6,7 @@ using Xunit;
 
 namespace Torrentarr.Infrastructure.Tests.Services;
 
+[Collection(nameof(ConfigReloaderTests))]
 public class WebUIAuthHelpersTests
 {
     [Fact]
@@ -201,27 +202,6 @@ public class WebUIAuthHelpersTests
         var updated = new TorrentarrConfig { WebUI = { PasswordHash = "existing-hash" } };
 
         WebUIAuthHelpers.ValidatePasswordHashForConfigApiSave(current, updated).Should().BeNull();
-    }
-
-    [Fact]
-    public void CheckInsecureExposure_AllowsLegacyOmittedKey()
-    {
-        var webUi = new WebUIConfig { AuthDisabled = true, Host = "0.0.0.0", AllowInsecureExposure = null };
-        WebUIAuthHelpers.CheckInsecureExposure(webUi).Should().BeNull();
-    }
-
-    [Fact]
-    public void CheckInsecureExposure_RefusesExplicitFalseOnPublicBind()
-    {
-        var webUi = new WebUIConfig { AuthDisabled = true, Host = "0.0.0.0", AllowInsecureExposure = false };
-        WebUIAuthHelpers.CheckInsecureExposure(webUi).Should().NotBeNullOrEmpty();
-    }
-
-    [Fact]
-    public void CheckInsecureExposure_AllowsExplicitTrue()
-    {
-        var webUi = new WebUIConfig { AuthDisabled = true, Host = "0.0.0.0", AllowInsecureExposure = true };
-        WebUIAuthHelpers.CheckInsecureExposure(webUi).Should().BeNull();
     }
 
     [Fact]

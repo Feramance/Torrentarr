@@ -11,13 +11,9 @@ export default function App(): JSX.Element {
       <ToastProvider>
         <SearchProvider>
           <AuthGate>
-            {(authRequired, onSignOut, initialMeta) => (
+            {(authRequired, onSignOut) => (
               <WebUIProvider>
-                <AppShell
-                  authRequired={authRequired}
-                  onSignOut={onSignOut}
-                  initialMeta={initialMeta}
-                />
+                <AppShell authRequired={authRequired} onSignOut={onSignOut} />
               </WebUIProvider>
             )}
           </AuthGate>

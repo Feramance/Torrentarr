@@ -31,6 +31,7 @@ public sealed class IssueAlertDispatcher(IServiceScopeFactory scopes, Torrentarr
         public int Attempts { get; set; }
         public long AttemptEventId { get; set; }
         public DateTime RetryAt { get; set; }
+        public string? WriteId { get; set; }
     }
 
     internal sealed record Payload(string EventId, string Type, string Severity, string Instance, string State, string Summary, long? IssueId);
@@ -58,11 +59,78 @@ public sealed class IssueAlertDispatcher(IServiceScopeFactory scopes, Torrentarr
     internal async Task DispatchAsync(TorrentarrDbContext db, SettingsConfig settings, DateTime now,
         Func<Uri, Payload, CancellationToken, Task<bool>> send, CancellationToken ct)
     {
+        using var operation = config.BeginOperation();
+        using var cycle = config.BeginCycle(ct);
+        try { await DispatchCurrentAsync(db, settings, now, send, cycle.Token); }
+        catch (OperationCanceledException) when (cycle.ConfigurationChanged.IsCancellationRequested && !cycle.Lifetime.IsCancellationRequested) { }
+    }
+
+    private static (Uri? Destination, string[] Types, string Policy) ReadPolicy(SettingsConfig settings)
+    {
         var destination = settings.IssueAlertsEnabled ? ConfigValidationHelper.IssueAlertDestination(settings) : null;
         string[] types = settings.IssueAlertTypes?.Distinct().Order().ToArray() ?? [];
         var policy = destination == null || types.Length == 0 ? "disabled"
             : Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { Destination = destination.AbsoluteUri, Types = types })));
-        var cursor = MaintenancePersistence.Read<Cursor>(db, CursorKey);
+        return (destination, types, policy);
+    }
+
+    private async Task DispatchCurrentAsync(TorrentarrDbContext db, SettingsConfig settings, DateTime now,
+        Func<Uri, Payload, CancellationToken, Task<bool>> send, CancellationToken ct)
+    {
+        var (destination, types, policy) = ReadPolicy(settings);
+        bool CurrentPolicy() => config.IsOperationCurrent() && config.IsSettingsCurrent(settings)
+            && !ConfigMutationGuard.IsRenamePending() && ReadPolicy(settings).Policy == policy;
+        bool PublishedPolicyCurrent()
+        {
+            if (!CurrentPolicy()) return false;
+            try { return ConfigMutationGuard.AdmitAction(CurrentPolicy, ct); }
+            catch (ConfigurationBusyException) { return false; }
+        }
+        if (!PublishedPolicyCurrent()) return;
+        var stored = db.MaintenanceState.AsNoTracking().Where(row => row.Key == CursorKey).Select(row => row.Data);
+        var raw = await stored.SingleOrDefaultAsync(ct);
+        var cursor = raw == null ? new Cursor() : Newtonsoft.Json.JsonConvert.DeserializeObject<Cursor>(raw)
+            ?? throw new InvalidDataException("Invalid issue alert cursor.");
+
+        string SerializeCursor()
+        {
+            // Each exact write is unique so recovery cannot undo someone else's attempt.
+            cursor.WriteId = Guid.NewGuid().ToString("N");
+            return Newtonsoft.Json.JsonConvert.SerializeObject(cursor);
+        }
+
+        async Task<bool> StoreCurrentAsync()
+        {
+            if (!PublishedPolicyCurrent()) return false;
+            var previous = raw;
+            var claim = SerializeCursor();
+            var kept = false;
+            try
+            {
+                var count = previous == null ? await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({CursorKey}, {claim}) ON CONFLICT(Key) DO NOTHING
+                    """, ct) : await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    UPDATE torrentarr_maintenance_state SET Data={claim} WHERE Key={CursorKey} AND Data={previous}
+                    """, ct);
+                if (count != 1 || !PublishedPolicyCurrent()) return false;
+                raw = claim;
+                kept = true;
+                return true;
+            }
+            finally
+            {
+                // A write can finish after a revision invalidates its caller. No POST was admitted.
+                if (!kept) await MaintenancePersistence.FinishClaimAsync(db, CursorKey, claim, previous);
+            }
+        }
+
+        void Advance(long id)
+        {
+            cursor.Through = id;
+            cursor.Attempts = 0;
+            cursor.AttemptEventId = 0;
+            cursor.RetryAt = default;
+        }
         if (cursor.Policy != policy)
         {
             cursor.Installation = cursor.Installation.Length == 0 ? Guid.NewGuid().ToString("N") : cursor.Installation;
@@ -72,8 +140,9 @@ public sealed class IssueAlertDispatcher(IServiceScopeFactory scopes, Torrentarr
             cursor.Attempts = 0;
             cursor.AttemptEventId = 0;
             cursor.RetryAt = default;
-            MaintenancePersistence.Write(db, CursorKey, cursor);
+            if (!await StoreCurrentAsync()) return;
         }
+        if (!CurrentPolicy()) return;
         if (now >= _pruneAfter)
         {
             var cutoff = now.AddDays(-30);
@@ -82,13 +151,13 @@ public sealed class IssueAlertDispatcher(IServiceScopeFactory scopes, Torrentarr
                 .ExecuteDeleteAsync(ct);
             _pruneAfter = now.AddHours(1);
         }
-        if (policy == "disabled" || destination == null || now < cursor.RetryAt) return;
+        if (!CurrentPolicy() || policy == "disabled" || destination == null || now < cursor.RetryAt) return;
 
         var events = await db.IssueAlertEvents.AsNoTracking().Where(e => e.Id > cursor.Through)
             .OrderBy(e => e.Id).Take(25).ToListAsync(ct);
         foreach (var entry in events)
         {
-            if (!ReferenceEquals(settings, config.Settings)) break;
+            if (!CurrentPolicy()) break;
             if (cursor.AttemptEventId != entry.Id)
             {
                 cursor.Attempts = 0;
@@ -120,20 +189,46 @@ public sealed class IssueAlertDispatcher(IServiceScopeFactory scopes, Torrentarr
                 var severity = entry.Severity == "warning" ? "warning" : "error";
                 var payload = new Payload($"{cursor.Installation}:{entry.Id}", type, severity,
                     DiagnosticText.Safe(entry.Instance), entry.State, summary, entry.IssueId);
+                var previous = raw;
                 cursor.Attempts++;
                 cursor.RetryAt = now.AddSeconds(15 * (1 << (cursor.Attempts - 1)));
-                MaintenancePersistence.Write(db, CursorKey, cursor);
-                if (!await send(destination, payload, ct))
+                if (!await StoreCurrentAsync()) return;
+                var attempt = raw!;
+                var admitted = false;
+                bool accepted;
+                try
+                {
+                    if (stored.SingleOrDefault() != attempt) return;
+                    var pending = ConfigMutationGuard.AdmitAction<Task<bool>?>(() =>
+                    {
+                        if (!CurrentPolicy()) return null;
+                        admitted = true;
+                        // Configuration invalidation stops unsent actions, not the response of an admitted POST.
+                        return send(destination, payload, ConfigMutationGuard.DispatchedActionToken(ct));
+                    }, ct);
+                    if (pending == null) return;
+                    accepted = await pending;
+                }
+                catch (ConfigurationBusyException) when (!admitted) { return; }
+                finally
+                {
+                    if (!admitted) await MaintenancePersistence.FinishClaimAsync(db, CursorKey, attempt, previous);
+                }
+                if (!accepted)
                 {
                     logger.LogWarning("Issue webhook event {EventId} failed on attempt {Attempt}", payload.EventId, cursor.Attempts);
                     if (cursor.Attempts < 4) break;
                 }
+
+                // Preserve an acknowledged (or exhausted) POST outcome even if configuration changed while it was in flight.
+                Advance(entry.Id);
+                var settled = SerializeCursor();
+                if (!await MaintenancePersistence.FinishClaimAsync(db, CursorKey, attempt, settled)) return;
+                raw = settled;
+                continue;
             }
-            cursor.Through = entry.Id;
-            cursor.Attempts = 0;
-            cursor.AttemptEventId = 0;
-            cursor.RetryAt = default;
-            MaintenancePersistence.Write(db, CursorKey, cursor);
+            Advance(entry.Id);
+            if (!await StoreCurrentAsync()) return;
         }
     }
 

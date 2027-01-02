@@ -1,9 +1,10 @@
+import { findConfigIdentity } from "../../config/configIdentity";
 import { useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import type { ConfigDocument } from "../../api/types";
 import { getTrackerSummary } from "../../config/torrentHandlingSummary";
 import { ShellDialog } from "../../components/ShellDialog";
-import { FieldGroup } from "./configFieldComponents";
+import { ConfigFieldsLock, FieldGroup } from "./configFieldComponents";
 import { getSchemaDefaults, completionModeLabel } from "./configFields";
 import {
   createDefaultTrackerEntry,
@@ -61,6 +62,7 @@ export function TrackerSettings({
     key === "ClientIds" ? "Torrent clients" : "Arr integrations";
 
   const select = (index: number) => {
+    if (saving) return;
     onOpen();
     setFieldSearch("");
     setSelection({
@@ -82,6 +84,7 @@ export function TrackerSettings({
     definition: FieldDefinition,
     value: unknown,
   ) => {
+    if (saving) return;
     setSelection(
       (selected) =>
         selected &&
@@ -92,6 +95,7 @@ export function TrackerSettings({
   };
 
   const replaceScope = (scope: "ClientIds" | "ArrInstances", ids: string[]) => {
+    if (saving) return;
     setSelection(
       (selected) =>
         selected &&
@@ -128,6 +132,7 @@ export function TrackerSettings({
           className="btn primary"
           type="button"
           aria-haspopup="dialog"
+          disabled={saving}
           onClick={() => select(rules.length)}
         >
           Add tracker
@@ -148,13 +153,6 @@ export function TrackerSettings({
             const name = String(item.Name || `Tracker ${position + 1}`);
             const scope = trackerScope(item);
             const protection = item.Protection as ConfigDocument | undefined;
-            const policy = protection?.Policy ?? "custom";
-            const policyLabel =
-              policy === "onlyencodes"
-                ? "OnlyEncodes"
-                : policy === "torrentleech-power"
-                  ? "TorrentLeech Power"
-                  : "Custom";
             const facts: [string, string][] = [
               [
                 scope.key === "ClientIds"
@@ -164,14 +162,13 @@ export function TrackerSettings({
               ],
             ];
             if (protection) {
-              facts.push(["Protection policy", policyLabel]);
               facts.push([
                 "Completed clearance",
                 protection.Enabled === false
                   ? "Disabled"
-                  : completionModeLabel(
-                      String(protection.CompletionMode ?? "or"),
-                    ),
+                  : protection.CompletionMode
+                    ? completionModeLabel(String(protection.CompletionMode))
+                    : "Inherited",
               ]);
             }
 
@@ -184,7 +181,7 @@ export function TrackerSettings({
                 key={position}
                 name={name}
                 subtitle={
-                  configOverviewUrl(item.URI)?.hostname ??
+                  configOverviewUrl(item.Uri ?? item.URI)?.hostname ??
                   "Tracker address not configured"
                 }
                 active={index === position}
@@ -208,164 +205,170 @@ export function TrackerSettings({
           busy={saving}
         >
           <div className="modal-body stack">
-            <label className="field config-field-search">
-              Find a setting
-              <input
-                type="search"
-                value={fieldSearch}
-                onChange={(event) => setFieldSearch(event.target.value)}
-              />
-            </label>
-            <ReactMarkdown>{getTrackerSummary(rule)}</ReactMarkdown>
-            <div
-              className="tracker-assignments"
-              data-field-path={`Trackers.${index}.${key}`}
-            >
-              <div>
-                <strong>{scopeLabel}</strong>
-                <div>{ids.join(", ") || "None selected"}</div>
+            <ConfigFieldsLock disabled={saving}>
+              <label className="field config-field-search">
+                Find a setting
+                <input
+                  type="search"
+                  value={fieldSearch}
+                  onChange={(event) => setFieldSearch(event.target.value)}
+                />
+              </label>
+              <ReactMarkdown>{getTrackerSummary(rule)}</ReactMarkdown>
+              <div
+                className="tracker-assignments"
+                data-field-path={`Trackers.${index}.${key}`}
+              >
+                <div>
+                  <strong>{scopeLabel}</strong>
+                  <div>{ids.join(", ") || "None selected"}</div>
+                </div>
+                <button
+                  type="button"
+                  className="btn"
+                  aria-haspopup="dialog"
+                  onClick={() =>
+                    setAssignment({
+                      key,
+                      ClientIds: key === "ClientIds" ? ids : [],
+                      ArrInstances: key === "ArrInstances" ? ids : [],
+                    })
+                  }
+                >
+                  Edit assignments
+                </button>
               </div>
-              <button
-                type="button"
-                className="btn"
-                aria-haspopup="dialog"
-                onClick={() =>
-                  setAssignment({
-                    key,
-                    ClientIds: key === "ClientIds" ? ids : [],
-                    ArrInstances: key === "ArrInstances" ? ids : [],
-                  })
-                }
-              >
-                Edit assignments
-              </button>
-            </div>
-            {assignment && (
-              <ShellDialog
-                title="Tracker assignments"
-                className="tracker-assignment-dialog"
-                onClose={() => setAssignment(null)}
-              >
-                <div
-                  role="group"
-                  aria-label="Assignment scope"
-                  className="tracker-assignment-scopes"
+              {assignment && (
+                <ShellDialog
+                  title="Tracker assignments"
+                  className="tracker-assignment-dialog"
+                  onClose={() => setAssignment(null)}
                 >
-                  {(["ClientIds", "ArrInstances"] as const).map((scope) => (
-                    <button
-                      key={scope}
-                      className={`btn${assignment.key === scope ? " primary" : ""}`}
-                      type="button"
-                      aria-pressed={assignment.key === scope}
-                      onClick={() =>
-                        setAssignment({ ...assignment, key: scope })
-                      }
-                    >
-                      {scope === "ClientIds"
-                        ? "Torrent clients"
-                        : "Arr integrations"}
-                    </button>
-                  ))}
-                </div>
-                {assignment.key === "ArrInstances" && (
-                  <p className="hint">
-                    Each integration uses its own torrent-client scope.
-                  </p>
-                )}
-                <fieldset
-                  className="tracker-scope-options"
-                  aria-label="Instances"
-                >
-                  {(assignment.key === "ClientIds"
-                    ? clientIds
-                    : integrationIds
-                  ).map((id) => {
-                    const scope = assignment.key;
-                    const selected = assignment[scope].some(
-                      (value) => value.toLowerCase() === id.toLowerCase(),
-                    );
-                    return (
-                      <label key={id}>
-                        <input
-                          type="checkbox"
-                          checked={selected}
-                          onChange={() =>
-                            setAssignment({
-                              ...assignment,
-                              [scope]: selected
-                                ? assignment[scope].filter(
-                                    (value) =>
-                                      value.toLowerCase() !== id.toLowerCase(),
-                                  )
-                                : [...assignment[scope], id],
-                            })
-                          }
-                        />
-                        {id}
-                      </label>
-                    );
-                  })}
-                  {(assignment.key === "ClientIds" ? clientIds : integrationIds)
-                    .length === 0 && (
-                    <p className="hint">No instances configured.</p>
+                  <div
+                    role="group"
+                    aria-label="Assignment scope"
+                    className="tracker-assignment-scopes"
+                  >
+                    {(["ClientIds", "ArrInstances"] as const).map((scope) => (
+                      <button
+                        key={scope}
+                        className={`btn${assignment.key === scope ? " primary" : ""}`}
+                        type="button"
+                        aria-pressed={assignment.key === scope}
+                        onClick={() =>
+                          setAssignment({ ...assignment, key: scope })
+                        }
+                      >
+                        {scope === "ClientIds"
+                          ? "Torrent clients"
+                          : "Arr integrations"}
+                      </button>
+                    ))}
+                  </div>
+                  {assignment.key === "ArrInstances" && (
+                    <p className="hint">
+                      Each integration uses its own torrent-client scope.
+                    </p>
                   )}
-                </fieldset>
-                <div className="config-actions">
-                  <button
-                    className="btn"
-                    type="button"
-                    onClick={() => setAssignment(null)}
+                  <fieldset
+                    className="tracker-scope-options"
+                    aria-label="Instances"
                   >
-                    Cancel
-                  </button>
-                  <button
-                    className="btn primary"
-                    type="button"
-                    disabled={assignment[assignment.key].length === 0}
-                    onClick={() => {
-                      replaceScope(assignment.key, assignment[assignment.key]);
-                      setAssignment(null);
-                    }}
-                  >
-                    Apply
-                  </button>
-                </div>
-              </ShellDialog>
-            )}
-            <label className="tracker-protection-toggle">
-              <input
-                type="checkbox"
-                checked={Boolean(rule.Protection)}
-                onChange={(event) =>
-                  changeField(
-                    ["Protection"],
-                    {} as FieldDefinition,
-                    event.target.checked
-                      ? getSchemaDefaults("TrackerProtection")
-                      : null,
-                  )
-                }
-              />
-              Override inherited protection
-            </label>
-            <ConfigFieldSearch.Provider value={fieldSearch}>
-              <FieldGroup
-                title={null}
-                fields={trackerRuleFields(rule)}
-                state={rule}
-                basePath={[]}
-                sectionKey={`Trackers.${index}`}
-                onChange={changeField}
-              />
-            </ConfigFieldSearch.Provider>
-            {saveError && (
-              <p
-                className="settings-notice settings-notice--error"
-                role="alert"
-              >
-                {saveError}
-              </p>
-            )}
+                    {(assignment.key === "ClientIds"
+                      ? clientIds
+                      : integrationIds
+                    ).map((id, _, ids) => {
+                      const scope = assignment.key;
+                      const matches = (value: string) =>
+                        findConfigIdentity(ids, value) === id;
+                      const selected = assignment[scope].some(matches);
+                      return (
+                        <label key={id}>
+                          <input
+                            type="checkbox"
+                            checked={selected}
+                            onChange={() =>
+                              setAssignment({
+                                ...assignment,
+                                [scope]: selected
+                                  ? assignment[scope].filter(
+                                      (value) => !matches(value),
+                                    )
+                                  : [...assignment[scope], id],
+                              })
+                            }
+                          />
+                          {id}
+                        </label>
+                      );
+                    })}
+                    {(assignment.key === "ClientIds"
+                      ? clientIds
+                      : integrationIds
+                    ).length === 0 && (
+                      <p className="hint">No instances configured.</p>
+                    )}
+                  </fieldset>
+                  <div className="config-actions">
+                    <button
+                      className="btn"
+                      type="button"
+                      onClick={() => setAssignment(null)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      className="btn primary"
+                      type="button"
+                      disabled={assignment[assignment.key].length === 0}
+                      onClick={() => {
+                        replaceScope(
+                          assignment.key,
+                          assignment[assignment.key],
+                        );
+                        setAssignment(null);
+                      }}
+                    >
+                      Apply
+                    </button>
+                  </div>
+                </ShellDialog>
+              )}
+              <label className="tracker-protection-toggle">
+                <input
+                  type="checkbox"
+                  checked={Boolean(rule.Protection)}
+                  onChange={(event) =>
+                    changeField(
+                      ["Protection"],
+                      {} as FieldDefinition,
+                      event.target.checked
+                        ? getSchemaDefaults("TrackerProtection")
+                        : null,
+                    )
+                  }
+                />
+                Override inherited protection
+              </label>
+              <ConfigFieldSearch.Provider value={fieldSearch}>
+                <FieldGroup
+                  title={null}
+                  fields={trackerRuleFields(rule)}
+                  state={rule}
+                  basePath={[]}
+                  sectionKey={`Trackers.${index}`}
+                  onChange={changeField}
+                />
+              </ConfigFieldSearch.Provider>
+              {saveError && (
+                <p
+                  className="settings-notice settings-notice--error"
+                  role="alert"
+                >
+                  {saveError}
+                </p>
+              )}
+            </ConfigFieldsLock>
           </div>
           <div className="modal-footer">
             {index < rules.length && (

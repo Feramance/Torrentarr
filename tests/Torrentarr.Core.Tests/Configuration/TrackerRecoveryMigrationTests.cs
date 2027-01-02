@@ -65,8 +65,8 @@ public sealed class TrackerRecoveryMigrationTests
             var config = loader.Load();
             var client = config.GetTorrentClient(id)!;
             client.TrackerRecoveryEnabled.Should().BeTrue();
-            client.Maintenance.Operations.Should().NotContainKey("UnregisteredCleanup");
-            client.Maintenance.Operations["UnregisteredCleanup"] = new();
+            client.Maintenance.Operations["UnregisteredCleanup"].Enabled.Should().BeFalse();
+            MaintenanceRequirements.Enabled(MaintenanceOperation.UnregisteredCleanup, client.Maintenance).Should().BeFalse();
             client.TrackerRecoveryEnabled = false;
             client.Maintenance.Operations["UnregisteredCleanup"].ExecutionMode = "manual";
             client.Maintenance.Operations["UnregisteredCleanup"].Scope = "managed";

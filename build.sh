@@ -42,10 +42,8 @@ echo ""
 echo -e "${BLUE}Building React frontend...${NC}"
 cd webui
 
-if [ ! -d "node_modules" ]; then
-    echo "Installing npm dependencies..."
-    npm install
-fi
+echo "Installing npm dependencies from the lockfile..."
+npm ci
 
 echo "Building production bundle..."
 npm run build

@@ -115,6 +115,95 @@ describe("HistoryView", () => {
     ).toBeInTheDocument();
   });
 
+  it("shows native recheck acknowledgements as accepted requests without completion proof", async () => {
+    getHistory.mockResolvedValue({
+      ...response,
+      types: ["recheck"],
+      entries: [
+        {
+          ...entry,
+          type: "recheck",
+          subjectType: "torrent",
+          subjectId: "fixture",
+          summary: "recheck · fixture",
+          clientInstance: "seedbox",
+          commandId: null,
+          outcome: "accepted",
+          details: '{"httpStatus":200}',
+        },
+      ],
+    });
+    render(<HistoryView active />);
+    const row = (await screen.findByText("Torrent fixture…")).closest("tr")!;
+    expect(within(row).getByText("Recheck request")).toBeVisible();
+    expect(within(row).getByText("accepted")).toHaveClass(
+      "history-outcome--accepted",
+    );
+    await userEvent.click(
+      within(row).getByRole("button", { name: "View details" }),
+    );
+    const panel = screen.getByRole("region", {
+      name: "Details for recheck · fixture",
+    });
+    expect(
+      within(panel).getByText(
+        "Accepted by client; recheck completion is not confirmed.",
+      ),
+    ).toBeVisible();
+    expect(
+      within(panel).queryByText("Confirmed", { exact: true }),
+    ).not.toBeInTheDocument();
+    expect(within(panel).queryByText("Arr command")).not.toBeInTheDocument();
+  });
+
+  it("labels native host maintenance removals and routes to application logs", async () => {
+    getHistory.mockResolvedValue({
+      ...response,
+      workers: [...response.workers, "Maintenance"],
+      entries: [
+        {
+          ...entry,
+          instance: "Maintenance",
+          loop: "maintenance",
+          source: "host",
+          type: "torrent-removal",
+          subjectType: "torrent",
+          subjectId: "record",
+          summary: "delete · record",
+          clientInstance: "one",
+          logStream: "all",
+          commandId: null,
+          outcome: "unknown",
+        },
+      ],
+    });
+    const navigation = vi.spyOn(window, "dispatchEvent");
+    render(<HistoryView active />);
+    expect(await screen.findByText("Application action")).toBeInTheDocument();
+    await userEvent.click(
+      screen.getByRole("button", { name: "View details", exact: true }),
+    );
+    expect(screen.getByText("Application initiated")).toBeInTheDocument();
+    await userEvent.click(
+      screen.getByRole("button", { name: "View related logs" }),
+    );
+    expect(navigation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        detail: expect.objectContaining({
+          tab: "logs",
+          relatedLogs: expect.objectContaining({ stream: "all" }),
+        }),
+      }),
+    );
+    await userEvent.selectOptions(
+      screen.getByRole("combobox", { name: "Worker" }),
+      "Maintenance",
+    );
+    expect(
+      screen.queryByText("Search details for Maintenance"),
+    ).not.toBeInTheDocument();
+  });
+
   it("labels observed changes and exposes identifiers in row details", async () => {
     getHistory.mockResolvedValue({
       ...response,
@@ -246,6 +335,115 @@ it("refreshes a pending outcome after the row leaves the newest page", async () 
   expect(within(row).getByText("submitted")).toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
   expect(await within(row).findByText("failed")).toBeInTheDocument();
+});
+
+it("removes pruned records within an authoritative live page and preserves loaded older rows", async () => {
+  const tick = ticker();
+  const latest = {
+    ...entry,
+    id: 8,
+    summary: "Current action",
+    outcome: "completed",
+  };
+  const expired = { ...entry, id: 7, summary: "Pruned submission" };
+  const older = {
+    ...entry,
+    id: 2,
+    summary: "Old retained action",
+    outcome: "completed",
+  };
+  getHistory
+    .mockResolvedValueOnce({
+      ...response,
+      entries: [latest, expired],
+      nextCursor: 7,
+    })
+    .mockResolvedValueOnce({ ...response, entries: [older], nextCursor: 2 })
+    .mockResolvedValueOnce({
+      ...response,
+      entries: [
+        latest,
+        { ...entry, id: 5, summary: "Retained action", outcome: "completed" },
+      ],
+      nextCursor: 5,
+    });
+  render(<HistoryView active />);
+  expect(await screen.findByText("Pruned submission")).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Load older" }));
+  expect(await screen.findByText("Old retained action")).toBeInTheDocument();
+  await act(async () => tick());
+  expect(screen.queryByText("Pruned submission")).not.toBeInTheDocument();
+  expect(screen.getByText("Old retained action")).toBeInTheDocument();
+  expect(screen.getByText("Retained action")).toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: "Load older" }),
+  ).toBeInTheDocument();
+});
+
+it("clears pruned history and its pagination when a manual refresh exhausts the server", async () => {
+  const older = {
+    ...entry,
+    id: 2,
+    summary: "Old terminal action",
+    outcome: "completed",
+  };
+  getHistory
+    .mockResolvedValueOnce({ ...response, entries: [entry], nextCursor: 3 })
+    .mockResolvedValueOnce({ ...response, entries: [older], nextCursor: 2 })
+    .mockResolvedValueOnce({ ...response, entries: [], nextCursor: null });
+  render(<HistoryView active />);
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Load older" }),
+  );
+  expect(await screen.findByText("Old terminal action")).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(
+    await screen.findByText("No worker history has been recorded yet."),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Load older" }),
+  ).not.toBeInTheDocument();
+});
+
+it("periodically rechecks terminal rows on older loaded pages", async () => {
+  const tick = ticker();
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  const latest = {
+    ...entry,
+    id: 8,
+    summary: "Current action",
+    outcome: "completed",
+  };
+  const older = {
+    ...entry,
+    id: 2,
+    summary: "Pruned old terminal",
+    outcome: "completed",
+  };
+  getHistory
+    .mockResolvedValueOnce({ ...response, entries: [latest], nextCursor: 8 })
+    .mockResolvedValueOnce({ ...response, entries: [older], nextCursor: 2 })
+    .mockResolvedValueOnce({ ...response, entries: [latest], nextCursor: 8 })
+    .mockResolvedValueOnce({
+      ...response,
+      entries: [
+        { ...entry, id: 1, summary: "Still retained", outcome: "completed" },
+      ],
+      nextCursor: null,
+    });
+  render(<HistoryView active />);
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Load older" }),
+  );
+  expect(await screen.findByText("Pruned old terminal")).toBeInTheDocument();
+  clock.mockReturnValue(now + 61_000);
+  await act(async () => tick());
+  expect(screen.queryByText("Pruned old terminal")).not.toBeInTheDocument();
+  expect(screen.getByText("Still retained")).toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Load older" }),
+  ).not.toBeInTheDocument();
 });
 
 it("pauses live requests when hidden, inactive, or disabled and catches up on visibility", async () => {

@@ -1,4 +1,6 @@
 using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
+using Torrentarr.Infrastructure.Database;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database.Models;
@@ -28,9 +30,89 @@ public class SonarrSearchScopeTests
             AirDateUtc = Now.AddYears(-index - 1)
         }).ToList();
 
-    private List<SearchCandidate> Needs(List<EpisodeFilesModel> episodes) => SonarrSearchScope.Candidates(episodes, _config, Now);
+    private List<SearchCandidate> Needs(List<EpisodeFilesModel> episodes) => SonarrSearchScope.Candidates(SonarrSearchScope.Project(episodes.AsQueryable()).ToList(), _config, Now);
     private List<SonarrSearchPlan> Plan(List<EpisodeFilesModel> episodes, List<SearchCandidate>? requested = null) =>
-        SonarrSearchScope.Plan(requested ?? Needs(episodes), episodes, _series, _config, Now);
+        SonarrSearchScope.Plan(requested ?? Needs(episodes), SonarrSearchScope.Project(episodes.AsQueryable()).ToList(), _series.Where(s => s.Monitored == true).Select(s => s.ArrId).ToHashSet(), _config, Now);
+
+    [Fact]
+    public async Task ProjectionReadsOnlySearchEvidenceWithoutFileOrProfileMetadata()
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var episode = Episodes(1, 1).Single();
+        episode.SeriesTitle = "fixture";
+        episode.IsRequest = true;
+        episode.CustomFormatNames = ["unused format"];
+        episode.QualityProfileName = "unused profile";
+        db.Episodes.Add(episode);
+        await db.SaveChangesAsync();
+        var query = SonarrSearchScope.Project(db.Episodes.AsNoTracking());
+        query.ToQueryString().Should().NotContain("customformatnames").And.NotContain("qualityprofilename").And.NotContain("episodefileid");
+        _config.SearchMissing = true;
+        var expected = Needs([episode]);
+        SonarrSearchScope.Candidates(await query.ToListAsync(), _config, Now).Should().BeEquivalentTo(expected);
+    }
+
+    [Fact]
+    public void CandidateDeduplicationRetainsFirstEligibleRowInInventoryOrder()
+    {
+        _config.SearchMissing = true;
+        var ineligible = Episodes(1, 0).Single();
+        var eligible = Episodes(1, 1).Single();
+        eligible.SeriesTitle = "first eligible";
+        var duplicate = Episodes(1, 1).Single();
+        duplicate.SeriesTitle = "later duplicate";
+        var other = Episodes(1, 1, firstId: 2).Single();
+
+        var candidates = Needs([ineligible, eligible, other, duplicate]);
+
+        candidates.Select(c => c.ArrId).Should().Equal(1, 2);
+        candidates[0].Title.Should().Be("first eligible S01E01");
+    }
+
+    [Theory]
+    [InlineData("series", 5)]
+    [InlineData("season", 5)]
+    [InlineData("smart", 5)]
+    public void PopulationCountsPreserveCoverageAndInventoryOrder(string mode, int total)
+    {
+        _config.SearchMissing = true;
+        _config.SearchBySeries = mode;
+        var inventory = Episodes(5, 3);
+        var future = Episodes(1, 0, firstId: 6).Single();
+        future.AirDateUtc = Now.AddDays(1);
+        var undated = Episodes(1, 0, firstId: 7).Single();
+        undated.AirDateUtc = null;
+        var unmonitored = Episodes(1, 0, firstId: 8).Single();
+        unmonitored.Monitored = false;
+        var special = Episodes(1, 0, season: 0, firstId: 9).Single();
+        inventory.AddRange([future, undated, unmonitored, special]);
+        inventory.Reverse();
+
+        var plan = Plan(inventory).Should().ContainSingle().Which;
+        plan.TotalCount.Should().Be(total);
+        plan.EligibleCount.Should().Be(3);
+        plan.Covered.Select(c => c.ArrId).Should().Equal(3, 2, 1);
+    }
+
+    [Theory]
+    [InlineData("series")]
+    [InlineData("season")]
+    [InlineData("smart")]
+    public void UnverifiedInstalledMetadataNeverBroadensMissingSearch(string mode)
+    {
+        _config.SearchBySeries = mode;
+        _config.SearchMissing = true;
+        _config.QualityUnmetSearch = true;
+        var episodes = Episodes(3, 2);
+        episodes[2].QualityMet = false;
+        episodes[2].Reason = SonarrSearchScope.FileMetadataUnavailable;
+        Needs(episodes).Should().HaveCount(2).And.OnlyContain(c => c.Reason == "Missing");
+        Plan(episodes).Should().HaveCount(2).And.OnlyContain(p => p.Command == "EpisodeSearch");
+        episodes[2].Reason = "Quality";
+        Needs(episodes).Should().HaveCount(3);
+    }
 
     [Fact]
     public void UnknownAirdate_WaitsForReleaseButAllowsUpgradeAndExplicitRetry()
@@ -186,6 +268,29 @@ public class SonarrSearchScopeTests
         var plan = Plan(episodes, Needs(episodes).Take(1).ToList()).Single();
         plan.Command.Should().Be("SeriesSearch");
         plan.Covered.Select(c => c.ArrId).Should().Equal(1, 2, 3);
+    }
+
+    [Fact]
+    public void ExplicitSeriesSearchPreservesNeedsThenRequestedOrderAcrossSeries()
+    {
+        _config.SearchMissing = true;
+        _config.SearchBySeries = "series";
+        var first = Episodes(4, 2);
+        var second = Episodes(4, 2, firstId: 11);
+        foreach (var episode in second) episode.ArrSeriesId = 8;
+        var inventory = new[] { first[0], second[0], first[1], second[1], first[2], second[2], first[3], second[3] }.ToList();
+        var needs = Needs(inventory);
+        var requested = new List<SearchCandidate>
+        {
+            needs.Single(candidate => candidate.ArrId == 11),
+            new() { ArrId = 13, Reason = "Retry" },
+            needs.Single(candidate => candidate.ArrId == 1),
+            new() { ArrId = 3, Reason = "Retry" }
+        };
+        var plans = Plan(inventory, requested);
+        plans.Select(plan => plan.Command).Should().Equal("SeriesSearch", "SeriesSearch");
+        plans[0].Covered.Select(candidate => candidate.ArrId).Should().Equal(11, 12, 13);
+        plans[1].Covered.Select(candidate => candidate.ArrId).Should().Equal(1, 2, 3);
     }
 
     [Theory]

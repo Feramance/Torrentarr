@@ -1,4 +1,8 @@
+using System.Net;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using Torrentarr.Core.Configuration;
+using Torrentarr.Infrastructure.Services;
 using RestSharp;
 
 namespace Torrentarr.Infrastructure.ApiClients.Arr;
@@ -21,22 +25,25 @@ public partial class RadarrClient : IArrActivityClient
     /// Get all movies
     /// </summary>
     public async Task<List<RadarrMovie>> GetMoviesAsync(CancellationToken ct = default)
-        => await ReadMoviesAsync(ct) ?? [];
+        => await GetMovieCatalogAsync(ct);
 
     internal async Task<List<RadarrMovie>> GetMovieCatalogAsync(CancellationToken ct)
-        => await ReadMoviesAsync(ct) ?? throw new InvalidDataException("Radarr did not return a movie catalog.");
-
-    private async Task<List<RadarrMovie>?> ReadMoviesAsync(CancellationToken ct)
     {
         var request = new RestRequest("/api/v3/movie", Method.Get);
         AddApiKeyHeader(request);
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        ArrClientResponse.EnsureSuccess(response, "GET /api/v3/movie");
+        using var response = await ArrCatalogBody.FetchAsync(_client, request, "GET /api/v3/movie", ct);
+        return ArrCatalogInventory.Read<RadarrMovie>(response, "movie", "tmdbId", numericExternalId: true,
+            additionalEvidence: ArrCatalogInventory.ValidMovieState, streamRows: true, ct: ct);
+    }
 
-        return string.IsNullOrWhiteSpace(response.Content)
-            ? null
-            : JsonConvert.DeserializeObject<List<RadarrMovie>>(response.Content);
+    internal async Task VisitMovieCatalogAsync(Action<RadarrMovie> add, Action reset, CancellationToken ct)
+    {
+        var request = new RestRequest("/api/v3/movie", Method.Get);
+        AddApiKeyHeader(request);
+        using var response = await ArrCatalogBody.FetchAsync(_client, request, "GET /api/v3/movie", ct);
+        ArrCatalogInventory.Visit(response, "movie", "tmdbId", numericExternalId: true,
+            ArrCatalogInventory.ValidMovieState, add, reset, ct);
     }
 
     /// <summary>
@@ -62,70 +69,80 @@ public partial class RadarrClient : IArrActivityClient
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
 
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<RadarrMovie>(response.Content);
-        }
-
-        return null;
+        return ArrQualityProfilePut.ReadMedia<RadarrMovie>(response, movieId, "tmdbId");
     }
 
     /// <summary>
     /// Trigger movie search
     /// </summary>
-    public async Task<bool> SearchMovieAsync(int movieId, CancellationToken ct = default)
+    public Task<bool> SearchMovieAsync(int movieId, CancellationToken ct = default) =>
+        SearchMovieAsync(movieId, NewSearchReceipt(), reconcileOnly: false, accepted: null, ct);
+
+    internal static string NewSearchReceipt() => $"Torrentarr/{Guid.NewGuid():N}";
+
+    internal async Task<bool> SearchMovieAsync(int movieId, string receipt, bool reconcileOnly,
+        Func<int, long?, Task>? accepted, CancellationToken ct)
     {
-        var request = new RestRequest("/api/v3/command", Method.Post);
-        AddApiKeyHeader(request);
-
-        var command = new
+        async Task<bool> ConfirmAsync(int commandId, long? queuedAt = null)
         {
-            name = "MoviesSearch",
-            movieIds = new[] { movieId }
-        };
-
-        request.AddJsonBody(command);
-
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        return response.IsSuccessful;
-    }
-
-    /// <summary>
-    /// Update movie
-    /// </summary>
-    public async Task<RadarrMovie?> UpdateMovieAsync(RadarrMovie movie, CancellationToken ct = default)
-    {
-        var request = new RestRequest($"/api/v3/movie/{movie.Id}", Method.Put);
-        AddApiKeyHeader(request);
-
-        request.AddJsonBody(movie);
-
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<RadarrMovie>(response.Content);
+            if (accepted != null) await accepted(commandId, queuedAt);
+            return true;
         }
 
-        return null;
+        if (!reconcileOnly)
+        {
+            var request = new RestRequest("/api/v3/command", Method.Post);
+            AddApiKeyHeader(request);
+            request.AddJsonBody(new { name = "MoviesSearch", movieIds = new[] { movieId } });
+            // Radarr retains this header as clientUserAgent on its command resource.
+            request.AddHeader("UserAgent", receipt);
+
+            var response = await ArrClientResponse.ExecuteOnceAsync(_client, request, ct);
+            if (response.IsSuccessful && ArrCommandReceipt.ReadId(response.Content) is { } commandId)
+                return await ConfirmAsync(commandId, ArrCommandReceipt.ReadQueuedAt(response.Content));
+
+            if ((int)response.StatusCode is >= 400 and < 500
+                && response.StatusCode is not (HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests))
+                return false;
+            ct.ThrowIfCancellationRequested();
+        }
+
+        CommandStatus? found = null;
+        using var reconciliation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        reconciliation.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            var matches = (await GetCommandsAsync(reconciliation.Token))
+                .Where(candidate => candidate.ClientUserAgent == receipt).Take(2).ToArray();
+            if (matches is [var match] && match.Id > 0
+                && string.Equals(match.Name, "MoviesSearch", StringComparison.OrdinalIgnoreCase)
+                && match.Body is JObject body && body["movieIds"] is JArray { Count: 1 } ids
+                && ids[0]?.Type == JTokenType.Integer && ids[0]!.Value<int>() == movieId)
+                found = match;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            // Unreadable inventory cannot prove whether Radarr accepted the search.
+        }
+        ct.ThrowIfCancellationRequested();
+        if (found != null) return await ConfirmAsync(found.Id, found.Queued?.ToUnixTimeSeconds());
+        throw new RadarrSearchSubmissionUnknownException(reconcileOnly);
     }
 
     /// <summary>
     /// Get quality profiles
     /// </summary>
     public async Task<List<QualityProfile>> GetQualityProfilesAsync(CancellationToken ct = default)
+        => (await ReadQualityProfileInventoryAsync(ct)).RequireVerified();
+
+    internal async Task<ArrQualityProfileInventory> ReadQualityProfileInventoryAsync(CancellationToken ct)
     {
         var request = new RestRequest("/api/v3/qualityprofile", Method.Get);
         AddApiKeyHeader(request);
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<List<QualityProfile>>(response.Content) ?? new List<QualityProfile>();
-        }
-
-        return new List<QualityProfile>();
+        ArrClientResponse.EnsureSuccess(response, "GET qualityprofile");
+        return ArrQualityProfileInventory.Read(response);
     }
 
     /// <summary>
@@ -161,14 +178,12 @@ public partial class RadarrClient : IArrActivityClient
 
         request.AddQueryParameter("page", page.ToString());
         request.AddQueryParameter("pageSize", pageSize.ToString());
+        request.AddQueryParameter("includeUnknownMovieItems", "true");
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v3/queue");
 
-        if (string.IsNullOrEmpty(response.Content))
-            return new QueueResponse();
-
-        return JsonConvert.DeserializeObject<QueueResponse>(response.Content) ?? new QueueResponse();
+        return ArrQueuePaging.ReadPage<QueueResponse>(response.Content, page);
     }
 
     /// <summary>
@@ -181,35 +196,6 @@ public partial class RadarrClient : IArrActivityClient
             return (response.Page, response.PageSize, response.TotalRecords, response.Records);
         }, item => item.Id, ct);
 
-    public async Task<CommandResponse?> TriggerDownloadedMoviesScanAsync(
-        string path,
-        string downloadClientId,
-        string importMode = "Auto",
-        CancellationToken ct = default)
-    {
-        var request = new RestRequest("/api/v3/command", Method.Post);
-        AddApiKeyHeader(request);
-
-        var command = new
-        {
-            name = "DownloadedMoviesScan",
-            path = path,
-            downloadClientId = downloadClientId.ToUpper(),
-            importMode = importMode
-        };
-
-        request.AddJsonBody(command);
-
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<CommandResponse>(response.Content);
-        }
-
-        return null;
-    }
-
     /// <summary>
     /// Get command status
     /// </summary>
@@ -221,9 +207,7 @@ public partial class RadarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
 
         ArrClientResponse.EnsureSuccess(response, "GET commands");
-        if (string.IsNullOrWhiteSpace(response.Content)) throw new IOException("Arr returned no command inventory.");
-        return JsonConvert.DeserializeObject<List<CommandStatus>>(response.Content)
-            ?? throw new IOException("Arr returned an invalid command inventory.");
+        return ArrCommandInventory.ReadTyped(response.Content);
     }
 
     /// <summary>
@@ -252,14 +236,8 @@ public partial class RadarrClient : IArrActivityClient
         var request = new RestRequest($"/api/v3/queue/{id}", Method.Delete);
         AddApiKeyHeader(request);
 
-        request.AddQueryParameter("removeFromClient", removeFromClient.ToString().ToLower());
-        request.AddQueryParameter("blocklist", blocklist.ToString().ToLower());
-        request.AddQueryParameter("skipRedownload", skipRedownload.ToString().ToLowerInvariant());
-
-        var response = singleAttempt ? await ArrClientResponse.ExecuteOnceAsync(_client, request, ct)
-            : await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        if (throwOnFailure) ArrClientResponse.EnsureSuccess(response, $"DELETE queue/{id} (blocklist={blocklist})");
-        return response.IsSuccessful;
+        return await ArrClientResponse.DeleteQueueAsync(_client, request, id, removeFromClient, blocklist,
+            skipRedownload, throwOnFailure, singleAttempt, ct);
     }
 
     /// <summary>
@@ -307,46 +285,18 @@ public partial class RadarrClient : IArrActivityClient
     /// <summary>
     /// Update movie quality profile, preserving unmapped fields via a raw JSON round-trip.
     /// </summary>
-    public Task<bool> UpdateMovieQualityProfileAsync(int movieId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null) =>
-        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v3/movie/{movieId}", qualityProfileId, ct, expectedProfileId);
-
-    /// <summary>
-    /// Get custom formats
-    /// </summary>
-    public async Task<List<CustomFormat>> GetCustomFormatsAsync(CancellationToken ct = default)
-    {
-        var request = new RestRequest("/api/v3/customformat", Method.Get);
-        AddApiKeyHeader(request);
-
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<List<CustomFormat>>(response.Content) ?? new List<CustomFormat>();
-        }
-
-        return new List<CustomFormat>();
-    }
-
-    public async Task<List<MovieFile>> GetMovieFilesAsync(int movieId, CancellationToken ct = default)
-    {
-        var request = new RestRequest("/api/v3/moviefile", Method.Get);
-        AddApiKeyHeader(request);
-        request.AddQueryParameter("movieId", movieId.ToString());
-
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<List<MovieFile>>(response.Content) ?? new List<MovieFile>();
-        }
-
-        return new List<MovieFile>();
-    }
+    public Task<bool> UpdateMovieQualityProfileAsync(int movieId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null, string? expectedMedia = null) =>
+        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v3/movie/{movieId}", movieId, "tmdbId", qualityProfileId, ct, expectedProfileId, singleSubmission: expectedMedia != null, expectedMedia: expectedMedia);
 
     internal async Task<Dictionary<int, MovieFile>> GetInstalledMovieFilesAsync(IEnumerable<int> fileIds, CancellationToken ct)
     {
         var files = new Dictionary<int, MovieFile>();
+        await VisitInstalledMovieFilesAsync(fileIds, file => files.Add(file.Id, file), ct);
+        return files;
+    }
+
+    internal async Task VisitInstalledMovieFilesAsync(IEnumerable<int> fileIds, Action<MovieFile> add, CancellationToken ct)
+    {
         var supportsBatch = true;
         foreach (var batch in fileIds.Where(id => id > 0).Distinct().Chunk(100))
         {
@@ -364,34 +314,20 @@ public partial class RadarrClient : IArrActivityClient
                     ArrClientResponse.EnsureSuccess(response, "GET /api/v3/moviefile");
                     var rows = JsonConvert.DeserializeObject<List<MovieFile>>(response.Content ?? "")
                         ?? throw new IOException("Radarr did not return a movie file inventory.");
+                    var received = new HashSet<int>();
                     foreach (var row in rows.Where(row => batch.Contains(row.Id)))
-                        if (!files.TryAdd(row.Id, row))
-                            throw new IOException("Radarr returned duplicate movie file IDs.");
+                    {
+                        if (!received.Add(row.Id)) throw new IOException("Radarr returned duplicate movie file IDs.");
+                        add(row);
+                    }
                     continue;
                 }
             }
 
             foreach (var id in batch)
                 if (await GetMovieFileAsync(id, ct) is { } file && file.Id == id)
-                    files.Add(id, file);
+                    add(file);
         }
-        return files;
-    }
-
-    public async Task<List<RadarrMovie>> GetMoviesWithFilesAsync(CancellationToken ct = default)
-    {
-        var request = new RestRequest("/api/v3/movie", Method.Get);
-        AddApiKeyHeader(request);
-        request.AddQueryParameter("includeMovieImages", "false");
-
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<List<RadarrMovie>>(response.Content) ?? new List<RadarrMovie>();
-        }
-
-        return new List<RadarrMovie>();
     }
 
     /// <summary>§6.7: Trigger a full library rescan (RescanMovie command)</summary>
@@ -482,7 +418,7 @@ public class MovieFile
     public int? CustomFormatScore { get; set; }
 
     [JsonProperty("qualityCutoffNotMet")]
-    public bool QualityCutoffNotMet { get; set; }
+    public bool? QualityCutoffNotMet { get; set; }
 
     [JsonProperty("movieId")]
     public int? MovieId { get; set; }
@@ -669,6 +605,12 @@ public class CommandResponse
     public DateTime? Ended { get; set; }
 }
 
+internal sealed class RadarrSearchSubmissionUnknownException(bool previouslyHeld = false) : IOException(
+    "Radarr search may have been accepted. Verify Radarr command history before starting a manual search; automatic retries are held while acceptance is unknown.")
+{
+    internal bool PreviouslyHeld { get; } = previouslyHeld;
+}
+
 public class CommandStatus
 {
     [JsonProperty("id")]
@@ -679,6 +621,15 @@ public class CommandStatus
 
     [JsonProperty("status")]
     public string Status { get; set; } = "";
+
+    [JsonProperty("queued")]
+    public DateTimeOffset? Queued { get; set; }
+
+    [JsonProperty("clientUserAgent")]
+    public string? ClientUserAgent { get; set; }
+
+    [JsonProperty("body")]
+    public JToken? Body { get; set; }
 }
 
 public class SystemInfo

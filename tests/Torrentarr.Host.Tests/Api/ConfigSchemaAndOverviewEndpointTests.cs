@@ -27,6 +27,7 @@ public class ConfigSchemaAndOverviewEndpointTests : IClassFixture<TorrentarrWebA
         json.RootElement.GetProperty("version").GetInt32().Should().Be(1);
         json.RootElement.GetProperty("sections").TryGetProperty("WebUI", out _).Should().BeTrue();
         json.RootElement.GetProperty("sections").TryGetProperty("TorrentClient", out _).Should().BeTrue();
+        json.RootElement.GetProperty("sections").TryGetProperty("qBit", out _).Should().BeFalse();
         json.RootElement.GetProperty("sections").TryGetProperty("Arr", out _).Should().BeTrue();
         json.RootElement.GetProperty("sections").EnumerateObject()
             .Sum(section => section.Value.GetArrayLength()).Should().Be(Torrentarr.Core.Configuration.ConfigSchemaBuilder.Sections.Sum(s => s.Value.Count));

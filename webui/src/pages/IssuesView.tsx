@@ -18,6 +18,7 @@ import type {
   IssuesResponse,
   OperationalIssue,
   OperationalIssueGroup,
+  OperationalRepairProgress,
 } from "../api/types";
 import { PersistentDetails } from "../components/PersistentDetails";
 import { issueGuidance } from "./issueGuidance";
@@ -51,8 +52,7 @@ const countLabel = (count: number, noun: string) =>
 
 function subjectNoun(group: OperationalIssueGroup) {
   if (group.code === "storage.reserve") return "storage monitor";
-  if (group.code.startsWith("maintenance.preview."))
-    return "maintenance preview";
+  if (group.code.startsWith("maintenance.preview.")) return "maintenance issue";
   if (
     group.examples.length > 0 &&
     group.examples.length === group.affected &&
@@ -79,8 +79,51 @@ function affectedLabel(group: OperationalIssueGroup) {
   return countLabel(group.affected, subjectNoun(group));
 }
 
+function issuePathName(path?: string | null) {
+  // POSIX absolute paths can contain a literal backslash in a filename.
+  return path
+    ?.split(path.startsWith("/") ? "/" : /[/\\]/)
+    .filter(Boolean)
+    .at(-1);
+}
+
 function subjectName(item: OperationalIssue) {
+  const file =
+    !item.evidenceUnavailable && item.evidence?.files?.length === 1
+      ? item.evidence.files[0]
+      : undefined;
   switch (item.subjectType) {
+    case "preview-hardlink": {
+      const hash = /^([a-f0-9]{40}|[a-f0-9]{64})\|[^|]*\|\d+$/i.exec(
+        item.subjectId,
+      )?.[1];
+      if (hash && file?.torrentHash?.toLowerCase() !== hash.toLowerCase())
+        return hash;
+      return (
+        file?.torrentName ||
+        file?.torrentHash ||
+        hash ||
+        "Hardlink torrent unavailable"
+      );
+    }
+    case "preview-recycle-discovery": {
+      const name = issuePathName(file?.localPath);
+      return name
+        ? `Recycle discovery directory: ${name}`
+        : "Recycle discovery directory unavailable";
+    }
+    case "preview-recycle":
+    case "preview-recycle-historical": {
+      const prefix =
+        item.subjectType === "preview-recycle-historical"
+          ? "Historical recycle"
+          : "Recycle";
+      if (item.subjectId === "root") return `${prefix} storage root`;
+      const name = issuePathName(file?.localPath);
+      return name
+        ? `${prefix} entry: ${name}`
+        : `${prefix} entry path unavailable`;
+    }
     case "preview":
       return "Maintenance preview";
     case "torrent":
@@ -155,9 +198,15 @@ function IssueTechnicalDetails({
     item.subjectId,
     item.impact,
     item.remediation,
+    item.evidenceUnavailable
+      ? "Stored issue evidence is unavailable."
+      : undefined,
     evidence?.detail,
     evidence?.failure && JSON.stringify(evidence.failure),
     operations?.join(", "),
+    evidence?.affectedArrInstances?.length
+      ? `Last verified affected Arr instances: ${evidence.affectedArrInstances.join(", ")}`
+      : undefined,
     ...Array.from(filesByTorrent, ([torrent, files]) =>
       [
         torrent,
@@ -172,6 +221,11 @@ function IssueTechnicalDetails({
 
   return (
     <>
+      {item.evidenceUnavailable && (
+        <p role="status">
+          Stored issue evidence is unavailable. The issue remains recorded.
+        </p>
+      )}
       {evidence?.failure && (
         <div className="issue-failure">
           <p>
@@ -196,6 +250,12 @@ function IssueTechnicalDetails({
       {!!operations?.length && (
         <p>
           <strong>Affected operations</strong> {operations.join(", ")}
+        </p>
+      )}
+      {!!evidence?.affectedArrInstances?.length && (
+        <p>
+          <strong>Last verified affected Arr instances</strong>{" "}
+          {evidence.affectedArrInstances.join(", ")}
         </p>
       )}
       {(!!evidence?.affectedFiles || !!evidence?.affectedTorrents) && (
@@ -226,9 +286,8 @@ function IssueTechnicalDetails({
                       <li key={index}>
                         <details>
                           <summary>
-                            {(file.clientPath || file.localPath)
-                              ?.split(/[/\\]/)
-                              .pop() || "File path unavailable"}
+                            {issuePathName(file.clientPath || file.localPath) ||
+                              "File path unavailable"}
                           </summary>
                           <dl className="issue-paths">
                             <dt>Client path</dt>
@@ -305,10 +364,16 @@ function IssueTechnicalDetails({
 function IssueAcknowledgment({
   group,
   state,
+  severity,
+  instance,
+  search,
   refresh,
 }: {
   group: OperationalIssueGroup;
   state: string;
+  severity: string;
+  instance: string;
+  search: string;
   refresh: () => Promise<void>;
 }) {
   const [savingDismissal, setSavingDismissal] = useState(false);
@@ -317,7 +382,12 @@ function IssueAcknowledgment({
     setSavingDismissal(true);
     setDismissalError("");
     try {
-      await setIssueGroupDismissal(group.id, state === "active");
+      await setIssueGroupDismissal(group.id, state === "active", {
+        category: group.category,
+        ...(severity ? { severity } : {}),
+        ...(instance ? { instance } : {}),
+        ...(search ? { q: search } : {}),
+      });
       window.dispatchEvent(new Event(STATISTICS_UPDATED));
       await refresh();
     } catch {
@@ -345,6 +415,131 @@ function IssueAcknowledgment({
       </button>
       {dismissalError && <p role="alert">{dismissalError}</p>}
     </div>
+  );
+}
+
+const repairLabels = {
+  checking: "Automatic recheck in progress",
+  waiting: "Waiting to retry the automatic recheck",
+  blocked: "Automatic recheck blocked: client inspection unavailable",
+  upstream: "Last check blocked upstream; no retry time confirmed",
+  verified: "Recovery verified by an automatic recheck",
+};
+
+function RepairStatus({
+  progress,
+  context,
+  healthyRecoveryGrace = false,
+}: {
+  progress: OperationalRepairProgress;
+  context?: string;
+  healthyRecoveryGrace?: boolean;
+}) {
+  return (
+    <span className="muted issue-repair-status">
+      {context}
+      {healthyRecoveryGrace
+        ? "Observing healthy recovery"
+        : repairLabels[progress.state]}
+      {progress.lastAttemptAt && (
+        <>
+          {healthyRecoveryGrace ? " · Last observation: " : " · Last attempt: "}
+          <time dateTime={progress.lastAttemptAt}>
+            {new Date(progress.lastAttemptAt).toLocaleString()}
+          </time>
+        </>
+      )}
+      {progress.nextAttemptAt && (
+        <>
+          {healthyRecoveryGrace
+            ? " · Earliest reset: "
+            : " · Next check eligible: "}
+          <time dateTime={progress.nextAttemptAt}>
+            {new Date(progress.nextAttemptAt).toLocaleString()}
+          </time>
+        </>
+      )}
+      {!!progress.verifiedOperations?.length && (
+        <>
+          {" · Verified phases: "}
+          {progress.verifiedOperations.join(", ")}
+        </>
+      )}
+      {!!progress.pendingOperations?.length && (
+        <>
+          {" · Pending phases: "}
+          {progress.pendingOperations.join(", ")}
+        </>
+      )}
+      {progress.currentHealthOnly && (
+        <>
+          {" · Current health only; historical submission outcome not inferred"}
+        </>
+      )}
+      {progress.verifiedAt && (
+        <>
+          {" · "}
+          <time dateTime={progress.verifiedAt}>
+            {new Date(progress.verifiedAt).toLocaleString()}
+          </time>
+        </>
+      )}
+    </span>
+  );
+}
+
+function GroupRepairStatus({ group }: { group: OperationalIssueGroup }) {
+  for (const state of [
+    "checking",
+    "blocked",
+    "waiting",
+    "upstream",
+    "verified",
+  ] as const) {
+    const sample = group.examples.find(
+      (item) => item.repairProgress?.state === state,
+    );
+    if (sample?.repairProgress) {
+      return (
+        <RepairStatus
+          progress={sample.repairProgress}
+          healthyRecoveryGrace={
+            sample.code === "automation.recovery" &&
+            sample.repairProgress.state === "waiting"
+          }
+          context={group.affected > 1 ? "One affected item: " : undefined}
+        />
+      );
+    }
+  }
+  return null;
+}
+
+function IssueItemRepairStatus({
+  item,
+  examples,
+}: {
+  item: OperationalIssue;
+  examples: OperationalIssue[];
+}) {
+  const sample = examples.find((example) => example.id === item.id);
+  const progress = (sample ?? item).repairProgress;
+  if (!progress) return null;
+  return (
+    <p>
+      <RepairStatus
+        progress={progress}
+        healthyRecoveryGrace={
+          (sample ?? item).code === "automation.recovery" &&
+          progress.state === "waiting"
+        }
+        context={
+          !sample && progress.state !== "verified"
+            ? "At last detail refresh: "
+            : undefined
+        }
+      />
+    </p>
   );
 }
 
@@ -433,6 +628,12 @@ function IssueDetails({
     group.lastObserved,
     group.affected,
     group.hasResolvedItems,
+    group.examples.map((item) => [
+      item.id,
+      item.repairProgress?.state,
+      item.repairProgress?.lastAttemptAt,
+      item.evidence?.affectedArrInstances,
+    ]),
   ]);
   const previousSnapshot = useRef(snapshot);
   useEffect(() => {
@@ -450,8 +651,9 @@ function IssueDetails({
     : guidance?.[2] ?? (group.remediation ? [group.remediation] : []);
   const configAction = (issue: OperationalIssue, exactSubject: boolean) => {
     const destination: ConfigDestination = {
-      client: issue.clientInstance || undefined,
-      arr: issue.arrInstance || undefined,
+      client:
+        issue.configuredClientInstance || issue.clientInstance || undefined,
+      arr: issue.configuredArrInstance || issue.arrInstance || undefined,
     };
     let label = "Open Config";
     switch (issue.code) {
@@ -571,17 +773,30 @@ function IssueDetails({
             <button
               type="button"
               className="btn small"
+              disabled={Boolean(
+                group.clientInstance &&
+                  group.configuredClientInstance === null &&
+                  (qbitProtection ||
+                    target === "maintenance" ||
+                    target === "qbittorrent"),
+              )}
               onClick={() =>
                 requestNavigateTab(
                   qbitProtection
                     ? {
                         tab: "qbittorrent",
-                        qbitInstance: group.clientInstance || undefined,
+                        qbitInstance:
+                          group.configuredClientInstance ||
+                          group.clientInstance ||
+                          undefined,
                         qbitProtection,
                       }
                     : {
                         tab: target,
-                        manageClientId: group.clientInstance || undefined,
+                        manageClientId:
+                          group.configuredClientInstance ||
+                          group.clientInstance ||
+                          undefined,
                       },
                 )
               }
@@ -654,6 +869,33 @@ function IssueDetails({
                   ? `Resolved ${new Date(item.resolvedAt).toLocaleString()} · ${item.resolution ?? "Recovered"}`
                   : `First observed ${new Date(item.firstObserved).toLocaleString()} · Last observed ${new Date(item.lastObserved).toLocaleString()}`}
               </p>
+              <IssueItemRepairStatus
+                item={item}
+                examples={showingResolved ? [] : group.examples}
+              />
+              {item.repairHistory && item.repairHistory.length > 0 && (
+                <details>
+                  <summary>Repair history</summary>
+                  <ol>
+                    {item.repairHistory.map((check) => (
+                      <li
+                        key={JSON.stringify([check.startedAt, check.outcome])}
+                      >
+                        <time dateTime={check.finishedAt}>
+                          {new Date(check.finishedAt).toLocaleString()}
+                        </time>
+                        {" · "}
+                        {check.outcome === "verified"
+                          ? "Recovery verified"
+                          : check.outcome === "blocked"
+                            ? "Check blocked"
+                            : "Recovery not verified"}
+                        {check.detail && ` · ${check.detail}`}
+                      </li>
+                    ))}
+                  </ol>
+                </details>
+              )}
               <IssueTechnicalDetails item={item} summary={description} />
               <div className="actions issue-actions">
                 {item.relatedLogStream && (
@@ -667,7 +909,9 @@ function IssueDetails({
                       })
                     }
                   >
-                    Browse worker logs
+                    {item.relatedLogStream.startsWith("worker-")
+                      ? "Browse worker logs"
+                      : "Browse related logs"}
                   </button>
                 )}
                 {target === "config" &&
@@ -678,6 +922,16 @@ function IssueDetails({
             </li>
           ))}
         </ul>
+        {!loaded && items.length > 0 && (
+          <button
+            type="button"
+            className="btn small ghost"
+            disabled={loading}
+            onClick={() => void load(state, 0)}
+          >
+            Load repair history
+          </button>
+        )}
         <div className="actions issue-pagination">
           {!loaded && items.length < total && (
             <button
@@ -850,11 +1104,21 @@ export function IssuesView({
     };
   }, [active, invalidateRequest, load]);
   const change = (set: (value: string) => void, value: string) => {
+    invalidateRequest();
     set(value);
     setPage(0);
     setLoading(true);
     setData(undefined);
   };
+  const pending =
+    state === "active"
+      ? (data?.pending ?? []).filter(
+          (p) =>
+            !p.resolved &&
+            p.report.category === category &&
+            (!severity || p.report.severity === severity),
+        )
+      : [];
   return (
     <section className="card issues-view" aria-label="Issues">
       <div className="card-body">
@@ -960,6 +1224,7 @@ export function IssuesView({
               type="button"
               className="btn ghost"
               onClick={() => {
+                invalidateRequest();
                 setState("active");
                 setSeverity("");
                 setInstance("");
@@ -993,51 +1258,60 @@ export function IssuesView({
               and Logs.
             </p>
           )}
-          {data?.pending
-            .filter(
-              (p) =>
-                !p.resolved &&
-                p.report.category === category &&
-                (!instance ||
-                  p.report.arrInstance === instance ||
-                  p.report.clientInstance === instance),
-            )
-            .map((p, i) => (
-              <div className="issue-row" key={`${p.report.code}-${i}`}>
-                <strong>{issueTitle(p.report)}</strong>
-                <p>
-                  {(p.report.evidence?.failure
-                    ? p.report.evidence.failure.summary
-                    : issueGuidance(p.report.code)?.[1]) ?? p.report.impact}
-                </p>
-                <ol>
-                  {(
-                    (p.report.evidence?.failure
-                      ? [p.report.evidence.failure.remediation]
-                      : issueGuidance(p.report.code)?.[2]) ?? [
-                      p.report.remediation,
-                    ]
-                  )
-                    .filter(Boolean)
-                    .map((step) => (
-                      <li key={step}>{step}</li>
-                    ))}
-                </ol>
-                <span className="muted">Pending persistence</span>
-              </div>
-            ))}
-          {loading && !data && <LoadingState>Loading issues…</LoadingState>}
-          {!loading && data?.available && !data.items.length && (
-            <EmptyState
-              title={
-                state === "active"
-                  ? "No active issues match these filters."
-                  : state === "dismissed"
-                    ? "No acknowledged warnings match these filters."
-                    : "No resolved issues match these filters."
-              }
-            />
+          {pending.length > 0 && (
+            <p className="hint">
+              Pending issue reports are shown separately until saved.
+            </p>
           )}
+          {pending.map((p, i) => (
+            <div className="issue-row" key={`${p.report.code}-${i}`}>
+              <span
+                className={`issue-severity issue-severity--${p.report.severity}`}
+              >
+                {p.report.severity === "error" ? "Error" : "Warning"}
+              </span>
+              <strong>{issueTitle(p.report)}</strong>
+              <span className="muted">
+                {[p.report.arrInstance, p.report.clientInstance]
+                  .filter(Boolean)
+                  .join(" · ") || "Application"}
+              </span>
+              <p>
+                {(p.report.evidence?.failure
+                  ? p.report.evidence.failure.summary
+                  : issueGuidance(p.report.code)?.[1]) ?? p.report.impact}
+              </p>
+              <ol>
+                {(
+                  (p.report.evidence?.failure
+                    ? [p.report.evidence.failure.remediation]
+                    : issueGuidance(p.report.code)?.[2]) ?? [
+                    p.report.remediation,
+                  ]
+                )
+                  .filter(Boolean)
+                  .map((step) => (
+                    <li key={step}>{step}</li>
+                  ))}
+              </ol>
+              <span className="muted">Pending persistence</span>
+            </div>
+          ))}
+          {loading && !data && <LoadingState>Loading issues…</LoadingState>}
+          {!loading &&
+            data?.available &&
+            !data.items.length &&
+            !pending.length && (
+              <EmptyState
+                title={
+                  state === "active"
+                    ? "No active issues match these filters."
+                    : state === "dismissed"
+                      ? "No acknowledged warnings match these filters."
+                      : "No resolved issues match these filters."
+                }
+              />
+            )}
           {data?.items.map((group) => (
             <div
               className="issue-row issue-group"
@@ -1080,6 +1354,7 @@ export function IssuesView({
                   <time dateTime={group.lastObserved}>
                     {new Date(group.lastObserved).toLocaleString()}
                   </time>
+                  <GroupRepairStatus group={group} />
                 </summary>
                 <IssueDetails
                   key={JSON.stringify([state, severity, instance, search])}
@@ -1091,14 +1366,21 @@ export function IssuesView({
                   refresh={load}
                 />
               </PersistentDetails>
-              <IssueAcknowledgment group={group} state={state} refresh={load} />
+              <IssueAcknowledgment
+                group={group}
+                state={state}
+                severity={severity}
+                instance={instance}
+                search={search}
+                refresh={load}
+              />
             </div>
           ))}
           {data?.available && (
             <Pagination
               simple
-              label="Issue groups"
-              itemsLabel="groups"
+              label="Saved issue groups"
+              itemsLabel="saved groups"
               currentPage={data.page}
               totalPages={Math.ceil((data.total ?? 0) / data.pageSize)}
               totalItems={data.total ?? 0}

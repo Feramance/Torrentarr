@@ -54,7 +54,7 @@ Torrentarr's configuration is organized into several sections:
 
 1. **[Settings](#settings-section)** - Global Torrentarr settings
 2. **[WebUI](#webui-section)** - Web interface configuration
-3. **[qBit](#qbit-section)** - qBittorrent connection
+3. **[TorrentClient](#torrentclient-section)** - torrent client connection
 4. **[Sonarr-*](#arr-sections)** - Sonarr instance configuration
 5. **[Radarr-*](#arr-sections)** - Radarr instance configuration
 6. **[Lidarr-*](#arr-sections)** - Lidarr instance configuration
@@ -140,7 +140,7 @@ The numeric **major** of this field follows Torrentarr’s release policy: **one
 
 ### HistoryRetentionDays
 
-`HistoryRetentionDays = 30` keeps worker action history for 30 days by default. Set a positive number of days in General settings or `[Settings]`; changes apply during the next hourly cleanup. History survives restarts and starts collecting after upgrade. The History page, immediately below Logs, filters worker actions and observed item additions, updates, and deletions by worker and action type.
+`HistoryRetentionDays = 30` keeps worker action history for 30 days by default. Set a positive number of days in General settings or `[Settings]`; changes apply during the next hourly cleanup. Submitted Arr commands are retained until their outcomes can be reconciled or the seven-day evidence window expires; terminal outcomes are retained from completion or expiry. Native recheck acknowledgements are accepted-request history, not completed disk checks, and follow ordinary event retention. History survives restarts and starts collecting after upgrade. The History page, immediately below Logs, filters worker actions and observed item additions, updates, and deletions by worker and action type.
 
 ### ConsoleLevel
 
@@ -179,16 +179,16 @@ Logging = true
 
 Enable or disable logging to files. When enabled, logs are written to:
 
-- Native: `~/logs/` or `%USERPROFILE%\logs\`
+- Native: the resolved configuration data directory's `logs/` subdirectory
 - Docker: `/config/logs/`
 
 **Log files created:**
 
-- `Main.log` - Torrentarr main process
-- `WebUI.log` - Web interface
-- `Radarr-<name>.log` - Per Radarr instance
-- `Sonarr-<name>.log` - Per Sonarr instance
-- `Lidarr-<name>.log` - Per Lidarr instance
+- `all-YYYYMMDD.log` - Combined events
+- `torrentarr-YYYYMMDD.log` - Host and embedded WebUI
+- `webui-YYYYMMDD.log` - Standalone WebUI
+- `worker-<safe-name>-YYYYMMDD.log` - Per-worker stream
+- `freespace-YYYYMMDD.log` - Free-space decisions
 
 **Recommendation:** Keep enabled for troubleshooting.
 
@@ -205,6 +205,7 @@ Host = "localhost"
 Port = 8080
 DownloadPath = "/downloads"
 TorrentScanIntervalSeconds = 30
+AutoResume = true
 FreeSpace = [
   { Path = "/data/downloads", Enabled = true, Limit = "50G" },
   { Path = "/data/archive", Enabled = false, Limit = "100G" }
@@ -215,9 +216,9 @@ ClientPath = "/downloads"
 LocalPath = "/data/downloads"
 ```
 
-The same fields work in legacy `[qBit]` and `[qBit-name]` sections. `DownloadPath` is the default root **as seen by the client**, used when creating missing categories. Existing category paths are preserved. Monitor `Path` values are absolute paths **as seen by Torrentarr**; mounts must already exist. Path mappings translate between these views without moving files.
+`DownloadPath` is the default root **as seen by the client**, used when creating missing categories. Existing category paths are preserved. Monitor `Path` values are absolute paths **as seen by Torrentarr**; mounts must already exist. Path mappings translate between these views without moving files.
 
-Recycling requires explicit mappings for every configured client's file ownership inventory, including when client and Torrentarr paths are identical. A missing mapping keeps affected cleanup pending; it does not indicate a worker crash. For a shared `/downloads` mount visible at the same path in both containers:
+Recycling requires explicit mappings for every configured client's file-reference inventory, including when client and Torrentarr paths are identical. A missing mapping keeps affected cleanup pending; it does not indicate a worker crash. For a shared `/downloads` mount visible at the same path in both containers:
 
 ```toml
 [[TorrentClient.local.Maintenance.PathMappings]]
@@ -225,15 +226,17 @@ ClientPath = '/downloads'
 LocalPath = '/downloads'
 ```
 
-Use this example instead of the mapping above when both paths match. For Docker, `LocalPath` is the path **inside Torrentarr's container**, not the host path. Verify the mounted directory and permissions before saving; a mapping does not create a mount. Config reload applies saved mappings on the next worker cycle, which can then perform previously blocked recycling after fresh protection and ownership checks.
+Use this example instead of the mapping above when both paths match. For Docker, `LocalPath` is the path **inside Torrentarr's container**, not the host path. Verify the mounted directory and permissions before saving; a mapping does not create a mount. Config reload applies saved mappings on the next worker cycle, which can then perform previously blocked recycling after fresh protection and file-reference checks.
 
 New clients have no monitors. New monitor rows start disabled with a `10G` limit. Limits accept nonnegative bytes or K/M/G/T suffixes (powers of 1024); use `Enabled = false` to disable a row. Duplicate paths are rejected, while temporarily unavailable paths may still be saved.
 
+`AutoResume` defaults to `true` for each torrent client and takes effect immediately on configuration changes and startup. Eligible manual pauses can resume; disabling it preserves paused torrents. Ignored torrents and storage, identity and tracker protection holds always take precedence. Free-space monitoring is configured separately. An explicit legacy `Settings.AutoPauseResume` value is carried into this setting during migration. Automatic paused-torrent repair also skips a verified free-space-attributed pause while that hold is active; a reviewed one-time recheck remains available. A prior unverified recheck receipt is preserved until fresh recovery evidence is available.
+
 `TorrentScanIntervalSeconds` accepts only 5, 15, 30, 60, 90, or 120 seconds; new clients default to 30. Arr and qBit-only torrent processing, tracker sorting, failed/recheck handling, and routine protection inspections follow this per-client interval. Free space checks use the shortest interval among clients sharing each filesystem. Independent filesystems keep separate deadlines. Scans run immediately at startup; configuration changes and client reconnections can wake processing early. Each loop runs sequentially and skips missed ticks; slow operations and error backoff can delay scans. Fresh safety checks and manual actions may run between scans.
 
-Exactly one host-owned `FreeSpaceManager` reads the client inventories and allocates space per shared filesystem. Clients and paths on the same storage share one budget and the largest enabled reserve. Remaining active unmanaged downloads consume that budget too. Managed downloads are evaluated globally oldest first by added date, reserving each torrent's remaining bytes once, and only downloads that do not fit are paused. User-paused torrents remain paused.
+Exactly one Host-managed `FreeSpaceManager` reads the client inventories and allocates space per shared filesystem. Clients and paths on the same storage share one budget and the largest enabled reserve. Remaining active unmanaged downloads consume that budget too. Managed downloads are evaluated globally oldest first by added date, reserving each torrent's remaining bytes once, and only downloads that do not fit are paused.
 
-Unavailable enabled paths pause affected managed downloads and withhold resumes; healthy independent storage continues. If an enabled client’s torrent inventory is unavailable, all resumes are withheld because its download locations are unknown. Unresolved active download paths also withhold resumes across monitored storage. Unmatched paths are logged and left alone. Disabling/removing a monitor does not automatically resume torrents paused by it. Changes apply on the next processing cycle.
+Unavailable enabled paths pause affected managed downloads and withhold resumes; healthy independent storage continues. Unavailable clients do not count toward committed downloads and are re-evaluated after reconnecting. The configured reserve stays in effect. Unresolved active download paths on reachable clients still withhold resumes. An enabled monitor can resume suitable manually paused incomplete torrents; use the ignored tag to keep an individual torrent paused. Disabling or removing a monitor stops its automatic pauses and resumes. Previously submitted actions still reconcile against fresh client observations, including downloads that complete between scans; disabling monitoring does not submit a new resume. Changes apply on the next processing cycle.
 
 #### Migration to 6.20.3
 
@@ -241,7 +244,7 @@ Clients missing `TorrentScanIntervalSeconds` inherit the nearest allowed interva
 
 #### Migration to 6.20.2
 
-Maintenance remains the canonical per-client configuration and all ten tools remain supported. Configure them under **Maintenance**. Existing maintenance values, scopes, limits, outcomes, and schedules are preserved. Interim Storage and Recovery values fill only missing maintenance settings. Explicit daily cleanup becomes equivalent per-operation scheduling, without enabling unrelated tools. Schema 6.20.2 changes session execution modes to Manual while preserving their schedules. See [Maintenance configuration](maintenance.md).
+Maintenance remains the canonical per-client configuration and all existing tools remain supported. Configure them under **Maintenance**. Existing maintenance values, scopes, limits, outcomes, and schedules are preserved. Interim Storage and Recovery values fill only missing maintenance settings. Explicit daily cleanup becomes equivalent per-operation scheduling, without enabling unrelated tools. Schema 6.20.2 changes session execution modes to Manual while preserving their schedules. See [Maintenance configuration](maintenance.md).
 
 #### Migration to 6.19.0
 
@@ -262,14 +265,10 @@ NoInternetSleepTimer = 15
 **Type:** Integer (seconds)
 **Default:** `15`
 
-How long to wait when internet connection is lost before checking again.
-
-**Process:**
-
-1. Torrentarr pings `PingURLS` to check connectivity
-2. If all pings fail, internet is considered down
-3. Torrentarr sleeps for `NoInternetSleepTimer` seconds
-4. Checks again
+How long normal processing waits before retrying a failed connectivity check.
+A reachable qBittorrent API can satisfy the gate; otherwise Torrentarr probes
+`PingURLS`. Failed probes do not prove an internet outage. Search-only Arr
+workers are not delayed by this gate.
 
 **Recommendation:** `15` for quick recovery, `60` for slower connections.
 
@@ -288,7 +287,7 @@ TorrentScanIntervalSeconds = 30
 **Type:** Integer or duration (seconds)
 **Default:** `5`
 
-Controls periodic Arr catalog synchronization into SQLite. It does not control torrent scans, free space protection, tracker sorting, failed/recheck processing, or search dispatch. Pause ownership, import results, recovery state, and search progress are persisted immediately when actions occur. Catalog sync runs at startup and after configuration changes, then follows this interval.
+Controls periodic Arr catalog synchronization into SQLite. It does not control torrent scans, free space protection, tracker sorting, failed/recheck processing, or search dispatch. Pause attribution, import results, recovery state, and search progress are persisted immediately when actions occur. Catalog sync runs at startup and after configuration changes, then follows this interval.
 
 Search dispatch uses each Arr instance's `EntrySearch.SearchRequestsEvery`; nonpositive values permit continuous searches with a five-second dispatch floor. `SearchLoopDelay` remains the delay between individual search commands. RSS, refresh-download commands, connection recovery, maintenance schedules, and failure backoff retain their own timing.
 
@@ -337,15 +336,14 @@ FailedCategory = "failed"
 **Type:** String
 **Default:** `"failed"`
 
-qBittorrent category for manually marking torrents as failed.
+Exact native qBittorrent category for requesting automatic removal of a failed torrent. A blank value disables it. It must differ from RecheckCategory and ordinary Arr/client-managed category names.
 
 **How to use:**
 
 1. In qBittorrent, move a torrent to this category
 2. Torrentarr detects it on next loop
-3. Torrentarr marks it as failed in Arr
-4. Triggers re-search (if enabled)
-5. Removes torrent and files
+3. Torrentarr checks removal eligibility, including configured seeding and HnR protection, data sharing, and recycle safety
+4. If allowed, Torrentarr removes the torrent according to the applicable safe-removal policy; otherwise it retains it. Moving a torrent here does not itself blocklist the Arr item or trigger a replacement search.
 
 **Use cases:**
 
@@ -364,14 +362,13 @@ RecheckCategory = "recheck"
 **Type:** String
 **Default:** `"recheck"`
 
-qBittorrent category for forcing torrent recheck.
+Exact native qBittorrent category for requesting a torrent recheck. A blank value disables it. It must differ from FailedCategory and ordinary Arr/client-managed category names.
 
 **How to use:**
 
 1. Move torrent to this category in qBittorrent
-2. Torrentarr forces a full recheck
-3. Moves torrent back to original category
-4. Continues normal processing
+2. Torrentarr requests a native recheck when the client supports it and current safety and eligibility checks pass
+3. The torrent remains in this category until you move it back; Torrentarr does not repeatedly recheck an unchanged torrent already handled.
 
 **Use cases:**
 
@@ -448,7 +445,9 @@ PingURLS = ["one.one.one.one", "dns.google.com"]
 **Type:** Array of strings
 **Default:** `["one.one.one.one", "dns.google.com"]`
 
-Hostnames to ping for internet connectivity checks.
+Hosts to probe for the connectivity gate used by normal processing.
+Search-only Arr workers use their configured Arr and search dependencies directly:
+an unreachable probe target does not stop local catalog polling or searches.
 
 **Requirements:**
 
@@ -521,7 +520,7 @@ When `true`:
 - Torrentarr checks for updates on schedule (see `AutoUpdateCron`)
 - Downloads and installs latest version
 - Restarts automatically
-- Logs update in `Main.log`
+- Logs update in `torrentarr-YYYYMMDD.log`
 
 **Supported installation methods:**
 
@@ -897,14 +896,14 @@ WebUI color theme. System follows the operating system preference; Midnight uses
 
 ---
 
-## qBit Section
+## TorrentClient Section
 
-The `[qBit]` section configures the connection to qBittorrent.
+Each `[TorrentClient.<id>]` section configures a torrent client; `qBit` is an example ID.
 
 ### Complete qBit Example
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Disabled = false
 DownloadPath = "/data/downloads"
 FreeSpace = [{ Path = "/data/downloads", Enabled = true, Limit = "10G" }]
@@ -914,7 +913,7 @@ UserName = "admin"
 Password = "adminpass"
 ```
 
-Both `[qBit]` and `[TorrentClient.<id>]` support `AuthMode` and `APIKey`.
+`[TorrentClient.<id>]` supports `AuthMode` and `APIKey`.
 The default authentication mode is `legacy`. [API key authentication](qbittorrent.md#api-key-authentication)
 
 See [retirement guards](seeding.md#retirement-guards) for client seeding defaults
@@ -931,6 +930,13 @@ Arr sections follow the naming pattern `[<Type>-<Name>]`:
 - `[Sonarr-TV]`
 - `[Lidarr-Music]`
 - `[Readarr-Books]`
+
+Bare type names such as `[Radarr]` are also supported. Arr instance names must
+use only ASCII letters, numbers, underscores, and hyphens; names are unique
+without regard to case. The section name determines the Arr type, so an
+explicit Type value cannot name a different application. Correct an invalid
+legacy section name before startup; Torrentarr does not rename its stored state
+or worker artifacts automatically.
 
 Each Arr instance has its own section with subsections for:
 
@@ -974,7 +980,7 @@ export TORRENTARR_CONFIG=/config/config.toml
 
 `TORRENTARR_OVERRIDES_DATA_PATH` (alias `QBITRR_OVERRIDES_DATA_PATH`) overrides the database/logs directory. `TORRENTARR_OVERRIDES_SEARCH_ONLY` / `TORRENTARR_OVERRIDES_PROCESSING_ONLY` (and `QBITRR_*` aliases) force search-only or processing-only mode.
 
-Torrentarr also supports a small set of `TORRENTARR_SETTINGS_*` / `TORRENTARR_QBIT_*` env overrides (with `QBITRR_*` aliases). See [Environment Variables](environment.md).
+Torrentarr also supports a small set of `TORRENTARR_SETTINGS_*` (with `QBITRR_SETTINGS_*` aliases) and `TORRENTARR_CLIENT_<ID>_*` overrides. See [Environment Variables](environment.md).
 
 ---
 
@@ -1119,7 +1125,7 @@ sudo systemctl restart torrentarr
 **Solution:** Check these are set:
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "localhost"  # Required
 DownloadPath = "/path/to/downloads"  # Client-side root for category creation
 ```
@@ -1138,7 +1144,7 @@ ConfigVersion = "7.1.0"
 Host = "0.0.0.0"
 Port = 6969
 
-[qBit]
+[TorrentClient.qBit]
 Disabled = false
 DownloadPath = "/data/downloads"
 FreeSpace = [{ Path = "/data/downloads", Enabled = true, Limit = "10G" }]

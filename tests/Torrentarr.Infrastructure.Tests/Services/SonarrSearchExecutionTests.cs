@@ -24,9 +24,9 @@ public sealed class SonarrSearchExecutionTests : IDisposable
     {
         _config.Settings.SearchLoopDelay = 1;
         _config.ArrInstances["Sonarr-test"] = _arr;
-        var coordinator = new DatabaseRestartCoordinator();
+
         _executor = new RecordingExecutor(_config, _db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, _db, coordinator), coordinator);
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, _db));
     }
 
     private async Task<List<SearchCandidate>> SeedAsync(List<EpisodeFilesModel> episodes)
@@ -34,7 +34,7 @@ public sealed class SonarrSearchExecutionTests : IDisposable
         _db.Episodes.AddRange(episodes);
         _db.Series.Add(new SeriesFilesModel { ArrId = 7, ArrInstance = "Sonarr-test", Monitored = true });
         await _db.SaveChangesAsync();
-        return SonarrSearchScope.Candidates(episodes, _arr.Search, DateTime.UtcNow);
+        return SonarrSearchScope.Candidates(SonarrSearchScope.Project(episodes.AsQueryable()).ToList(), _arr.Search, DateTime.UtcNow);
     }
 
     [Fact]
@@ -60,9 +60,8 @@ public sealed class SonarrSearchExecutionTests : IDisposable
         episodes.Skip(3).Should().OnlyContain(e => !e.Searched && !e.Upgrade);
         otherInstance.Searched.Should().BeFalse();
 
-        var coordinator = new DatabaseRestartCoordinator();
         var media = new ArrMediaService(NullLogger<ArrMediaService>.Instance, _db, _config, _executor,
-            new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db, coordinator));
+            new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db));
         (await media.SearchQualityUpgradesAsync("tv")).SearchesTriggered.Should().Be(0);
         (await _executor.ExecuteSearchesAsync("Sonarr-test", needs)).SearchesTriggered.Should().Be(0);
         _executor.Plans.Should().ContainSingle(p => p.Command == "SeriesSearch");
@@ -76,13 +75,13 @@ public sealed class SonarrSearchExecutionTests : IDisposable
         episodes[1].AirDateUtc = new DateTime(2022, 1, 1);
         episodes[2].AirDateUtc = new DateTime(2020, 1, 1);
         await SeedAsync(episodes);
-        var coordinator = new DatabaseRestartCoordinator();
+
         var cursor = new SearchYearCursor();
         var media = new ArrMediaService(NullLogger<ArrMediaService>.Instance, _db, _config, _executor,
-            new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db, coordinator), cursor);
+            new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db), cursor);
         (await media.SearchMissingMediaAsync("tv")).SearchesTriggered.Should().Be(0);
         _executor.Plans.Should().BeEmpty();
-        cursor.Advance("Sonarr-test").Should().BeTrue();
+        cursor.CompletePass(_db, "Sonarr-test", true).Should().BeTrue();
         var result = await media.SearchMissingMediaAsync("tv");
         result.SearchesTriggered.Should().Be(1);
         result.SearchedIds.Should().BeEquivalentTo(new[] { 1, 2 });
@@ -141,6 +140,27 @@ public sealed class SonarrSearchExecutionTests : IDisposable
     }
 
     [Fact]
+    public async Task SeriesFallbackPreservesSeasonPopulationsAndCoveredEpisodes()
+    {
+        _arr.Search.SearchBySeries = "series";
+        _arr.Search.AlsoSearchSpecials = true;
+        var episodes = SonarrSearchScopeTests.Episodes(5, 2)
+            .Concat(SonarrSearchScopeTests.Episodes(4, 1, season: 2, firstId: 11))
+            .Concat(SonarrSearchScopeTests.Episodes(1, 0, season: 0, firstId: 21)).ToList();
+        episodes.Single(episode => episode.ArrId == 5).Monitored = false;
+        episodes.Single(episode => episode.ArrId == 14).AirDateUtc = DateTime.UtcNow.AddDays(1);
+        var needs = await SeedAsync(episodes);
+        _executor.SpecialsSeasonMonitored = true;
+        var result = await _executor.ExecuteSearchesAsync("Sonarr-test", needs);
+        _executor.Plans.Select(plan => plan.Command).Should().Equal("SeasonSearch", "SeasonSearch");
+        _executor.Plans.Select(plan => plan.Trigger.SeasonNumber).Should().Equal(1, 2);
+        _executor.Plans.Select(plan => plan.TotalCount).Should().Equal(4, 3);
+        _executor.Plans[0].Covered.Select(candidate => candidate.ArrId).Should().Equal(1, 2);
+        _executor.Plans[1].Covered.Select(candidate => candidate.ArrId).Should().Equal(11);
+        result.SearchedIds.Should().Equal(1, 2, 11);
+    }
+
+    [Fact]
     public async Task PendingRetries_PartialSubmissionKeepsOnlyUnsubmittedEpisodes()
     {
         _db.SonarrSearchRetries.Add(new()
@@ -160,6 +180,82 @@ public sealed class SonarrSearchExecutionTests : IDisposable
 
         var remaining = System.Text.Json.JsonSerializer.Deserialize<List<SearchCandidate>>((await _db.SonarrSearchRetries.SingleAsync()).CandidatesJson)!;
         remaining.Should().ContainSingle(c => c.ArrId == 2);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReplacementRejectionDefersOnlyItsActionButGlobalFailureStops(bool rejected)
+    {
+        foreach (var action in new[] { "a", "b" })
+            _db.SonarrSearchRetries.Add(new()
+            {
+                ArrInstance = "Sonarr-test",
+                DownloadId = "ABC",
+                ActionId = action,
+                Server = ArrActivityTracking.ServerKey(_arr),
+                OwnerCategory = _arr.Category,
+                CandidatesJson = action == "a" ? """[{"ArrId":1,"Reason":"Retry"}]""" : """[{"ArrId":2,"Reason":"Retry"}]""",
+                ConsecutiveFailures = 2
+            });
+        await _db.SaveChangesAsync();
+
+        var executor = new Mock<ISearchExecutor>();
+        List<int> attempts = [];
+        var firstCanRecover = false;
+        executor.Setup(e => e.ExecuteSearchesAsync("Sonarr-test", It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string _, IEnumerable<SearchCandidate> candidates, CancellationToken _) =>
+            {
+                var id = candidates.Single().ArrId;
+                attempts.Add(id);
+                return id == 1 && !firstCanRecover
+                    ? new SearchResult { CandidateRejected = rejected, Errors = ["command refused"] }
+                    : new SearchResult { LoopCompleted = true };
+            });
+        var issues = new Mock<IOperationalIssueReporter>();
+        await SonarrRetryQueue.ExecuteAsync(_db, executor.Object, "Sonarr-test", NullLogger.Instance, default, _arr, issues.Object);
+
+        if (!rejected)
+        {
+            attempts.Should().Equal(1);
+            _db.SonarrSearchRetries.Should().HaveCount(2).And.OnlyContain(row => row.RetryAfterUnixSeconds == null);
+            return;
+        }
+
+        attempts.Should().Equal(1, 2);
+        var due = (await _db.SonarrSearchRetries.SingleAsync()).RetryAfterUnixSeconds;
+        due.Should().BeGreaterThan(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        issues.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "import.replacement" && issue.SubjectId == "ABC/a"), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "import.replacement" && issue.SubjectId == "ABC/b"), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(issue => issue.SubjectId == "ABC/a"), It.IsAny<CancellationToken>()), Times.Never);
+        issues.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "import.replacement-scope"
+            && issue.SubjectType == "torrent" && issue.SubjectId == "ABC/b"), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "import.replacement"
+            && issue.SubjectType == "torrent" && issue.SubjectId == "ABC"), It.IsAny<CancellationToken>()), Times.Never);
+        await SonarrRetryQueue.ExecuteAsync(_db, executor.Object, "Sonarr-test", NullLogger.Instance, default, _arr, issues.Object);
+        attempts.Should().Equal(1, 2);
+
+        var first = await _db.SonarrSearchRetries.SingleAsync();
+        first.RetryAfterUnixSeconds = null;
+        await _db.SaveChangesAsync();
+        firstCanRecover = true;
+        await SonarrRetryQueue.ExecuteAsync(_db, executor.Object, "Sonarr-test", NullLogger.Instance, default, _arr, issues.Object);
+        attempts.Should().Equal(1, 2, 1);
+        _db.SonarrSearchRetries.Should().BeEmpty();
+        issues.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "import.replacement-scope"
+            && issue.SubjectType == "torrent" && issue.SubjectId == "ABC/a"), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "import.replacement"
+            && issue.SubjectType == "torrent" && issue.SubjectId == "ABC"), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public void SyntheticSeasonIssuesHaveDistinctSeriesAndSeasonScopes()
+    {
+        static SonarrSearchPlan Season(int series, int season) =>
+            new(new SearchCandidate { SeriesId = series, SeasonNumber = season }, "SeasonSearch", [], 0, 0);
+        SearchExecutor.SearchSubject(Season(7, 1)).Should().Be("season:7:1");
+        SearchExecutor.SearchSubject(Season(7, 2)).Should().Be("season:7:2");
+        SearchExecutor.SearchSubject(Season(8, 1)).Should().Be("season:8:1");
     }
 
     [Fact]
@@ -182,6 +278,37 @@ public sealed class SonarrSearchExecutionTests : IDisposable
         var remaining = System.Text.Json.JsonSerializer.Deserialize<List<SearchCandidate>>((await _db.SonarrSearchRetries.SingleAsync()).CandidatesJson)!;
         remaining.Should().ContainSingle(c => c.ArrId == 2);
         executor.VerifyAll();
+    }
+
+    [Fact]
+    public async Task RetryEvidenceRequiresCompleteScopedDrainEvenBeforeDispatchDeadline()
+    {
+        var executor = new Mock<ISearchExecutor>(MockBehavior.Strict);
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+        _db.SonarrSearchRetries.Add(new()
+        {
+            ArrInstance = "other",
+            DownloadId = "ABC",
+            BlocklistPending = true
+        });
+        await _db.SaveChangesAsync();
+        // An empty queue for this exact instance is a valid observation, even if another instance is held.
+        (await SonarrRetryQueue.ExecuteWithEvidenceAsync(_db, executor.Object, "Sonarr-test", NullLogger.Instance,
+            default, _arr, null, deadline)).Should().Be((false, true));
+        var pending = new SonarrSearchRetry
+        {
+            ArrInstance = "Sonarr-test",
+            DownloadId = "ABC",
+            Server = ArrActivityTracking.ServerKey(_arr),
+            OwnerCategory = _arr.Category,
+            CandidatesJson = """[{"ArrId":1,"Reason":"Retry"}]"""
+        };
+        _db.SonarrSearchRetries.Add(pending);
+        await _db.SaveChangesAsync();
+        (await SonarrRetryQueue.ExecuteWithEvidenceAsync(_db, executor.Object, "Sonarr-test", NullLogger.Instance,
+            default, _arr, null, deadline)).Should().Be((false, false));
+        executor.VerifyNoOtherCalls();
+        _db.SonarrSearchRetries.Should().HaveCount(2);
     }
 
     [Fact]
@@ -213,10 +340,10 @@ public sealed class SonarrSearchExecutionTests : IDisposable
         _arr.Search.SearchMissing = false;
         _arr.Search.SearchBySeries = "episode";
         _arr.Search.SearchLimit = 1;
-        var coordinator = new DatabaseRestartCoordinator();
+
         await using var restarted = new TorrentarrDbContext(options);
         var executor = new RecordingExecutor(_config, restarted,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, restarted, coordinator), coordinator);
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, restarted));
         executor.ActiveCommands = 1;
         await SonarrRetryQueue.ExecuteAsync(restarted, executor, "Sonarr-test", NullLogger.Instance, default, _arr);
         executor.Plans.Should().BeEmpty();
@@ -277,8 +404,8 @@ public sealed class SonarrSearchExecutionTests : IDisposable
     public void Dispose() => _db.Dispose();
 
     private sealed class RecordingExecutor(TorrentarrConfig config, TorrentarrDbContext db,
-        QualityProfileSwitcherService switcher, DatabaseRestartCoordinator coordinator)
-        : SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db, switcher, coordinator)
+        QualityProfileSwitcherService switcher)
+        : SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db, switcher)
     {
         internal List<SonarrSearchPlan> Plans { get; } = [];
         internal bool Succeed { get; set; } = true;

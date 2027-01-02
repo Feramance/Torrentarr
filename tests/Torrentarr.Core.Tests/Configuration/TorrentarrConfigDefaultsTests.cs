@@ -17,28 +17,28 @@ public class TorrentarrConfigDefaultsTests
     }
 
     [Fact]
-    public void QBitInstances_IsEmptyByDefault()
+    public void TorrentClients_IsEmptyByDefault()
     {
         var config = new TorrentarrConfig();
 
-        config.QBitInstances.Should().BeEmpty();
+        config.TorrentClients.Should().BeEmpty();
     }
 
     [Fact]
-    public void QBitInstances_DoesNotContainKey_WhenNoQBitSection()
+    public void TorrentClients_DoesNotContainKey_WhenNoQBitSection()
     {
         var config = new TorrentarrConfig();
 
-        config.QBitInstances.Should().NotContainKey("qBit");
+        config.TorrentClients.Should().NotContainKey("qBit");
     }
 
     [Fact]
-    public void QBitInstances_ReturnsConfiguredInstance_WhenQBitPresent()
+    public void TorrentClients_ReturnsConfiguredInstance_WhenQBitPresent()
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new QBitConfig { Host = "192.168.1.100" };
+        config.TorrentClients["qBit"] = new TorrentClientInstanceConfig { Host = "192.168.1.100" };
 
-        config.QBitInstances["qBit"].Host.Should().Be("192.168.1.100");
+        config.TorrentClients["qBit"].Host.Should().Be("192.168.1.100");
     }
 
     [Fact]

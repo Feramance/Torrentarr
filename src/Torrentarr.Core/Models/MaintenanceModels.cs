@@ -13,7 +13,8 @@ public enum MaintenanceOperation
     TrackerErrorTagging,
     RepairPaused,
     ErrorRecovery = 10,
-    RecycleRetention = 9 // 8 is retired; persisted history must keep its original meaning.
+    RecycleRetention = 9, // 8 is retired; persisted history must keep its original meaning.
+    DuplicateTorrentCleanup = 11
 }
 
 public enum MaintenanceActionKind
@@ -33,11 +34,23 @@ public enum MaintenanceActionKind
     DeleteEmptyOrphanDirectory = 17,
     ParkTorrent = 18,
     RemoveUnregisteredEntry = 19,
-    DeleteExpiredRecycleItem = 13
+    DeleteExpiredRecycleItem = 13,
+    RemoveDuplicateEntry = 20
 }
 
 public sealed class MaintenanceAction
 {
+    [Newtonsoft.Json.JsonIgnore]
+    [JsonIgnore]
+    public string? ReviewedOrphanIdentity { get; init; }
+    [Newtonsoft.Json.JsonIgnore, JsonIgnore]
+    public IReadOnlyList<RecycleFileSnapshot> ReviewedRecycleFiles { get; init; } = [];
+    [Newtonsoft.Json.JsonIgnore, JsonIgnore]
+    public IReadOnlyDictionary<string, string>? ReviewedRecycleDirectories { get; init; }
+    [Newtonsoft.Json.JsonIgnore, JsonIgnore]
+    public (long AddedOn, string? EndpointBinding, string Category)? ReviewedTorrentTarget { get; set; }
+    [Newtonsoft.Json.JsonIgnore, JsonIgnore]
+    public string? ReviewedRecoveryEscalation { get; init; }
     public string Id { get; init; } = Guid.NewGuid().ToString("N");
     public MaintenanceActionKind Kind { get; init; }
     public MaintenanceOperation Operation { get; set; }
@@ -56,7 +69,9 @@ public sealed class MaintenanceAction
 public sealed class MaintenancePlan
 {
     [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
-    public Dictionary<string, string> InspectionCursors { get; init; } = new();
+    public Dictionary<string, (string? Original, string Position)> InspectionCursors { get; init; } = new();
+    [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public List<HardlinkPreviewObservation> HardlinkObservations { get; } = [];
     public bool IsDraft { get; init; }
     public string PlanId { get; init; } = Guid.NewGuid().ToString("N");
     public DateTimeOffset CreatedAt { get; init; } = DateTimeOffset.UtcNow;
@@ -70,9 +85,15 @@ public sealed class MaintenancePlan
     public List<MaintenanceDiagnostic> Diagnostics { get; init; } = new();
     public List<MaintenanceOperationResult> OperationResults { get; init; } = new();
     public bool Consumed { get; set; }
+    public bool CanContinueInspection { get; set; }
     public int CandidateCount => Actions.Count(a => a.BlockedReason == null);
     public int BlockedCount => Actions.Count(a => a.BlockedReason != null);
     public long CandidateBytes => Actions.Where(a => a.BlockedReason == null).Sum(a => a.Bytes);
+}
+
+public sealed record HardlinkPreviewObservation(TorrentInventoryItem Item, TorrentFileInventoryItem? File, string? FileIdentity, string? Failure)
+{
+    public TorrentInfo Torrent => Item.Torrent;
 }
 
 public sealed class MaintenancePreviewRequest
@@ -132,6 +153,7 @@ public sealed class MaintenanceStatus
     public List<MaintenanceInspectionStatus> Inspections { get; init; } = new();
     public bool Running { get; init; }
     public MaintenanceRunSummary? CurrentRun { get; init; }
+    public List<MaintenanceRunSummary> CurrentRuns { get; init; } = new();
     public MaintenanceRunSummary? LastRun { get; init; }
     public Dictionary<string, bool> Armed { get; init; } = new();
     public Dictionary<string, List<MaintenanceOperation>> ArmedOperations { get; init; } = new();
@@ -150,6 +172,12 @@ public sealed class TorrentInventoryItem
     [JsonIgnore]
     public bool RecycleFilesComplete { get; set; }
     [JsonIgnore]
+    public NativeFileStorageLayout? NativeFileStorageLayout { get; set; }
+    [JsonIgnore]
+    public List<string> NativePathReservations { get; } = [];
+    [JsonIgnore]
+    public bool? StorageWriteRisk { get; set; }
+    [JsonIgnore]
     public bool CanRecycleFiles => (LocalFilesComplete || RecycleFilesComplete) && Files.Any(f => !f.ExpectedMissing);
 }
 
@@ -161,6 +189,12 @@ public sealed class TorrentFileInventoryItem
     public string? ExpectedLocalPath { get; init; }
     [JsonIgnore]
     public bool ExpectedMissing { get; init; }
+    [JsonIgnore]
+    public IReadOnlyList<string>? PossibleClientPaths { get; init; }
+    [JsonIgnore]
+    public IReadOnlyList<string>? PossibleLocalPaths { get; init; }
+    [JsonIgnore]
+    public bool NativePathAmbiguous { get; init; }
 }
 
 public sealed record TorrentClientView(
@@ -171,9 +205,17 @@ public sealed class TorrentInventory
 {
     public bool OwnershipRequested { get; init; } = true;
     public bool OwnershipComplete { get; set; } = true;
-    public bool IsComplete => OwnershipRequested && OwnershipComplete;
+    [JsonIgnore]
+    public bool GlobalOwnershipScope { get; init; } = true;
+    [JsonIgnore]
+    public bool IsScopeComplete => OwnershipRequested && OwnershipComplete;
+    public bool IsComplete => GlobalOwnershipScope && IsScopeComplete;
     public List<MaintenanceDiagnostic> Diagnostics { get; init; } = new();
     public HashSet<string> InspectedClients { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    [JsonIgnore]
+    public Dictionary<string, string> InspectedEndpointBindings { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    [JsonIgnore]
+    public Dictionary<string, List<TorrentInfo>> ScopedExcludedReferences { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public List<TorrentInventoryItem> Torrents { get; init; } = new();
     public Dictionary<string, List<TorrentInventoryItem>> LocalPathReferences { get; init; } = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     public List<string> Warnings { get; init; } = new();
@@ -189,6 +231,8 @@ public enum InventoryRequirements
     LocalFiles = 8,
     GlobalOwnership = 16,
     Properties = 32,
+    NativeOwnership = 64,
+    ReuseValidatedMappingRoots = 128,
     All = Metadata | Trackers | Files | LocalFiles | GlobalOwnership | Properties
 }
 
@@ -254,11 +298,18 @@ public sealed class MaintenanceRecoveryStatus
 {
     public string ClientInstanceId { get; init; } = "";
     public string TorrentHash { get; init; } = "";
-    public string TorrentName { get; init; } = "";
+    public string TorrentName { get; set; } = "";
+    [Newtonsoft.Json.JsonIgnore, JsonIgnore]
+    public long? VerifiedAddedOn { get; init; }
+    [Newtonsoft.Json.JsonIgnore, JsonIgnore]
+    public string? VerifiedEndpointBinding { get; init; }
     public MaintenanceOperation Operation { get; init; }
     public string Stage { get; init; } = "";
     public string Reason { get; init; } = "";
     public int Attempts { get; init; }
+    public bool RequiresAttention { get; init; } = true;
+    [JsonIgnore]
+    public DateTimeOffset? DeferredByFreeSpaceAt { get; init; }
     public DateTimeOffset? FailureSince { get; init; }
 }
 
@@ -278,12 +329,33 @@ public sealed class TorrentAutomationStatus
     public List<ProtectionDecision> Protection { get; init; } = [];
     public List<MaintenanceRecoveryStatus> Recovery { get; init; } = [];
     public List<MaintenanceInspectionStatus> Inspections { get; init; } = [];
+    [JsonIgnore]
+    public List<UnreadableAutomationEvidence> UnreadableEvidence { get; init; } = [];
 }
+
+public sealed record UnreadableAutomationEvidence(string ClientInstanceId, string TorrentHash, string Code, MaintenanceOperation? Operation = null);
 
 public sealed record ProtectionIssueSummary(string ClientInstanceId, string Code, string Subject, string Title, int AffectedTorrents);
 
 public sealed record RecycleEntry(string Key, string ClientInstanceId, string Source, string Destination,
-    DateTimeOffset RecycledAt, string State, string? TorrentHash = null);
+    DateTimeOffset RecycledAt, string State, string? TorrentHash = null)
+{
+    public string? StorageRoot { get; init; }
+    [JsonIgnore, Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public string[]? PrivateCopies { get; init; }
+    [JsonIgnore, Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public Dictionary<string, string>? PrivateCopyParents { get; init; }
+    [JsonIgnore, Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public RecycleRenameAlias[]? RenameAliases { get; init; }
+    [JsonIgnore, Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public RecycleDestinationWitness? DestinationWitness { get; init; }
+    [JsonIgnore, Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public long? DestinationRetiredAt { get; init; }
+}
+
+public sealed record RecycleDestinationWitness(string Destination, string Root, string ParentIdentity, string RootIdentity, string MountIdentity, string? ParentVersion = null, string? Parent = null, string? DestinationName = null);
+
+public sealed record RecycleRenameAlias(string Key, string ClientInstanceId, string Source, string Destination, string EndpointBinding);
 
 public sealed class CleanupClientStatus
 {
@@ -293,7 +365,11 @@ public sealed class CleanupClientStatus
     public List<string> Notices { get; init; } = [];
 }
 
-public sealed record RecycleFileSnapshot(string Path, long Bytes, long LastWriteTicks);
+public sealed record RecycleFileSnapshot(string Path, long Bytes, long LastWriteTicks)
+{
+    [Newtonsoft.Json.JsonIgnore, JsonIgnore]
+    public string? ReviewedIdentity { get; init; }
+}
 
 public sealed record TorrentAutomationIssue(string ClientInstanceId, string TorrentHash, string TorrentName, string Reason, long AddedOn)
 {

@@ -13,11 +13,33 @@ namespace Torrentarr.Infrastructure.Services;
 internal static class MaintenancePersistence
 {
     public static string Key(string client, string hash, string kind) => $"{client.ToUpperInvariant()}|{hash.ToUpperInvariant()}|{kind}";
+    internal static string? ReadRaw(TorrentarrDbContext db, string key) =>
+        db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefault();
+
     public static T Read<T>(TorrentarrDbContext db, string key) where T : new()
     {
         var json = db.MaintenanceState.AsNoTracking().Where(s => s.Key == key).Select(s => s.Data).FirstOrDefault();
         return json == null ? new() : JsonConvert.DeserializeObject<T>(json) ?? throw new InvalidDataException("Invalid maintenance state; refusing to discard protection evidence.");
     }
+
+    internal static string ReadInspectionCursor(TorrentarrDbContext db, string key, out string? original)
+    {
+        original = ReadRaw(db, key);
+        return original == null ? "" : JsonConvert.DeserializeObject<ScanCursor>(original)?.Position
+            ?? throw new InvalidDataException("Invalid maintenance inspection cursor.");
+    }
+
+    internal static bool TryCommitInspectionCursor(TorrentarrDbContext db, string key, string? original, string position)
+    {
+        var next = JsonConvert.SerializeObject(new ScanCursor { Position = position });
+        // An unchanged scheduling cursor requires the same CAS observation, not another SQLite writer.
+        if (original == next) return ReadRaw(db, key) == original;
+        // Never overwrite durable progress or unreadable evidence introduced after the preview.
+        return (original == null
+            ? db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {next}) ON CONFLICT(Key) DO NOTHING")
+            : db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={next} WHERE Key={key} AND Data={original}")) == 1;
+    }
+
     public static void Write<T>(TorrentarrDbContext db, string key, T state)
     {
         var json = JsonConvert.SerializeObject(state);
@@ -30,6 +52,24 @@ internal static class MaintenancePersistence
         }
         db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {json}) ON CONFLICT(Key) DO UPDATE SET Data=excluded.Data");
     }
+    // Finalize a claim even if its deciding configuration or caller's request is gone.
+    // The exact receipt is the compare-and-swap value; never overwrite newer evidence.
+    internal static async Task<bool> FinishClaimAsync(TorrentarrDbContext db, string key, string claim, string? next)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        return (next == null
+            ? await db.Database.ExecuteSqlInterpolatedAsync(
+                $"DELETE FROM torrentarr_maintenance_state WHERE Key={key} AND Data={claim}", deadline.Token)
+            : await db.Database.ExecuteSqlInterpolatedAsync(
+                $"UPDATE torrentarr_maintenance_state SET Data={next} WHERE Key={key} AND Data={claim}", deadline.Token)) == 1;
+    }
+
+    internal static async Task RemoveAcceptedSearchReceiptAsync(TorrentarrDbContext db, string key, string expected)
+    {
+        if (!await FinishClaimAsync(db, key, expected, null))
+            throw new IOException("Accepted search receipt changed before progress was saved.");
+    }
+
     public static async Task DeleteAsync(TorrentarrDbContext db, string key, CancellationToken ct)
     {
         if (!db.Database.IsRelational())
@@ -108,7 +148,7 @@ internal static class MaintenancePersistence
                 continue;
 
             // Retain a clear watermark for known incidents so a delayed rejection cannot reopen them.
-            var updated = (observation.Issue ?? (current! with { Cleared = true })) with { ObservedAt = observation.ObservedAt };
+            var updated = (observation.Issue ?? (current! with { Cleared = true })) with { ObservedAt = observation.ObservedAt, TorrentName = "" };
             updates[observation.Key] = updated;
             previous[observation.Key] = updated;
         }
@@ -130,12 +170,28 @@ internal static class MaintenancePersistence
 internal sealed record TrackerIssueObservation(string Key, TorrentAutomationIssue? Issue, DateTimeOffset ObservedAt);
 
 internal sealed class ScanCursor { public string Position { get; set; } = ""; }
-internal sealed class TagOwnership { public bool Owned { get; set; } public long AddedOn { get; set; } }
-
-internal sealed class PauseOwnership
+internal sealed class TagAssignmentReceipt
 {
     public bool Owned { get; set; }
     public long AddedOn { get; set; }
+    public string? EndpointBinding { get; set; }
+    public string? Tag { get; set; }
+    [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+    public string? MigrationClaim { get; set; }
+
+    internal bool Matches(long addedOn, string? endpointBinding, string tag) => Owned && addedOn > 0
+        && AddedOn == addedOn && EndpointBinding == endpointBinding
+        && (Tag == tag || Tag == null && endpointBinding == null);
+}
+
+internal sealed class PauseAttribution
+{
+    public bool Owned { get; set; }
+    public long AddedOn { get; set; }
+    public string? EndpointBinding { get; set; }
+
+    internal bool Matches(TorrentInfo torrent) => AddedOn == torrent.AddedOn
+        && string.Equals(EndpointBinding, torrent.EndpointBinding, StringComparison.Ordinal);
     public bool PauseObserved { get; set; }
     public long ResumedAt { get; set; }
 }

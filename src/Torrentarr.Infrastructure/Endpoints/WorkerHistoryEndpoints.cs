@@ -9,7 +9,7 @@ namespace Torrentarr.Infrastructure.Endpoints;
 
 public static class WorkerHistoryEndpoints
 {
-    public static readonly string[] Types = ["search", "torrent-removal", "import", "add", "update", "delete", "temp-profile",
+    public static readonly string[] Types = ["media-validation", "search", "torrent-removal", "import", "add", "update", "delete", "temp-profile",
         "queue-removal", "torrent-add", "torrent-update", "pause", "resume", "tags", "trackers", "category", "recheck", "command"];
 
     public static void MapWorkerHistory(this WebApplication app, string prefix) =>
@@ -31,6 +31,12 @@ public static class WorkerHistoryEndpoints
         var entries = await query.OrderByDescending(e => e.Id).Take(pageSize + 1).ToListAsync(ct);
         var more = entries.Count > pageSize;
         if (more) entries.RemoveAt(pageSize);
+        // Historical recheck rows recorded a POST acknowledgement, never the completed disk check.
+        foreach (var entry in entries.Where(e => e.Type == "recheck" && e.Outcome == "completed"))
+        {
+            entry.Outcome = "accepted";
+            entry.CompletedAt = null;
+        }
         var workers = (await db.WorkerHistory.Select(e => e.Instance).Distinct().ToListAsync(ct))
             .Concat(config.ArrInstances.Keys).Distinct(StringComparer.Ordinal).Order().ToArray();
         return new { entries, workers, types = Types, nextCursor = more ? (long?)entries[^1].Id : null };

@@ -1,4 +1,5 @@
 using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Models;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -21,6 +22,28 @@ public static class SeedingLimitMerge
             result.RemoveTorrent = -1;
         return result;
     }
+
+    internal static List<TrackerConfig> EffectiveTrackers(TorrentarrConfig config, TorrentInfo torrent)
+    {
+        var integration = config.ArrInstances.FirstOrDefault(pair => CategoryRoutingHelper.MatchesArrProcessingRoute(config, pair.Value, torrent));
+        var overrides = integration.Value == null ? [] : TrackerRules.ForIntegration(config, integration.Key, integration.Value);
+        var merged = new List<TrackerConfig>();
+        foreach (var tracker in overrides.OrderByDescending(rule => rule.Priority)
+                     .Concat(TrackerRules.ForClient(config, torrent.ClientInstanceId).OrderByDescending(rule => rule.Priority)))
+        {
+            var existing = merged.Where(rule => TrackerRules.Host(rule.Uri) == TrackerRules.Host(tracker.Uri)).ToArray();
+            // A lower-scoped rule is still applicable to its own explicitly configured alternate hostname.
+            if (existing.Length == 0 || tracker.Aliases.Any(alias => !existing.Any(rule => TrackerRules.Matches(rule, TrackerRules.Host(alias)))))
+                merged.Add(tracker);
+        }
+        return merged;
+    }
+
+    internal static IEnumerable<TrackerConfig> MatchingTrackers(IEnumerable<TrackerConfig> rules,
+        Func<TrackerConfig, bool> matches, bool includeUnmatched = false) => rules
+        .GroupBy(rule => TrackerRules.Host(rule.Uri), StringComparer.OrdinalIgnoreCase)
+        .Select(group => group.FirstOrDefault(matches) ?? (includeUnmatched ? group.First() : null))
+        .OfType<TrackerConfig>();
 
     /// <summary>Tracker MaxETA of -1/unset keeps the Arr Torrent.MaximumETA when that is positive.</summary>
     public static int MergeMaxEta(int torrentMaximumEta, int? trackerMaxEta)

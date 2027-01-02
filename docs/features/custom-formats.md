@@ -1,6 +1,8 @@
 ﻿# Custom Formats
 
-Custom formats provide advanced filtering and scoring for media releases in Radarr and Sonarr v3+, allowing you to prioritize specific codecs, release groups, HDR formats, and more. Torrentarr integrates seamlessly with custom formats for automated quality enforcement.
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
+
+Custom formats provide advanced filtering and scoring for media releases in compatible Arr versions, allowing you to prioritize specific codecs, release groups, HDR formats, and more. Torrentarr uses the scores reported by the Arr instance for automated quality enforcement.
 
 ---
 
@@ -24,12 +26,14 @@ Custom formats are an advanced Radarr/Sonarr feature that lets you:
 - Supports custom format-based upgrade searches
 
 !!! note "Arr Version Requirements"
-    Custom formats are only available in:
+    Custom-format scoring is supported in:
 
     - Radarr v3+
-    - Sonarr v3+
+    - Sonarr v4+
 
-    Lidarr has limited custom format support (profiles only, not scoring).
+    Lidarr custom-format scoring depends on the installed version and the evidence returned by its API. Sonarr v3 and stock Readarr do not provide custom-format scores; Torrentarr does not substitute zero for unsupported or unavailable scores.
+
+    Before importing or replacing media, Torrentarr requires the Arr instance to verify current file identity and association. Readarr counts only the monitored edition in book statistics; if files span editions without verifiable links and a complete inventory, Torrentarr holds the affected import rather than assuming an existing book file is absent. Older Radarr versions without a top-level movie-file ID use their native embedded file or a confirmed empty file inventory.
 
 ---
 
@@ -94,6 +98,7 @@ Configure custom format integration in the `[<Arr>-<Name>.Search]` section.
 ```toml
 [Radarr-4K.Search]
 # Enable custom format-based searches
+
 CustomFormatUnmetSearch = true
 
 # Automatically remove torrents below minimum score
@@ -467,7 +472,7 @@ curl -H "X-Api-Key: your-key" \
 Monitor custom format searches in logs:
 
 ```bash
-tail -f ~/logs/Radarr-4K.log | grep -i "custom format"
+tail -f "$LOG_DIR"/worker-Radarr-4K-$(date +%Y%m%d)*.log | grep -i "custom format"
 ```
 
 **Example log output:**
@@ -503,7 +508,7 @@ tail -f ~/logs/Radarr-4K.log | grep -i "custom format"
 
 4. **Review logs:**
    ```bash
-   grep -i "custom" ~/logs/Radarr-Movies.log
+   grep -i "custom" "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log
    ```
 
 ---

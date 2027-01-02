@@ -44,7 +44,7 @@
 - **Instant imports** – trigger downloads scans the moment torrents finish
 - **Stalled torrent detection** – identify and handle stuck/slow downloads
 - **Failed download handling** – automatically blacklist and re-search
-- **FFprobe verification** – validate media files after Arr import when AutoDelete is on
+- **FFprobe verification** – validate completed native media and retain results across restarts
 - **Smart file filtering** – exclude samples, extras, trailers
 
 ### 🔍 Automated Search & Request Integration
@@ -383,7 +383,7 @@ Torrentarr’s **major** version is **intentionally one ahead of [qBitrr](https:
 - 🚧 Advanced statistics dashboard
 - 🚧 Multi-language support
 
-[**GitHub Projects →**](https://github.com/Feramance/Torrentarr/projects)
+[**Feature requests →**](https://github.com/Feramance/Torrentarr/issues)
 
 ---
 
@@ -392,7 +392,6 @@ Torrentarr’s **major** version is **intentionally one ahead of [qBitrr](https:
 ### Getting Help
 
 - **📚 Documentation**: You're reading it!
-- **💬 Discussions**: [GitHub Discussions](https://github.com/Feramance/Torrentarr/discussions) - Ask questions, share setups
 - **🐛 Issues**: [GitHub Issues](https://github.com/Feramance/Torrentarr/issues) - Report bugs, request features
 - **💡 FAQ**: [Frequently Asked Questions](faq.md) - Common questions answered
 
@@ -462,8 +461,8 @@ copies of the Software.
 
 **Built With**:
 
-- [.NET](https://dotnet.microsoft.com/) - Backend runtime
-- [ASP.NET Core](https://aspnetcore.io/) - API framework
+- [.NET](https://dotnet.microsoft.com/en-us/) - Backend runtime
+- [ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/?view=aspnetcore-10.0) - API framework
 - [React](https://react.dev/) - WebUI framework
 - [Mantine](https://mantine.dev/) - UI component library
 

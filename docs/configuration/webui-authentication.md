@@ -6,7 +6,7 @@ This page describes Torrentarr's WebUI authentication options: token-only, local
 
 ## Overview
 
-- **AuthDisabled = true:** The WebUI is open. The API still requires the configured token. Use this only when another access control, such as a trusted reverse proxy, protects the WebUI.
+- **AuthDisabled = true:** The WebUI and its administrative web endpoints are open. Direct `/api/*` requests still require the configured token. Use this only when another access control, such as a trusted reverse proxy, protects the WebUI.
 - **AuthDisabled = false:** Sign in to the WebUI with local credentials or OIDC. API clients can continue to use `Authorization: Bearer <WebUI.Token>` regardless of the browser sign-in method. The WebUI uses a session cookie after sign-in. **Log out** ends the Torrentarr session using `POST /web/logout`.
 
 **New installs:** When Torrentarr runs for the first time and creates the config file (it did not exist before), the generated config has **AuthDisabled = false** and **LocalAuthEnabled = true** by default. The user is shown a welcome screen to create an admin username and password before accessing the rest of the WebUI. Existing configs (file already present) are unchanged and keep **AuthDisabled = true** unless you edit the auth settings.
@@ -24,7 +24,13 @@ AuthDisabled = true
 **Type:** Boolean
 **Default:** `true` when loading an existing config that does not set this key. When Torrentarr creates a new config file (first run, no config existed), the generated config uses `false` so new installs require auth and a one-time username/password setup.
 
-When `true`, authentication is disabled for browser access: no login screen, and protection is via Token only (or public if Token is empty before first run). When `false`, unauthenticated browser requests to `/ui` and other protected paths are redirected to the login page unless the request includes a valid Bearer token.
+When `true`, browser access and administrative `/web/*` endpoints do not require credentials. The API token does not protect these endpoints. When `false`, unauthenticated browser requests to `/ui` and other protected paths are redirected to the login page unless the request includes a valid Bearer token.
+
+---
+
+### AllowInsecureExposure
+
+When `AuthDisabled = true`, any non-loopback IP bind (including a specific LAN address, not just `0.0.0.0` or `::`) requires `AllowInsecureExposure = true`. Setting it to `false` rejects that configuration at startup and on save. An omitted setting preserves existing configurations with a startup warning. Prefer a loopback bind (`127.0.0.1` or `::1`) or enable authentication. Host must be an IP address, not a hostname such as `localhost`.
 
 ---
 
@@ -95,9 +101,9 @@ Older configs may use a single **AuthMode** key instead of **AuthDisabled**, **L
 | `TokenOnly` | false | false | false |
 | `Local` | false | true | false |
 | `OIDC` | false | false | true |
-| Other | true | false | false |
+| Unknown | Configuration rejected; no migration | | |
 
-New configs should use the boolean keys. If your config already has **AuthMode**, you can leave it; the loader will derive the three booleans. When saving config, Torrentarr writes the boolean keys.
+Torrentarr automatically migrates this key into the three boolean settings during configuration loading. Existing boolean flags take precedence. Unknown values without canonical flags are rejected rather than disabling authentication. The old key is removed from the migrated configuration; the previous file is kept as a migration backup.
 
 ---
 
@@ -118,7 +124,7 @@ When **OIDCEnabled** is true, add a **\[WebUI.OIDC]** table with your identity p
 
 When Torrentarr is behind a reverse proxy, the redirect URI the IdP must allow is the **public** URL, e.g. `https://torrentarr.example.com/signin-oidc` (same scheme, host, and path as users use to reach Torrentarr).
 
-**Running behind a reverse proxy:** Login and set-password rate limiting (and any IP-based logging) use the connection’s remote IP. Behind a reverse proxy (e.g. Nginx, Traefik), that is usually the proxy’s IP, so all clients share one “IP” and rate limiting applies globally. Configure forwarded headers so Torrentarr sees the real client IP: enable `X-Forwarded-For` and `X-Forwarded-Proto` in your proxy, and set the `TORRENTARR_TRUSTED_PROXIES` environment variable to the proxy's IP address as seen by Torrentarr (for example, `TORRENTARR_TRUSTED_PROXIES=192.168.0.240`). Multiple explicit IPs can be comma-separated; both IPv4 and IPv6 addresses are accepted. The configured addresses are trusted in addition to loopback addresses (both IPv4 and IPv6), which remain trusted even when `TORRENTARR_TRUSTED_PROXIES` is set. Do **not** enter client IPs or use an untrusted open proxy, or request headers could spoof the client IP and protocol. Restart Torrentarr after changing the environment variable. If no proxy is configured, loopback forwarding remains the only trusted default.
+**Running behind a reverse proxy:** Login and set-password rate limiting (and any IP-based logging) use the connection’s remote IP. Behind a reverse proxy (e.g. Nginx, Traefik), that is usually the proxy’s IP, so all clients share one “IP” and rate limiting applies globally. Configure forwarded headers so Torrentarr sees the real client IP: enable `X-Forwarded-For` and `X-Forwarded-Proto` in your proxy, and set the `TORRENTARR_TRUSTED_PROXIES` environment variable to the proxy's IP address as seen by Torrentarr (for example, `TORRENTARR_TRUSTED_PROXIES=192.168.0.240`). Multiple explicit IPs can be comma-separated; both IPv4 and IPv6 addresses are accepted. Set this variable even for a loopback proxy to enable forwarded header processing. Loopback addresses (both IPv4 and IPv6) remain trusted alongside the explicitly configured addresses. Do **not** enter client IPs or use an untrusted open proxy, or request headers could spoof the client IP and protocol. Restart Torrentarr after changing the environment variable.
 
 For a step-by-step example with one IdP, see [OIDC with Authentik](webui-oidc-authentik.md). For Authentik’s OAuth2/OIDC provider details, see the [Authentik OAuth 2.0 provider](https://docs.goauthentik.io/add-secure-apps/providers/oauth2/) documentation.
 
@@ -126,11 +132,13 @@ For a step-by-step example with one IdP, see [OIDC with Authentik](webui-oidc-au
 
 ## Config examples
 
-### Auth disabled (default)
+### Auth disabled (loopback only)
 
 ```toml
 [WebUI]
+Host = "127.0.0.1"
 AuthDisabled = true
+AllowInsecureExposure = false
 LocalAuthEnabled = false
 OIDCEnabled = false
 Token = ""  # Optional; auto-generated at startup if empty

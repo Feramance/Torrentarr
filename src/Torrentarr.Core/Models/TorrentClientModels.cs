@@ -4,6 +4,10 @@ namespace Torrentarr.Core.Models;
 
 public sealed record TorrentClientIdentity(string InstanceId, string Type);
 
+/// <summary>Observed native v1 piece metadata and states, not by itself proof of current filesystem bytes.</summary>
+public sealed record TorrentPieceEvidence(string V1InfoHash, string? V2InfoHash, long AddedOn,
+    long PieceSize, long TotalSize, IReadOnlyList<string> Hashes, IReadOnlyList<int> States);
+
 public sealed record TorrentClientCapabilities(
     bool Tags,
     bool Categories,
@@ -35,6 +39,10 @@ public sealed record TorrentClientCapabilities(
         ContentDeletion: true,
         Reannounce: true);
 }
+
+public enum NativeUnwantedFolderMode { Unknown, Direct, LegacyExposed, Hidden }
+
+public sealed record NativeFileStorageLayout(NativeUnwantedFolderMode UnwantedFolder, bool? AppendIncomplete, string? DefaultSavePath = null);
 
 public sealed record NativeShareLimits(double? Ratio, double? SeedingMinutes, double? InactiveMinutes, string? Mode, string? Action);
 
@@ -85,7 +93,7 @@ public class TorrentPropertiesRecord
     public long TimeElapsed { get; set; }
 
     [JsonProperty("seeding_time")]
-    public long SeedingTime { get; set; }
+    public long SeedingTime { get; set; } = -1;
 
     [JsonProperty("nb_connections")]
     public int NbConnections { get; set; }
@@ -158,31 +166,4 @@ public class TorrentTransferRecord
 
     [JsonProperty("total_peer_connections")]
     public long TotalPeerConnections { get; set; }
-}
-
-public class TorrentClientSnapshot
-{
-    [JsonProperty("rid")]
-    public long Revision { get; set; }
-
-    [JsonProperty("full_update")]
-    public bool? FullUpdate { get; set; }
-
-    [JsonProperty("torrents")]
-    public Dictionary<string, TorrentInfo>? Torrents { get; set; }
-
-    [JsonProperty("torrents_removed")]
-    public List<string>? TorrentsRemoved { get; set; }
-
-    [JsonProperty("categories")]
-    public Dictionary<string, TorrentClientCategory>? Categories { get; set; }
-
-    [JsonProperty("categories_removed")]
-    public List<string>? CategoriesRemoved { get; set; }
-
-    [JsonProperty("tags")]
-    public List<string>? Tags { get; set; }
-
-    [JsonProperty("tags_removed")]
-    public List<string>? TagsRemoved { get; set; }
 }

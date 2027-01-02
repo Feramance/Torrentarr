@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using RestSharp;
 using Torrentarr.Core.Services;
 
@@ -6,6 +7,10 @@ namespace Torrentarr.Infrastructure.Http;
 
 internal static class ResponseFailure
 {
+    internal static bool IsExplicitMutationRefusal(RestResponse response) => (int)response.StatusCode is >= 400 and < 500
+        && response.StatusCode is not HttpStatusCode.RequestTimeout and not HttpStatusCode.TooManyRequests
+        && response.ResponseStatus is ResponseStatus.Completed or ResponseStatus.Error;
+
     internal static FailureDiagnosis? Diagnose(RestResponse response, string dependency, string operation)
     {
         if (response.IsSuccessful) return null;

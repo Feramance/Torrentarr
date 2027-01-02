@@ -77,7 +77,7 @@ Shared matches set excluded file priorities to zero. Torrentarr records previous
 priorities in its maintenance-state extension before changing them, so it can
 restore its own shared-only priority changes when an exclusion stops matching.
 The record includes the torrent's added timestamp, file index, and filename.
-Restoration does not claim ownership of files already disabled by the operator.
+Restoration does not claim credit for files already disabled by the operator.
 Shared-only matches retain the payload and torrent entry. Eligible media can
 still import alongside excluded extras.
 
@@ -201,7 +201,7 @@ FileNameExclusionRegex = [
 **Type:** List of file extensions
 **Default:** Common video/subtitle extensions
 
-Only allow files with these extensions. Regex extension patterns such as `'\.r[0-9]{2}'` are also supported and match the complete extension. Empty list = allow all. Filtering and media validation use the same matcher.
+Only allow files with these extensions. Regex extension patterns such as `'\.r[0-9]{2}'` are also supported and match the complete extension. Empty list = allow all. Filtering and media validation use the same matcher. Invalid patterns are rejected when saving settings; a legacy invalid pattern or an evaluation timeout holds filtering and cleanup instead of treating media as excluded.
 
 **Default:**
 
@@ -489,11 +489,14 @@ Each defaults to `0` or `false`.
 | Setting | Behavior |
 | --- | --- |
 | `MetadataStallMinutes` | Adds an elapsed observation threshold while qBittorrent reports a metadata download state. Ordinary `StalledDelay`, minimum age, and removal protections still apply. |
-| `ResetStallOnDownloadProgress` | With a positive `StalledDelay`, requires a continuous payload stall. Torrentarr resets the window when downloaded bytes increase together with a decrease in remaining bytes. Rechecks and missing observations reset continuity. |
+| `ResetStallOnDownloadProgress` | With a positive `StalledDelay`, requires a continuous payload stall. Torrentarr resets the window when downloaded bytes increase together with a decrease in remaining bytes. Observed rechecks, pauses or payload progress reset continuity; failed reads do not discard saved evidence. |
 | `RespectAlternateSpeedLimits` | Holds slow ETA cleanup when qBittorrent reports its alternate limits are active or the current limit mode is unavailable. Other torrent workflows continue under their own rules. |
 
-Stall windows restart on worker restart, configuration change, or a gap between
-samples exceeding twice the client's configured scan interval. Debug logs show elapsed time,
+Persisted stall timestamps survive worker restarts and deployments. An observed
+loss of eligibility or relevant progress resets the additional observation window.
+Unsuccessful client reads and category-filtered omissions hold actions without resetting timestamps. The ordinary stall threshold remains independent.
+Torrentarr requires a fresh observation within twice the client's configured scan
+interval before relying on a persisted deadline. Debug logs show elapsed time,
 threshold and resets. [qBittorrent WebAPI transfer methods](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-%28qBittorrent-5.0%29#get-alternative-speed-limits-state)
 
 ### ReSearchStalled
@@ -518,7 +521,7 @@ post-import blocklisting use the same check.
 
 After confirmed torrent removal, Torrentarr can resume a saved queue action.
 Replacement searches start after Arr confirms each required blocklist operation.
-Older saved blocklist requests without ownership evidence appear in Issues for
+Older saved blocklist requests without association evidence appear in Issues for
 manual review. Verified replacement searches remain independent, including when
 several actions share the same torrent hash.
 
@@ -547,7 +550,7 @@ RemoveTrackerWithMessage = []           # Remove matching tracker URLs; private 
 
 While protection is unmet or a private tracker is unmatched, Torrentarr records and
 temporarily clears conflicting per-torrent native stop limits so qBittorrent cannot
-remove the torrent first. Restored only when Torrentarr still owns the unlimited
+remove the torrent first. Restored only when Torrentarr still has a receipt for the unlimited
 values and the torrent identity matches.
 
 **See also:** [Seeding Configuration Guide](seeding.md)
@@ -1013,11 +1016,11 @@ Adjust patterns if too many valid files are excluded.
 
 The effective seeding limits, Hit & Run obligations, and other removal safeguards still apply. An active or uncertain import holds removal, including when Torrentarr cannot verify Arr's queue. Inactive partial imports are eligible for cleanup while the box is unchecked.
 
-Pre-confirmation cleanup also checks Arr's command list for queued or running imports. It requires verified file ownership across configured torrent clients. Set each client's `Maintenance.PathMappings` so Torrentarr can compare files across mounts. Unverified ownership defers cleanup. When another torrent shares the payload, cleanup removes the torrent record and keeps the files.
+Pre-confirmation cleanup also checks Arr's command list for queued or running imports. It requires verified file references across configured torrent clients. Set each client's `Maintenance.PathMappings` so Torrentarr can compare files across mounts. Unverified file references defer cleanup. When another torrent shares the payload, cleanup removes the torrent record and keeps the files.
 
 An import allowlist warning means that the configured rules excluded content needed for import. Executables remain excluded. Rejected `.rar` and split `.r00`/`.r01` archive files are identified in the diagnostic; Torrentarr does not extract archives through this workflow. Use an appropriate unpacking workflow outside Torrentarr or select a release containing allowed media files. Adding archive extensions to the allowlist does not extract them.
 
-Import rejection and cleanup are separate outcomes. H&R can preserve a rejected release until its configured obligations are met. A healthy protection wait is informational; missing mappings, unknown tracker evidence, and tracker deadline or native-stop risks remain actionable warnings. Legacy diagnostics use client-reported seed time, including the configured tracker update buffer; remaining time describes only the time requirement and does not clear unmet ratio obligations.
+Import rejection and cleanup are separate outcomes. H&R can preserve a rejected release until its configured obligations are met. A healthy protection wait is informational; missing mappings, unknown tracker evidence, and tracker deadline or native-stop risks remain actionable warnings. Diagnostics use freshly reported client seed time and the applicable configured time requirement, including any extra seed-time margin; remaining time describes only the time requirement and does not clear unmet ratio obligations.
 
 Unchanged allowlist and removal diagnostics move to Debug after the first message. Changed blockers or configuration produce a fresh message; retries continue normally and operational issues remain current. Suppression is in memory and resets after a restart or cache eviction.
 
@@ -1072,9 +1075,31 @@ History records selected paths, media IDs, incoming/existing scores and reasons
 for blocked, submitted, failed, partial or confirmed results. Pending imports
 preserve payload removal protection. Inactive partial imports are eligible for
 routine cleanup only if import confirmation is optional for their integration.
-A torrent is confirmed only after
-all selected files are confirmed, no unresolved media remains and Arr's queue is
-clear. Existing post-import cleanup still requires its normal protection checks.
+An initial import is confirmed only after all selected files are confirmed and
+no unresolved media remains. Later queue or command activity can hold cleanup,
+but does not reverse an already verified import. Post-import cleanup still
+requires its normal protection checks.
+
+An attributed, confirmed Arr import is a historical fact. Torrentarr does not
+compare the imported library file's contents, size, hash, or modification time
+with the torrent. Renaming or post-processing library files does not undo a
+successful import or trigger a replacement import.
+
+Native source integrity is checked independently. If the torrent's source files
+change or cannot be verified, Torrentarr retains the confirmed import record
+and protects the source from unsafe removal or replay. Restore the expected
+source and allow independent native recovery and normal hit-and-run checks to
+complete. Uncertain submissions and historical events that cannot be attributed
+to the correct native torrent and Arr integration remain held; don't fabricate
+an import event or disable hit-and-run protection to clear them.
+
+When hit-and-run clearance permits **Move** or **Auto**, a completed import can
+leave its source file absent while the torrent remains registered. Torrentarr
+can confirm that result only when its saved command, Arr's fresh history and
+the original mapped storage all agree. **Copy** still requires the source file.
+If the storage can't be verified before sending a move-capable command,
+Torrentarr uses **Copy** instead. A legacy pending command without saved move
+evidence, or a mount that can't be verified after it changes, can stay held.
 
 Receipts use the existing maintenance-state extension, scoped to the torrent
 client, hash, download epoch and Arr server. Existing Radarr matched-by-ID rescue
@@ -1090,7 +1115,7 @@ default) or **Move to a category and keep files**. For the move policy, select a
 existing category on every configured, enabled qBittorrent client. The editor
 shows categories on their own clients and identifies destinations managed by Arr.
 Torrentarr checks the destination again before applying the move. The source,
-failed and recheck categories, and destinations owned by an Arr are unavailable.
+failed and recheck categories, and destinations routed to an Arr are unavailable.
 
 Set `FailedTorrentAction = 'move'` and configure a separate
 `FailedTorrentDestinations = [{ Client = 'qBit', Category = 'parked' }]` entry per
@@ -1107,13 +1132,13 @@ queue-only removal. Torrentarr identifies those entries automatically from the
 hash and full payload path. When blocklisting and replacement are enabled, a
 replacement is queued after Arr confirms each blocklist request and a fresh
 queue read confirms clearance. Stalled and parked torrent replacements stay
-bound to the original Arr endpoint and owner category. An upgrade recovers this
+bound to the original Arr endpoint and processing category. An upgrade recovers this
 information from a uniquely matching completed receipt when available. If the
 original scope cannot be verified, review the held retry in Issues and search
 manually, or restore the original endpoint and category to resume a scoped retry.
 Pending and confirmed import rescue take precedence over the move.
 
-SQLite records the original client, download epoch, Arr server and owner category,
+SQLite records the original client, download epoch, Arr server and processing category,
 paths, and queue identities before the category change. Catalog sync can continue the queue step
 after a restart, including after the policy is disabled. It reviews up to 50
 pending receipts per batch with a 30-second budget. An ambiguous blocklist response

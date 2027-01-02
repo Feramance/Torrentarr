@@ -18,6 +18,7 @@ import * as api from "../../api/client";
 vi.mock("../../api/client", async (original) => ({
   ...(await original<typeof import("../../api/client")>()),
   getStatus: vi.fn(),
+  getIssuesSummary: vi.fn(),
   getTagMigrationStatus: vi.fn(async () => ({
     clients: [],
     unavailableClients: [],
@@ -29,6 +30,17 @@ vi.mock("../../pages/ProcessesView", () => ({
 }));
 vi.mock("../../pages/ArrCatalogView", () => ({
   ArrCatalogView: () => <input aria-label="catalog filter" />,
+}));
+vi.mock("../../pages/ConfigView", () => ({
+  ConfigView: ({
+    clientStatuses,
+  }: {
+    clientStatuses?: Record<string, unknown>;
+  }) => (
+    <span data-testid="configured-client-status">
+      {clientStatuses ? Object.keys(clientStatuses).join(",") : "unknown"}
+    </span>
+  ),
 }));
 const empty = { ready: true, arrs: [], qbitInstances: {} };
 const offline = {
@@ -66,6 +78,12 @@ beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
   vi.mocked(api.getStatus).mockResolvedValue(empty);
+  vi.mocked(api.getIssuesSummary).mockResolvedValue({
+    available: true,
+    activeGroups: 0,
+    counts: [],
+    pending: [],
+  });
 });
 function saved() {
   window.dispatchEvent(new Event("torrentarr:config-saved"));
@@ -76,6 +94,72 @@ describe("configured navigation", () => {
     expect(
       screen.getByText("v6.20.0-1+af26a1fb71b9 · Test Build"),
     ).toBeInTheDocument();
+  });
+
+  it.each([0, 3])(
+    "preserves the accessible issue count %i without a zero badge",
+    async (count) => {
+      vi.mocked(api.getIssuesSummary).mockResolvedValue({
+        available: true,
+        activeGroups: count,
+        counts: [],
+        pending: [],
+      });
+      view();
+      const button = await screen.findByRole("button", {
+        name: `Issues ${count} active issue groups`,
+      });
+      const badge = button.querySelector(".issue-count");
+      if (count === 0) expect(badge).toBeNull();
+      else expect(badge).toHaveTextContent(String(count));
+    },
+  );
+
+  it("highlights the current child, using its parent only when the child is hidden", async () => {
+    view();
+    const parent = screen.getByRole("button", {
+      name: "Settings",
+      exact: true,
+    });
+    fireEvent.click(parent);
+    const child = screen.getByRole("button", { name: "General", exact: true });
+    fireEvent.click(child);
+    await screen.findByRole("heading", { name: "Settings / General" });
+    expect(child).toHaveAttribute("aria-current", "page");
+    expect(parent).not.toHaveClass("active");
+    fireEvent.click(parent);
+    expect(parent).toHaveAttribute("aria-expanded", "false");
+    expect(parent).toHaveClass("active");
+  });
+
+  it("retains the parent highlight when the active aggregate loses its visible child", async () => {
+    const radarrs = [
+      { name: "Radarr-HD", category: "movies", type: "radarr" },
+      { name: "Radarr-4K", category: "movies4k", type: "radarr" },
+    ];
+    vi.mocked(api.getStatus).mockResolvedValue({ ...empty, arrs: radarrs });
+    view();
+    const parent = await screen.findByRole("button", {
+      name: "Radarr",
+      exact: true,
+    });
+    fireEvent.click(parent);
+    fireEvent.click(
+      screen.getByRole("button", { name: "All instances", exact: true }),
+    );
+    await screen.findByLabelText("catalog filter");
+    expect(parent).not.toHaveClass("active");
+    vi.mocked(api.getStatus).mockResolvedValue({
+      ...empty,
+      arrs: [radarrs[0]],
+    });
+    act(saved);
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "All instances", exact: true }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(parent).toHaveClass("active");
   });
 
   it("hides every unavailable Arr/client tab while keeping core views", async () => {
@@ -145,6 +229,92 @@ describe("configured navigation", () => {
     );
     expect(screen.queryByLabelText("catalog filter")).not.toBeInTheDocument();
   });
+});
+
+it("cannot restore removed navigation from a status response superseded by config save", async () => {
+  vi.mocked(api.getStatus).mockResolvedValue(offline);
+  view();
+  expect(await screen.findByRole("button", { name: "Readarr" })).toBeVisible();
+  await waitFor(() => expect(api.getStatus).toHaveBeenCalledTimes(2));
+  let resolve!: (status: typeof offline) => void;
+  let oldSignal: AbortSignal | undefined;
+  vi.mocked(api.getStatus).mockImplementationOnce((signal) => {
+    oldSignal = signal;
+    return new Promise((res) => {
+      resolve = res;
+    });
+  });
+  await act(async () => saved());
+  vi.mocked(api.getStatus).mockResolvedValue(empty);
+  await act(async () => saved());
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("button", { name: "Readarr" }),
+    ).not.toBeInTheDocument(),
+  );
+  await act(async () => resolve(offline));
+  expect(
+    screen.queryByRole("button", { name: "Readarr" }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Torrent Overview" }),
+  ).not.toBeInTheDocument();
+  expect(oldSignal?.aborted).toBe(true);
+});
+
+it("does not clear fresh client status on a superseded request failure", async () => {
+  vi.mocked(api.getStatus).mockResolvedValue(offline);
+  view();
+  expect(await screen.findByRole("button", { name: "Readarr" })).toBeVisible();
+  await waitFor(() => expect(api.getStatus).toHaveBeenCalledTimes(2));
+  act(() => requestNavigateTab({ tab: "config" }));
+  expect(
+    await screen.findByTestId("configured-client-status"),
+  ).toHaveTextContent("transmission");
+  let reject!: (reason: unknown) => void;
+  let oldSignal: AbortSignal | undefined;
+  vi.mocked(api.getStatus).mockImplementationOnce((signal) => {
+    oldSignal = signal;
+    return new Promise((_, rej) => {
+      reject = rej;
+    });
+  });
+  await act(async () => saved());
+  const latest = {
+    ...offline,
+    qbitInstances: { replacement: offline.qbitInstances.transmission },
+  };
+  vi.mocked(api.getStatus).mockResolvedValue(latest);
+  await act(async () => saved());
+  await waitFor(() =>
+    expect(screen.getByTestId("configured-client-status")).toHaveTextContent(
+      "replacement",
+    ),
+  );
+  await act(async () => reject(new Error("obsolete status")));
+  expect(screen.getByTestId("configured-client-status")).toHaveTextContent(
+    "replacement",
+  );
+  expect(oldSignal?.aborted).toBe(true);
+});
+
+it("aborts an in-flight navigation refresh on shell unmount", async () => {
+  vi.mocked(api.getStatus).mockResolvedValue(offline);
+  const screenView = view();
+  expect(await screen.findByRole("button", { name: "Readarr" })).toBeVisible();
+  await waitFor(() => expect(api.getStatus).toHaveBeenCalledTimes(2));
+  let resolve!: (status: typeof offline) => void;
+  let signal: AbortSignal | undefined;
+  vi.mocked(api.getStatus).mockImplementationOnce((nextSignal) => {
+    signal = nextSignal;
+    return new Promise((res) => {
+      resolve = res;
+    });
+  });
+  await act(async () => saved());
+  screenView.unmount();
+  expect(signal?.aborted).toBe(true);
+  await act(async () => resolve(offline));
 });
 
 it("renders the authenticated shell when browser storage is blocked", async () => {

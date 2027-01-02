@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -7,7 +6,11 @@ using Newtonsoft.Json.Linq;
 
 namespace Torrentarr.Infrastructure.ApiClients.Arr;
 
-public sealed record SonarrApiInfo(string ApiVersion, SystemInfo SystemInfo);
+public sealed record SonarrApiInfo(string ApiVersion, SystemInfo SystemInfo)
+{
+    internal bool IsLegacyApp => ApiVersion == "v3"
+        && SystemInfo.Version?.StartsWith("3.", StringComparison.Ordinal) == true;
+}
 
 public static class SonarrApiDiscovery
 {
@@ -16,9 +19,27 @@ public static class SonarrApiDiscovery
         internal readonly SemaphoreSlim Gate = new(1, 1);
         internal SonarrApiInfo? Info;
         internal DateTimeOffset Expires;
+        internal int Users;
     }
 
-    private static readonly ConcurrentDictionary<string, Entry> Cache = new();
+    // Only bounded connection/version metadata lives here, never a processing inventory.
+    private const int CacheLimit = 128;
+    private static readonly object CacheGate = new();
+    private static readonly Dictionary<string, Entry> Cache = new();
+
+    private static void Prune(DateTimeOffset now)
+    {
+        foreach (var key in Cache.Where(pair => pair.Value.Users == 0
+            && (pair.Value.Info == null || pair.Value.Expires <= now)).Select(pair => pair.Key).ToArray())
+            if (Cache.Remove(key, out var expired)) expired.Gate.Dispose();
+        while (Cache.Count > CacheLimit)
+        {
+            var idle = Cache.Where(pair => pair.Value.Users == 0).OrderBy(pair => pair.Value.Expires).FirstOrDefault();
+            if (idle.Key == null) break; // all gates still have a holder or waiter
+            Cache.Remove(idle.Key);
+            idle.Value.Gate.Dispose();
+        }
+    }
     private static readonly TimeSpan[] RetryDelays = [TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(1)];
 
     public static Task<SonarrApiInfo> ResolveAsync(string baseUrl, string apiKey, bool skipTlsVerify,
@@ -30,10 +51,19 @@ public static class SonarrApiDiscovery
     {
         baseUrl = new Uri(baseUrl).AbsoluteUri.TrimEnd('/');
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{baseUrl}\n{apiKey}\n{skipTlsVerify}")));
-        var entry = Cache.GetOrAdd(key, _ => new Entry());
-        await entry.Gate.WaitAsync(ct);
+        Entry entry;
+        lock (CacheGate)
+        {
+            Prune(clock.GetUtcNow());
+            if (!Cache.TryGetValue(key, out entry!)) Cache.Add(key, entry = new());
+            entry.Users++;
+            Prune(clock.GetUtcNow());
+        }
+        var acquired = false;
         try
         {
+            await entry.Gate.WaitAsync(ct);
+            acquired = true;
             if (entry.Info != null && entry.Expires > clock.GetUtcNow()) return entry.Info;
             using var ownedClient = client == null ? new HttpClient(new HttpClientHandler
             {
@@ -101,6 +131,14 @@ public static class SonarrApiDiscovery
             entry.Expires = clock.GetUtcNow().AddMinutes(5);
             return entry.Info;
         }
-        finally { entry.Gate.Release(); }
+        finally
+        {
+            if (acquired) entry.Gate.Release();
+            lock (CacheGate)
+            {
+                entry.Users--;
+                Prune(clock.GetUtcNow());
+            }
+        }
     }
 }

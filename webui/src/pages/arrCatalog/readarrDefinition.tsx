@@ -24,7 +24,11 @@ import type {
   AnyArrCatalogDefinition,
 } from "./definition";
 import { useInstancePagedFetch } from "./useInstancePagedFetch";
-import { categoryForInstanceLabel } from "./utils";
+import {
+  categoryForInstanceLabel,
+  namedBrowseEntityKey,
+  normalizeNamedBrowseRows,
+} from "./utils";
 import type { RowsStore } from "../../utils/rowsStore";
 
 const READARR_PAGE_SIZE = 50;
@@ -56,64 +60,20 @@ interface ReadarrRollup {
 const READARR_INSTANCE_HASH_FIELDS = ["author"] as const;
 const READARR_AGG_HASH_FIELDS = ["__instance", "author"] as const;
 
-/**
- * Ensure each browse row is `{ author: { id, name, ... } }` and coerce numeric ids.
- * Handles flat rows or legacy `Title` if the API shape ever diverges.
- */
 function normalizeReadarrBrowseRows(
   raw: readonly unknown[],
 ): ReadarrInstanceRow[] {
-  const out: ReadarrInstanceRow[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== "object") continue;
-    const o = item as Record<string, unknown>;
-    let author: Record<string, unknown>;
-    const nested = o["author"];
-    if (nested && typeof nested === "object") {
-      author = { ...(nested as Record<string, unknown>) };
-    } else if ("id" in o || "name" in o || "Title" in o) {
-      author = { ...o };
-      if (author["name"] === undefined && author["Title"] !== undefined) {
-        author["name"] = author["Title"];
-      }
-    } else {
-      continue;
-    }
-    const rid = author["id"];
-    if (typeof rid === "string" && rid.trim() !== "") {
-      const n = Number(rid);
-      if (Number.isFinite(n)) {
-        author["id"] = n;
-      }
-    }
-    out.push({ author } as ReadarrInstanceRow);
-  }
-  return out;
-}
-
-function readarrAuthorKey(author: Record<string, unknown>): string {
-  const rawId = author?.["id"];
-  const name = (author?.["name"] as string | undefined) || "";
-  if (typeof rawId === "number" && Number.isFinite(rawId)) {
-    return `id:${rawId}`;
-  }
-  if (typeof rawId === "string" && rawId.trim() !== "") {
-    const n = Number(rawId);
-    if (Number.isFinite(n)) {
-      return `id:${n}`;
-    }
-  }
-  return `n:${name}`;
+  return normalizeNamedBrowseRows(raw, "author") as ReadarrInstanceRow[];
 }
 
 function readarrInstanceRowKey(row: ReadarrInstanceRow): string {
   const author = row.author as Record<string, unknown>;
-  return readarrAuthorKey(author);
+  return namedBrowseEntityKey(author);
 }
 
 function readarrAggRowKey(row: ReadarrAggRow): string {
   const author = row.author as Record<string, unknown>;
-  return `${row.__instance}::${readarrAuthorKey(author)}`;
+  return `${row.__instance}::${namedBrowseEntityKey(author)}`;
 }
 
 function readarrAuthorTileStats(author: Record<string, unknown>): JSX.Element {

@@ -259,10 +259,11 @@ describe("ProcessesView – qBit category chips", () => {
           ...emptyStatus,
           qbitInstances: {
             qBit: {
-              alive: true,
+              alive: false,
+              health: "unknown",
               host: "localhost",
               port: 8080,
-              version: "5.0",
+              version: null,
             },
           },
         }),
@@ -281,6 +282,11 @@ describe("ProcessesView – qBit category chips", () => {
     await screen.findByText("autobrr");
     expect(screen.getAllByText("autobrr")).toHaveLength(1);
     expect(screen.getByText("seed")).toBeInTheDocument();
+    expect(
+      screen
+        .getByRole("button", { name: /autobrr/ })
+        .querySelector('[aria-label="Status unavailable"]'),
+    ).not.toBeNull();
     expect(screen.queryByText("qbit-autobrr")).not.toBeInTheDocument();
     expect(screen.queryByText("qbit-seed")).not.toBeInTheDocument();
     expect(screen.getByText("Recheck")).toBeInTheDocument();
@@ -553,8 +559,9 @@ it("marks stopped worker activities as stopped despite a stale heartbeat", async
   expect(screen.queryByText("0/1")).not.toBeInTheDocument();
   expect(
     screen
-      .getAllByLabelText("Stopped")
-      .filter((el) => el.classList.contains("process-status__dot")),
+      .getAllByText("Stopped")
+      .filter((el) => el.classList.contains("process-activity__state"))
+      .filter((el) => el.classList.contains("process-status--bad")),
   ).toHaveLength(2);
   expect(screen.queryByText(/resumes/)).not.toBeInTheDocument();
 });
@@ -632,7 +639,7 @@ it.each(["worker", "torrent"])(
         HttpResponse.json({
           ready: true,
           arrs: [{ name: "Sonarr-one", type: "sonarr", category: "tv" }],
-          qbitInstances: { one: { alive: false } },
+          qbitInstances: { one: { alive: false }, two: { alive: false } },
         }),
       ),
       http.get("/web/qbit/categories", () =>
@@ -643,6 +650,14 @@ it.each(["worker", "torrent"])(
               instance: "one",
               category: "tv",
               managedBy: "arr",
+              torrentCount: 2,
+              seedingCount: 0,
+              totalSize: 0,
+            },
+            {
+              instance: "two",
+              category: "TV",
+              managedBy: "qbit",
               torrentCount: 2,
               seedingCount: 0,
               totalSize: 0,

@@ -1,6 +1,6 @@
 # Manage verification
 
-All ten original maintenance tools are available through Manage. Current behavior and compatibility policy are in the
+All maintenance tools are available through Manage. Current behavior and compatibility policy are in the
 [operator guide](../features/torrent-maintenance.md).
 
 ## Automated checks
@@ -26,8 +26,8 @@ by that test. No real qBittorrent or Arr service is contacted.
 ## Required safety cases
 
 - Saved previews are single-use, expire, and invalidate after configuration changes.
-- All ten tools support Manual and Automatic execution. Legacy arm/disarm routes return 410; draft previews cannot execute. Session configuration migrates to Manual without losing schedules or other settings.
-- Disabled/unavailable owners and inaccessible or unsafe paths block orphan moves.
+- All maintenance tools support Manual and Automatic execution. Legacy arm/disarm routes return 410; draft previews cannot execute. Session configuration migrates to Manual without losing schedules or other settings.
+- Disabled/unavailable clients and inaccessible or unsafe paths block orphan moves.
 - The orphan inspection cap bounds eligibility checks. Ordering still enumerates
   entries across the configured roots, so large directories can make a scan slow.
 - Zero action budgets do not mutate files or expand scan scope.

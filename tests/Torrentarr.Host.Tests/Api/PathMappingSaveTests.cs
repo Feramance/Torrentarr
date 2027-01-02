@@ -28,11 +28,11 @@ public sealed class PathMappingSaveTests : IClassFixture<TorrentarrWebApplicatio
         var config = _factory.Services.GetRequiredService<TorrentarrConfig>();
         var loader = _factory.Services.GetRequiredService<ConfigurationLoader>();
         var name = canonical ? "mapping-canonical" : "qBit-mapping";
-        var prefix = canonical ? "TorrentClient." + name : name;
+        var prefix = "TorrentClient." + name;
         var root = Path.Combine(Path.GetTempPath(), "mapping-api-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
-        var initial = new QBitConfig { Host = "fixture", Disabled = true };
-        if (canonical) config.TorrentClients[name] = initial; else config.QBitInstances[name] = initial;
+        var initial = new TorrentClientInstanceConfig { Host = "fixture", Disabled = true };
+        config.TorrentClients[name] = initial;
         config.TorrentClients["mapping-other"] = new() { Disabled = true, Maintenance = new() { PathMappings = [new() { ClientPath = "/other", LocalPath = root }] } };
         var reloader = _factory.Services.GetRequiredService<IConfigReloader>();
         reloader.Acknowledge("mapping-test", 0);
@@ -68,14 +68,14 @@ public sealed class PathMappingSaveTests : IClassFixture<TorrentarrWebApplicatio
                 }
                 var read = await client.GetFromJsonAsync<JsonElement>(endpoint);
                 var section = endpoint == "/api/config"
-                    ? read.GetProperty(canonical ? "TorrentClients" : "QBitInstances").GetProperty(name)
-                    : canonical ? read.GetProperty("TorrentClient").GetProperty(name) : read.GetProperty(name);
+                    ? read.GetProperty("TorrentClients").GetProperty(name)
+                    : read.GetProperty("TorrentClient").GetProperty(name);
                 section.GetProperty("Maintenance").GetProperty("PathMappings").GetArrayLength().Should().Be(expected.Length);
             }
         }
         finally
         {
-            config.QBitInstances.Remove(name); config.TorrentClients.Remove(name); config.TorrentClients.Remove("mapping-other");
+            config.TorrentClients.Remove(name); config.TorrentClients.Remove("mapping-other");
             Directory.Delete(root, recursive: true);
         }
     }
@@ -90,7 +90,7 @@ public sealed class PathMappingSaveTests : IClassFixture<TorrentarrWebApplicatio
         var loader = _factory.Services.GetRequiredService<ConfigurationLoader>();
         var before = File.ReadAllText(loader.ConfigPath);
         var active = Newtonsoft.Json.JsonConvert.SerializeObject(config);
-        var prefix = canonical ? "TorrentClient.mapping-invalid" : "qBit-mapping-invalid";
+        var prefix = canonical ? "TorrentClient.mapping-invalid" : "TorrentClient.qBit-mapping-invalid";
         var response = await client.PostAsJsonAsync(endpoint, new
         {
             changes = new Dictionary<string, object>
@@ -135,7 +135,8 @@ public sealed class PathMappingSaveTests : IClassFixture<TorrentarrWebApplicatio
             save.StatusCode.Should().Be(HttpStatusCode.OK, await save.Content.ReadAsStringAsync());
         }
         using (response) await BackgroundOperationAssertions.RenameCompletedAsync(client, response);
-        config.TorrentClients.Should().ContainKey(newName);
+        config.TorrentClients.Should().ContainKey(newName).And.NotContainKey(oldName);
+        config.TorrentClients[newName].Maintenance.Operations.Values.Should().NotBeEmpty().And.OnlyContain(policy => policy.Enabled.HasValue);
         config.Settings.LoopSleepTimer.Should().Be(13);
         config.TorrentClients.Remove(newName);
     }

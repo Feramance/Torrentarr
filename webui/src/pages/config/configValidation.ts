@@ -5,13 +5,16 @@ import equal from "fast-deep-equal";
 import {
   AUTH_SETTINGS_FIELDS,
   getArrFieldSets,
-  QBIT_FIELDS,
+  getClientFields,
   SETTINGS_FIELDS,
   WEB_SETTINGS_FIELDS,
 } from "./configFields";
-import { flatten, getValue, isEmptyValue } from "./configDocumentUtils";
 import {
-  QBIT_SECTION_REGEX,
+  configSectionPath,
+  getValue,
+  isEmptyValue,
+} from "./configDocumentUtils";
+import {
   SERVARR_SECTION_REGEX,
   type FieldDefinition,
   type ValidationContext,
@@ -174,7 +177,8 @@ export function validateSection(
   sectionKey: string,
 ): ValidationError[] {
   if (!formState) return [];
-  const value = formState[sectionKey];
+  const path = configSectionPath(sectionKey);
+  const value = getValue(formState, path);
   if (!value || typeof value !== "object") {
     return [];
   }
@@ -186,14 +190,12 @@ export function validateSection(
     sectionKey,
   };
 
-  if (QBIT_SECTION_REGEX.test(sectionKey)) {
+  if (sectionKey.startsWith("TorrentClient.")) {
     validateFieldGroup(
       errors,
-      getValue(section, ["Disabled"])
-        ? QBIT_FIELDS.filter((field) => field.required)
-        : QBIT_FIELDS,
+      getClientFields(),
       section,
-      [sectionKey],
+      path,
       sectionContext,
     );
     return errors;
@@ -246,16 +248,13 @@ export function sectionHasCategoryChanges(
   formState: ConfigDocument,
   originalConfig: ConfigDocument | null,
 ): boolean {
-  const paths =
+  const paths = (
     sectionKey === "Settings"
-      ? ["Settings.FailedCategory", "Settings.RecheckCategory"]
-      : ["Category", "ManagedCategories", "Managed"].map(
-          (key) => `${sectionKey}.${key}`,
-        );
-  const flattenedOriginal = flatten(originalConfig ?? {});
-  const flattenedCurrent = flatten(formState);
+      ? ["FailedCategory", "RecheckCategory"]
+      : ["Category", "ManagedCategories", "Managed"]
+  ).map((key) => [...configSectionPath(sectionKey), key]);
   return paths.some(
-    (path) => !equal(flattenedCurrent[path], flattenedOriginal[path]),
+    (path) => !equal(getValue(formState, path), getValue(originalConfig, path)),
   );
 }
 
@@ -285,44 +284,4 @@ export function validateSectionsForSave(
     }
   }
   return errors;
-}
-
-export function getChangedSectionKeys(
-  formState: ConfigDocument,
-  originalConfig: ConfigDocument | null,
-  pendingRenames: Map<string, string>,
-): string[] {
-  const flattenedOriginal = flatten(originalConfig ?? {});
-  const flattenedCurrent = flatten(formState);
-  const sections = new Set<string>();
-
-  for (const [key, value] of Object.entries(flattenedCurrent)) {
-    if (!equal(value, flattenedOriginal[key])) {
-      sections.add(key.split(".")[0] ?? key);
-    }
-  }
-  for (const key of Object.keys(flattenedOriginal)) {
-    if (!(key in flattenedCurrent)) {
-      sections.add(key.split(".")[0] ?? key);
-    }
-  }
-  for (const [oldName] of pendingRenames) {
-    sections.add(oldName);
-    const newName = pendingRenames.get(oldName);
-    if (newName) {
-      sections.add(newName);
-    }
-  }
-  for (const [key, value] of Object.entries(originalConfig ?? {})) {
-    if (
-      !(key in formState) &&
-      SERVARR_SECTION_REGEX.test(key) &&
-      value &&
-      typeof value === "object"
-    ) {
-      sections.add(key);
-    }
-  }
-
-  return [...sections];
 }

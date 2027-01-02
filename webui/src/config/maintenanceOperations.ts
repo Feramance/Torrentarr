@@ -34,7 +34,7 @@ export const maintenanceOperations: {
     category: "Recovery",
     group: "Recovery",
     description:
-      "Resume completed paused torrents or recheck incomplete downloads.",
+      "Resume completed paused torrents or recheck incomplete downloads. Incomplete rechecks also count toward the per-client limit set in Error recovery.",
     paths: ["Repair"],
     essential: ["Repair.ResumeCompleted", "Repair.RecheckIncomplete"],
   },
@@ -47,6 +47,16 @@ export const maintenanceOperations: {
       "Remove eligible entries after sustained tracker rejection while keeping their files.",
     paths: ["Unregistered"],
     essential: ["Unregistered.CompletedOnly", "Unregistered.ParkIncomplete"],
+  },
+  {
+    operation: "DuplicateTorrentCleanup",
+    title: "Duplicate torrent reconciliation",
+    category: "Organization",
+    group: "Organization",
+    description:
+      "Remove an eligible duplicate torrent entry only after verifying its native payload, tracker obligations and retained torrent. Never deletes the files.",
+    paths: [],
+    essential: [],
   },
   {
     operation: "CategoryReconcile",
@@ -69,7 +79,7 @@ export const maintenanceOperations: {
     group: "Organization",
     description:
       "Enable client automatic management for eligible torrents; category paths may relocate files.",
-    paths: ["AutomaticManagement.Enabled", "AutomaticManagement.IgnoredTags"],
+    paths: ["AutomaticManagement.IgnoredTags"],
     essential: [],
   },
   {
@@ -87,7 +97,7 @@ export const maintenanceOperations: {
     category: "Organization",
     group: "Organization",
     description:
-      "Tag tracker failures and optionally remove cleared tags owned by Torrentarr.",
+      "Tag tracker failures and optionally remove cleared tags applied by Torrentarr.",
     paths: [
       "AutomaticManagement.TrackerErrorTag",
       "AutomaticManagement.RemoveClearedTrackerErrorTag",
@@ -100,7 +110,7 @@ export const maintenanceOperations: {
     category: "Storage",
     group: "Storage",
     description:
-      "Recycle unreferenced files when recycling is enabled; otherwise permanently delete them, after checking ownership across every torrent client.",
+      "Recycle unreferenced files when recycling is enabled; otherwise permanently delete them, after checking file references across every torrent client.",
     paths: ["Orphans"],
     essential: ["Orphans.ScanRoots", "Orphans.MinimumAgeMinutes"],
   },
@@ -125,9 +135,13 @@ export const maintenanceOperations: {
     category: "Storage",
     group: "Storage",
     description:
-      "Permanently delete reviewed recycled files after their retention period.",
-    paths: [],
-    essential: [],
+      "Permanently delete reviewed recycled files after their retention period. Requires both the recycle bin and expired-file deletion to be enabled. Torrent category and tag filters do not apply to recycled files.",
+    paths: [
+      "RecycleBin.RetentionEnabled",
+      "RecycleBin.RetentionDays",
+      "RecycleBin.MaxFilesDeletedPerRun",
+    ],
+    essential: ["RecycleBin.RetentionEnabled", "RecycleBin.RetentionDays"],
   },
 ];
 
@@ -148,6 +162,7 @@ export function inspectionOutcome(result?: MaintenanceOperationResult): string {
     return "Could not check completely";
   if (result.actionable > 0) return "Changes available";
   if (result.blockedActions > 0) return "Changes blocked";
+  if (result.state === "partial") return "Inspection continues";
   return "Nothing found";
 }
 
@@ -156,7 +171,7 @@ export function maintenanceActionTitle(action: MaintenanceAction): string {
     case "AddTag":
       return `Add tag “${action.arguments?.tag ?? "configured tag"}”`;
     case "RemoveTag":
-      return `Remove owned tag “${action.arguments?.tag ?? "configured tag"}”`;
+      return `Remove Torrentarr-applied tag “${action.arguments?.tag ?? "configured tag"}”`;
     case "SetCategory":
       return `Change category to “${action.arguments?.category ?? "configured category"}”`;
     case "QuarantineFile":
@@ -165,6 +180,8 @@ export function maintenanceActionTitle(action: MaintenanceAction): string {
       return "Remove empty orphan folder";
     case "DeleteOrphanFile":
       return "Permanently delete orphan file (recycling disabled)";
+    case "RemoveDuplicateEntry":
+      return "Remove redundant torrent entry, retain files";
     case "DeleteContent":
       return "Permanently delete content and remove torrent entry (recycling disabled)";
     case "RecycleContent":
@@ -172,7 +189,9 @@ export function maintenanceActionTitle(action: MaintenanceAction): string {
     case "RegisterRecycleEntry":
       return "Begin retention for legacy recycled content";
     case "DeleteExpiredRecycleItem":
-      return "Permanently delete expired recycle files";
+      return action.arguments?.emptyDirectory === "true"
+        ? "Remove empty expired recycle directory"
+        : "Permanently delete expired recycle files";
     case "Recheck":
       return "Recheck existing files";
     case "Resume":

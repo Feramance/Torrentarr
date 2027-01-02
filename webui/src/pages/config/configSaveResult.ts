@@ -19,15 +19,8 @@ export function formatConfigSaveMessage(
   if (application?.state === "error")
     return "Configuration saved • Some changes could not be applied";
   if (application?.state === "pending")
-    return "Configuration saved • Waiting for active operations to finish";
+    return "Configuration saved • Synchronising configuration with workers";
   return "Configuration saved";
-}
-
-export function shouldReloadPageAfterSave(
-  reloadType: string,
-  changedKeys: readonly string[],
-): boolean {
-  return reloadType === "webui" && webuiChangeNeedsPageReload(changedKeys);
 }
 
 export function shouldRefreshMetaAfterSave(

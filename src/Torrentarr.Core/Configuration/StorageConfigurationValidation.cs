@@ -1,3 +1,5 @@
+using Torrentarr.Core.Services;
+
 namespace Torrentarr.Core.Configuration;
 
 public static class StorageConfigurationValidation
@@ -24,17 +26,14 @@ public static class StorageConfigurationValidation
         foreach (var mapping in storage.PathMappings)
         {
             if (mapping == null || mapping.ClientPath == null || mapping.LocalPath == null) return "Path mappings require both paths.";
-            var prefix = mapping.ClientPath.Replace('\\', '/').TrimEnd('/');
-            var windows = prefix.StartsWith("//", StringComparison.Ordinal) || prefix.Length > 1 && prefix[1] == ':';
-            if (!(mapping.ClientPath.StartsWith('/') || windows && prefix.Length > 2 && prefix[2] == '/') || Traversal(mapping.ClientPath)
-                || !Path.IsPathFullyQualified(mapping.LocalPath) || Traversal(mapping.LocalPath)) return "Path mappings require absolute paths without traversal.";
-            if (!roots.Add(windows ? prefix.ToUpperInvariant() : prefix)) return "Duplicate client path mapping.";
+            if (!NativeClientPath.TryNormalize(mapping.ClientPath, out var prefix)
+                || !StorageConfigMigration.TryNormalizeLocalPath(mapping.LocalPath, out _)) return "Path mappings require absolute paths without traversal.";
+            if (!roots.Add(NativeClientPath.IsWindows(prefix) ? prefix.ToUpperInvariant() : prefix)) return "Duplicate client path mapping.";
         }
-        if (recycle.Path == null || recycle.ResumeDataPath == null || new[] { recycle.Path, recycle.ResumeDataPath }.Any(p => p.Length > 0 && (!Path.IsPathFullyQualified(p) || Traversal(p))))
+        if (recycle.Path == null || recycle.ResumeDataPath == null || new[] { recycle.Path, recycle.ResumeDataPath }.Any(p => p.Length > 0 && !StorageConfigMigration.TryNormalizeLocalPath(p, out _)))
             return "Recycle and resume-data paths must be absolute without traversal.";
         if (orphan.ScanRoots.Any(p => Path.TrimEndingDirectorySeparator(Path.GetFullPath(p)) == Path.GetPathRoot(Path.GetFullPath(p))))
             return "Filesystem roots cannot be orphan scan roots.";
         return null;
     }
-    private static bool Traversal(string path) => path.Replace('\\', '/').Split('/').Any(p => p is "." or "..");
 }

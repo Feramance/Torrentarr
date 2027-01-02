@@ -325,7 +325,7 @@ services:
 **config.toml:**
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "qbittorrent"
 Port = 8080
 

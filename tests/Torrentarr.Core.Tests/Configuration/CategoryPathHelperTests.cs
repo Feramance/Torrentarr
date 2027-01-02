@@ -53,15 +53,6 @@ public class CategoryPathHelperTests
     }
 
     [Theory]
-    [InlineData("seed/tleech", true)]
-    [InlineData("seed", false)]
-    [InlineData(null, false)]
-    public void HasSubcategorySeparator_DetectsSlash(object? value, bool expected)
-    {
-        CategoryPathHelper.HasSubcategorySeparator(value).Should().Be(expected);
-    }
-
-    [Theory]
     [InlineData("seed/tleech", "seed/tleech/", true)]
     [InlineData("seed", "SEED", false)]
     [InlineData("seed", "sonarr", false)]

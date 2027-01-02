@@ -10,14 +10,11 @@ using Torrentarr.Host;
 using Torrentarr.Infrastructure.Endpoints;
 using Torrentarr.Infrastructure.Services;
 using Torrentarr.Host.Sinks;
-using Microsoft.AspNetCore.Authentication;
-using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.OpenApi;
 using Serilog;
 using Serilog.Core;
 using Serilog.Events;
-using System.Security.Claims;
 using System.Security.Cryptography;
 
 // Informational commands exit before configuration, logging or ownership initialization.
@@ -37,6 +34,76 @@ if (firstArg == "--backup-database")
     using var logging = LoggerFactory.Create(builder => builder.AddSimpleConsole());
     return await DatabaseHealthService.BackupFileAsync(Path.Combine(data, "torrentarr.db"), destination,
         logging.CreateLogger("Torrentarr.Backup")) ? 0 : 1;
+}
+
+if (firstArg is "--sonarr-search-holds" or "--radarr-search-holds" or "--other-arr-search-holds")
+{
+    var radarr = firstArg == "--radarr-search-holds";
+    var other = firstArg == "--other-arr-search-holds";
+    var source = radarr ? "Radarr" : other ? "Lidarr/Readarr" : "Sonarr";
+    var release = Guid.Empty;
+    if (cmdArgs.Count != 1 && (cmdArgs.Count != 3 || cmdArgs[1] != "--release" ||
+        !Guid.TryParse(cmdArgs[2], out release) || release == Guid.Empty))
+    {
+        Console.Error.WriteLine($"Usage: Torrentarr.Host {firstArg} [--release HOLD_ID]");
+        return 2;
+    }
+    try
+    {
+        var path = Path.Combine(ConfigurationLoader.GetDataDirectoryPath(), "torrentarr.db");
+        if (!File.Exists(path))
+        {
+            Console.Error.WriteLine("No Torrentarr database found in the selected data directory.");
+            return 1;
+        }
+        var mode = release == Guid.Empty ? Microsoft.Data.Sqlite.SqliteOpenMode.ReadOnly : Microsoft.Data.Sqlite.SqliteOpenMode.ReadWrite;
+        var configPath = ConfigurationLoader.GetDefaultConfigPath();
+        using var ownership = HostConfigLease.Acquire(configPath);
+        using var mutation = release == Guid.Empty ? null : ConfigMutationGuard.EnterMutation(configPath);
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder { DataSource = path, Mode = mode }.ToString()).Options);
+        if (release != Guid.Empty)
+        {
+            if (!(radarr ? await RadarrSearchReceipt.ReleaseOfflineAsync(db, release)
+                         : other ? await OtherArrSearchReceipt.ReleaseOfflineAsync(db, release)
+                         : await SonarrSearchHolds.ReleaseOfflineAsync(db, release)))
+            {
+                Console.Error.WriteLine($"No unique matching {source} search hold found; nothing changed.");
+                return 1;
+            }
+            Console.WriteLine("Hold released. No search was sent.");
+            return 0;
+        }
+        if (radarr)
+        {
+            foreach (var hold in await RadarrSearchReceipt.ListOfflineAsync(db))
+                Console.WriteLine($"{hold.Id:D} {DiagnosticText.Safe(hold.Instance)} movie {hold.MovieId}");
+            return 0;
+        }
+        if (other)
+        {
+            foreach (var hold in await OtherArrSearchReceipt.ListOfflineAsync(db))
+                Console.WriteLine($"{hold.Id:D} {DiagnosticText.Safe(hold.Instance)} {hold.Command} {hold.MediaId}");
+            return 0;
+        }
+        foreach (var hold in await SonarrSearchHolds.ListAsync(db))
+        {
+            var scope = hold.Command switch
+            {
+                "SeriesSearch" => $"series {hold.Series}",
+                "SeasonSearch" => $"series {hold.Series} season {hold.Season}",
+                _ => $"episodes {string.Join(",", hold.Episodes)}"
+            };
+            if (hold.EndpointWide) scope += " (blocks all searches on this endpoint)";
+            Console.WriteLine($"{hold.Id:D} {hold.Created:O} {DiagnosticText.Safe(hold.Instance)} {scope}");
+        }
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"{source} search holds unavailable: {DiagnosticText.Error(ex)}");
+        return 1;
+    }
 }
 
 if (firstArg == "--healthcheck" && cmdArgs.Count == 1)
@@ -75,6 +142,8 @@ if (firstArg is "--help" or "-h" or "--version" or "-v" or "--source" or "-s" or
         Console.WriteLine("  --gen-config, -gc    Generate default configuration.");
         Console.WriteLine("  --repair-database    Checkpoint the database WAL and check integrity.");
         Console.WriteLine("  --backup-database [destination]  Back up the database.");
+        Console.WriteLine("  --radarr-search-holds [--release HOLD_ID]  List or release an unresolved Radarr search offline.");
+        Console.WriteLine("  --sonarr-search-holds [--release HOLD_ID]  List or release an unresolved Sonarr search offline.");
         return 0;
     }
     // --version / -v: print version and exit (qBitrr parity)
@@ -106,17 +175,12 @@ if (firstArg is "--help" or "-h" or "--version" or "-v" or "--source" or "-s" or
 var basePath = ConfigurationLoader.GetDataDirectoryPath();
 var logsPath = Path.Combine(basePath, "logs");
 var dbPath = Path.Combine(basePath, "torrentarr.db");
-Directory.CreateDirectory(basePath);
-Directory.CreateDirectory(logsPath);
-
-// Config web: placeholder for redacted secrets; must be in scope before any handler that uses it
-const string REDACTED_PLACEHOLDER = "[redacted]";
 
 // Mutable level switch — lets /web/loglevel and /api/loglevel change the level at runtime
 var levelSwitch = new LoggingLevelSwitch(LogEventLevel.Information);
 
 // Create custom sink for per-worker log files
-var workerSink = new WorkerLogEventSink(logsPath);
+var workerSink = new WorkerLogEventSink(logsPath, waitForConfiguration: true);
 
 // Configure Serilog - write to .config/logs/ (same path as API reads from) with process metadata enrichment
 Log.Logger = new LoggerConfiguration()
@@ -133,11 +197,13 @@ Log.Logger = new LoggerConfiguration()
 
 try
 {
+    Directory.CreateDirectory(logsPath);
     Log.Information("Torrentarr starting...");
 
     // TestServer clones share a fixture config; the existing test override never applies in production.
     using var ownership = ConfigurationLoader.TestConfigPathOverride != null
-        ? null : HostConfigOwnership.Acquire(ConfigurationLoader.GetDefaultConfigPath());
+        ? null : HostConfigLease.Acquire(ConfigurationLoader.GetDefaultConfigPath());
+    var pendingUpdate = UpdateService.RecoverUpdateOnStartup();
     await InstanceRenamePersistence.RecoverAsync(ConfigurationLoader.GetDefaultConfigPath(), dbPath);
 
     // Load configuration
@@ -148,6 +214,9 @@ try
     try
     {
         (config, createdDefault) = configLoader.LoadOrCreate();
+        if (ArrIdentityPersistence.RestorePublishedSpelling(config, configLoader.ConfigPath) is { } spellingError)
+            throw new InvalidDataException(spellingError);
+        workerSink.AttachConfiguration(config);
 
         if (createdDefault)
             Log.Information("Created default configuration at: {Path}", ConfigurationLoader.GetDefaultConfigPath());
@@ -160,7 +229,7 @@ try
             config.WebUI.Token = Convert.ToBase64String(tokenBytes);
             if (ConfigurationLoader.ValidateConfigVersion(config).IsValid)
             {
-                configLoader.SaveConfig(config);
+                config.WebUI.Token = configLoader.PersistGeneratedApiToken(config.WebUI.Token);
                 Log.Information("Generated and persisted API token (Token was empty)");
             }
             else Log.Warning("Generated an in-memory API token because the config schema is newer than this build");
@@ -174,17 +243,17 @@ try
         return 1;
     }
 
-    var insecureExposure = WebUIAuthHelpers.CheckInsecureExposure(config.WebUI);
+    var insecureExposure = ConfigValidationHelper.WebUIListenerError(config.WebUI);
     if (insecureExposure != null)
     {
         Log.Fatal(insecureExposure);
         return 1;
     }
-    if (config.WebUI.AuthDisabled && WebUIAuthHelpers.IsPublicBindHost(config.WebUI.Host)
+    if (config.WebUI.AuthDisabled && ConfigValidationHelper.IsNonLoopbackBindHost(config.WebUI.Host)
         && config.WebUI.AllowInsecureExposure is null)
     {
         Log.Warning(
-            "WebUI.AllowInsecureExposure is unset (legacy config). All API and WebUI actions are available without credentials on {Host}. Set AllowInsecureExposure = true to acknowledge this, bind Host to 127.0.0.1, or set AuthDisabled = false.",
+            "WebUI.AllowInsecureExposure is unset (legacy config). All API and WebUI actions are available without credentials on {Host}. Set AllowInsecureExposure = true to acknowledge this, bind Host to 127.0.0.1 or ::1, or set AuthDisabled = false.",
             config.WebUI.Host);
     }
 
@@ -217,8 +286,6 @@ try
     builder.Services.AddSingleton(levelSwitch);
     builder.Services.AddSingleton(config);
     builder.Services.AddSingleton(configLoader);
-    builder.Services.AddSingleton<DatabaseRestartCoordinator>();
-    builder.Services.AddHostedService<DatabaseRestartWatchdogService>();
     builder.Services.AddSingleton<ITorrentClientFactory, QBittorrentTorrentClientFactory>();
     builder.Services.AddSingleton<QBittorrentConnectionManager>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<QBittorrentConnectionManager>());
@@ -244,6 +311,7 @@ try
     builder.Services.AddSingleton<DownloadStallTracker>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<WorkerProcessSupervisor>());
     builder.Services.AddHostedService<ProcessOrchestratorService>();
+    builder.Services.AddHostedService<LegacyTagMigrationService>();
     // Scoped services (one per request / scope)
     builder.Services.AddScoped<ArrSyncService>();
     builder.Services.AddScoped<IArrImportService, ArrImportService>();
@@ -251,6 +319,7 @@ try
     builder.Services.AddSingleton<StatisticsEvents>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<StatisticsEvents>());
     builder.Services.AddSingleton<TorrentStatisticsSnapshots>();
+    builder.Services.AddSingleton<NativeIssueSubjectLookup>();
     builder.Services.AddSingleton<FreeSpaceObservations>();
     builder.Services.AddScoped<IFreeSpaceService, FreeSpaceService>();
     builder.Services.AddSingleton<IMediaValidationService, MediaValidationService>();
@@ -259,8 +328,8 @@ try
     builder.Services.AddSingleton<SearchSubmissionTiming>();
     builder.Services.AddScoped<ISearchExecutor, SearchExecutor>();
     builder.Services.AddScoped<QualityProfileSwitcherService>();
-    builder.Services.AddSingleton<ITorrentCacheService, TorrentCacheService>();
-    builder.Services.AddSingleton<IImportPathTracker, ImportPathTracker>();
+    builder.Services.AddSingleton<ITorrentCacheService>(sp => new DbTorrentCacheService(sp.GetRequiredService<IServiceScopeFactory>(), config,
+        sp.GetRequiredService<ILogger<DbTorrentCacheService>>(), "host"));
     builder.Services.AddScoped<IDatabaseHealthService, DatabaseHealthService>();
     builder.Services.AddScoped<QBitCategoryEnsureService>();
     builder.Services.AddSingleton<QBitCategoryWorkerManager>();
@@ -277,6 +346,7 @@ try
     // §6.10 / §1.8: update check + auto-update
     builder.Services.AddSingleton<UpdateService>();
     builder.Services.AddHostedService<AutoUpdateBackgroundService>();
+    builder.Services.AddHostedService<FfprobeAutoUpdateService>();
 
     builder.Services.AddSingleton<IPasswordHasher, BCryptPasswordHasher>();
     builder.Services.AddSingleton<OperationalIssueReporter>();
@@ -284,7 +354,8 @@ try
     builder.Services.AddHostedService(sp => sp.GetRequiredService<OperationalIssueReporter>());
     builder.Services.AddSingleton<SharedFileFilterService>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<SharedFileFilterService>());
-    builder.Services.AddHostedService<OperationalIssueMonitor>();
+    builder.Services.AddSingleton<OperationalIssueMonitor>();
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<OperationalIssueMonitor>());
     builder.Services.AddHostedService<IssueAlertDispatcher>();
     builder.Services.AddHttpClient();
     builder.Services.AddHttpClient("ArrOpen").ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
@@ -328,9 +399,10 @@ try
     builder.Services.AddSingleton<Microsoft.AspNetCore.Cors.Infrastructure.ICorsPolicyProvider, LiveCorsPolicyProvider>();
 
     // Database - paths already defined at top of file
-    builder.Services.AddDbContext<TorrentarrDbContext>(options =>
+    builder.Services.AddDbContext<TorrentarrDbContext>((services, options) =>
     {
         options.UseSqlite($"Data Source={dbPath}");
+        options.ConfigureSqliteFailureLogging(services.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(SqliteFailureLogging).FullName!));
         if (builder.Environment.IsDevelopment())
             options.EnableSensitiveDataLogging();
     });
@@ -371,8 +443,7 @@ try
     {
         var configPath = ConfigurationLoader.GetDefaultConfigPath();
         var loader = new ConfigurationLoader(configPath);
-        var defaultConfig = ConfigurationLoader.GenerateDefaultConfig();
-        loader.SaveConfig(defaultConfig, configPath);
+        loader.SaveDefaultConfig();
         Console.WriteLine($"Generated default configuration at: {configPath}");
         return 0;
     }
@@ -408,6 +479,14 @@ try
         db.ConfigureWalMode();
         // Manual migrations for columns added after initial release (existing DBs skip EnsureCreated)
         ManualSqliteMigrations.Apply(db);
+        LegacyClientIdentityGuard.EnsureSafe(db, config);
+        ArrIdentityPersistence.EnsureSafe(db, config);
+        if (ownership != null)
+        {
+            TorrentCommandProcessLease.Start(basePath);
+            await TorrentCommandProcessLease.RecoverExitedAsync(db);
+            await SearchPredispatchLease.RecoverStartupPredispatchAsync(db, ConfigurationLoader.GetDefaultConfigPath(), basePath);
+        }
     }
 
     app.UseSwagger();
@@ -464,7 +543,7 @@ try
 
     app.UseWebUIAccessControl();
 
-    app.UseConfigPublication(ConfigurationLoader.GetDefaultConfigPath(), host: true);
+    app.UseConfigPublication(ConfigurationLoader.GetDefaultConfigPath());
 
     static bool MetaForceAllowed(HttpContext ctx, TorrentarrConfig cfg)
     {
@@ -485,6 +564,8 @@ try
     app.MapOperationalIssueEndpoints("/api");
     app.MapTorrentTagMigrationEndpoints("/api");
     app.MapConfigurationRenameEndpoints("/api");
+    app.MapArrRejectionRuleEndpoints("/web");
+    app.MapArrRejectionRuleEndpoints("/api");
     app.MapIssueAlertTest("/web");
     app.MapIssueAlertTest("/api");
     app.MapStatisticsEndpoints();
@@ -499,6 +580,7 @@ try
     app.MapSharedFileFilters("/api");
     app.MapFailedTorrentDestinations("/api");
     app.MapArrCatalogEndpoints();
+    app.MapLidarrCatalogEndpoints();
     app.MapRadarrMoviesEndpoints();
 
     // Home redirect: / → /ui
@@ -520,35 +602,13 @@ try
 
     foreach (var prefix in new[] { "/api", "/web" })
     {
-        app.MapGet(prefix + "/torrent-clients", async (ITorrentClientRegistry registry, TorrentarrConfig cfg) =>
-        {
-            var clients = new List<object>();
-            foreach (var (id, clientCfg) in cfg.GetAllTorrentClients())
-            {
-                var client = registry.GetClient(id);
-                string? version = null;
-                if (client != null)
-                {
-                    try { version = await client.GetVersionAsync(); } catch { /* reflected by connection state */ }
-                }
-                clients.Add(new
-                {
-                    id,
-                    QbitInstance = id,
-                    type = clientCfg.Type,
-                    connected = client != null && !string.IsNullOrWhiteSpace(version),
-                    version,
-                    capabilities = client?.Capabilities ?? TorrentClientCapabilities.None,
-                    managedCategories = clientCfg.ManagedCategories
-                });
-            }
-            return Results.Ok(clients);
-        });
+        app.MapGet(prefix + "/torrent-clients", (QBittorrentConnectionManager manager, TorrentarrConfig cfg) =>
+            Results.Ok(TorrentClientApiBuilder.Clients(cfg, manager).ToList()));
         app.MapTorrentMaintenanceEndpoints(prefix);
         app.MapPost(prefix + "/torrent-clients/{id}/reconnect", async (string id, TorrentarrConfig cfg,
             QBittorrentConnectionManager manager, WorkerProcessSupervisor workers, CancellationToken ct) =>
         {
-            if (!cfg.GetAllTorrentClients().TryGetValue(id, out var client))
+            if (cfg.GetTorrentClient(id) is not { } client)
                 return Results.NotFound(new { error = "Unknown torrent client." });
             if (client.Disabled || string.IsNullOrWhiteSpace(client.Host) || client.Host == "CHANGE_ME")
                 return Results.Conflict(new { error = "Torrent client is disabled or has no configured endpoint." });
@@ -579,32 +639,26 @@ try
 
     // Web Meta — fetches latest release from GitHub and compares with current version
     // §6.10: GET /web/meta — version info + update state + auth flags (MetaResponse-compatible)
-    app.MapGet("/web/meta", async (HttpContext ctx, UpdateService updater, TorrentarrConfig cfg, int? force) =>
+    app.MapGet("/web/meta", async (HttpContext ctx, UpdateService updater, TorrentarrConfig cfg, IHostApplicationLifetime lifetime, int? force) =>
     {
         var forceRefresh = force.GetValueOrDefault() != 0;
         if (forceRefresh && !MetaForceAllowed(ctx, cfg))
             return Results.Json(new { error = "rate_limited", message = "Too many force refresh requests" }, statusCode: 429);
-        await updater.CheckForUpdateAsync(forceRefresh: forceRefresh);
+        if (forceRefresh) await updater.CheckForUpdateAsync(forceRefresh: true, ctx.RequestAborted);
+        else updater.QueueUpdateCheck(lifetime.ApplicationStopping);
         return Results.Ok(updater.BuildMetaResponse(cfg.WebUI));
     });
 
     // Web Status — matches TypeScript StatusResponse (no extra webui field)
-    app.MapGet("/web/status", async (TorrentarrConfig cfg, ITorrentClientRegistry registry, CancellationToken ct) =>
-    {
-        var qbitInstances = await TorrentClientApiBuilder.StatusAsync(cfg, registry, ct);
-        return Results.Ok(new
+    var statusHandler = async (TorrentarrConfig cfg, QBittorrentConnectionManager manager, IProcessOrchestrator workers) =>
+        Results.Ok(new
         {
-            qbitInstances,
-            arrs = cfg.ArrInstances.Select(kvp => new
-            {
-                category = kvp.Value.Category,
-                name = kvp.Key,
-                type = kvp.Value.Type,
-                alive = kvp.Value.URI != "CHANGE_ME"
-            }).ToList(),
+            qbitInstances = TorrentClientApiBuilder.Status(cfg, manager),
+            arrs = TorrentClientApiBuilder.ArrStatus(cfg, await workers.GetProcessStatusAsync()).ToList(),
+            workerSupervisionSupported = true,
             ready = true
         });
-    });
+    app.MapGet("/web/status", statusHandler);
 
     // Web Qbit Categories — full QbitCategory shape
     // Only returns categories that are configured to be monitored:
@@ -612,16 +666,18 @@ try
     //   • each Arr instance's Category (Arr-managed)
     // The "instance" field is always the qBit instance name (never the Arr instance name)
     // so that ProcessesView can match categories to the correct qBit process card.
-    app.MapGet("/web/qbit/categories", async (ITorrentClientRegistry registry, TorrentarrConfig cfg, TorrentStatisticsSnapshots snapshots, CancellationToken ct) =>
+    var categoriesHandler = async (ITorrentClientRegistry registry, TorrentarrConfig cfg, TorrentStatisticsSnapshots snapshots, CancellationToken ct) =>
     {
-        var categories = await TorrentClientApiBuilder.CategoriesAsync(cfg, registry, ct: ct, snapshots: snapshots);
-        return Results.Ok(new { categories, ready = true, observations = snapshots.Describe(cfg, registry) });
-    });
+        var observations = new Dictionary<string, TorrentStatisticsSnapshots.Observation>(StringComparer.OrdinalIgnoreCase);
+        var categories = await TorrentClientApiBuilder.CategoriesAsync(cfg, registry, ct: ct, snapshots: snapshots, observations: observations);
+        return Results.Ok(new { categories, ready = true, observations });
+    };
+    app.MapGet("/web/qbit/categories", categoriesHandler);
 
     // Web Processes — host tasks and real worker heartbeats; clients use /web/status.
-    app.MapGet("/web/processes", async (ProcessStateManager stateMgr, TorrentarrConfig cfg, WorkerProcessSupervisor workers, TorrentarrDbContext db) =>
+    var processesHandler = async (ProcessStateManager stateMgr, TorrentarrConfig cfg, WorkerProcessSupervisor workers, TorrentarrDbContext db) =>
     {
-        var lastActions = await WorkerHistory.LastActionsAsync(db, cfg.ArrInstances.Keys);
+        var lastActions = await WorkerHistory.LastActionsAsync(db, cfg.ArrInstances);
         var processes = stateMgr.GetAll().Select(s => new
         {
             category = s.Category,
@@ -651,47 +707,50 @@ try
         }).ToList<object>();
 
         foreach (var status in (await workers.GetProcessStatusAsync()).Values)
-            processes.Add(new { category = cfg.ArrInstances.GetValueOrDefault(status.Name)?.Category ?? status.Name, name = status.Name, kind = status.Kind, pid = status.ProcessId, alive = status.IsAlive, rebuilding = false, searchesTriggered = status.SearchesTriggered, itemsSearched = status.ItemsSearched, downloadingCount = status.DownloadingCount, seedingCount = status.SeedingCount, observedAt = status.ObservedAt, observationError = status.ObservationError, pausedLastPass = status.PausedLastPass, resumedLastPass = status.ResumedLastPass, handledLastPass = status.HandledLastPass, searchSummary = status.SearchSummary, searchTimestamp = status.SearchTimestamp, queueCount = status.QueueCount, categoryCount = status.CategoryCount, metricType = status.MetricType, status = status.Status ?? (status.IsAlive ? "Running" : "Stopped"), restartKey = status.Name, restartable = true, torrent = WorkerHistory.RestoreLast(status.Torrent, status.IsAlive, status.Name, "torrent", lastActions), search = WorkerHistory.RestoreLast(status.Search, status.IsAlive, status.Name, "search", lastActions) });
+            processes.Add(new { category = cfg.ArrInstances.GetValueOrDefault(status.Name)?.Category ?? status.Name, name = status.Name, kind = status.Kind, pid = status.ProcessId, alive = status.IsAlive, rebuilding = false, searchesTriggered = status.SearchesTriggered, itemsSearched = status.ItemsSearched, downloadingCount = status.DownloadingCount, seedingCount = status.SeedingCount, observedAt = status.ObservedAt, observationError = status.ObservationError, pausedLastPass = status.PausedLastPass, resumedLastPass = status.ResumedLastPass, handledLastPass = status.HandledLastPass, searchSummary = status.SearchSummary, searchTimestamp = status.SearchTimestamp, queueCount = status.QueueCount, categoryCount = status.CategoryCount, metricType = status.MetricType, status = status.Status ?? (status.IsAlive ? "Running" : "Stopped"), restartKey = status.Name, restartable = true, torrent = WorkerHistory.RestoreLast(status.Torrent, status.IsAlive, status.Name, "torrent", lastActions, status.ConfigRevision >= cfg.Revision), search = WorkerHistory.RestoreLast(status.Search, status.IsAlive, status.Name, "search", lastActions, status.ConfigRevision >= cfg.Revision) });
 
         return Results.Ok(new { processes });
-    });
+    };
+    app.MapGet("/web/processes", processesHandler);
 
     // Web Restart Process — stops and restarts the named instance worker (kind is advisory; one loop per Arr)
-    app.MapPost("/web/processes/{category}/{kind}/restart", async (string category, string kind, TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
+    var restartProcessHandler = async (string category, string kind, TorrentarrConfig cfg, IProcessOrchestrator workerMgr) =>
     {
         var kindNorm = (kind ?? "").Trim().ToLowerInvariant();
         if (kindNorm != "search" && kindNorm != "torrent" && kindNorm != "category" && kindNorm != "arr" && kindNorm != "worker")
             return Results.BadRequest(new { error = "kind must be search, torrent, category, arr, or worker" });
 
-        var instanceName = cfg.ArrInstances.ContainsKey(category) ? category : cfg.ArrInstances
-            .FirstOrDefault(kv => kv.Value.Category.Equals(category, StringComparison.OrdinalIgnoreCase)).Key;
+        var instanceName = ArrCatalogIdentity.ResolveInstance(cfg.ArrInstances, category).Key;
         if (instanceName != null)
-            await workerMgr.RestartWorkerAsync(instanceName);
+            try { await workerMgr.RestartProcessAsync(instanceName); }
+            catch (ConfigurationBusyException ex) { return Results.Conflict(new { error = ex.Message }); }
         return Results.Ok(new { status = "restarted", restarted = instanceName != null ? new[] { instanceName } : Array.Empty<string>() });
-    });
+    };
+    app.MapPost("/web/processes/{category}/{kind}/restart", restartProcessHandler);
 
     // Web Restart All Processes
-    app.MapPost("/web/processes/restart_all", async (TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
+    var restartAllHandler = async (TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
     {
-        await workerMgr.RestartAllWorkersAsync();
+        try { await workerMgr.RestartAllWorkersAsync(); }
+        catch (ConfigurationBusyException ex) { return Results.Conflict(new { error = ex.Message }); }
         return Results.Ok(new { status = "restarted", restarted = cfg.ArrInstances.Keys.ToArray() });
-    });
+    };
+    app.MapPost("/web/processes/restart_all", restartAllHandler);
 
     // Web Arr Rebuild — same shape as RestartResponse
-    app.MapPost("/web/arr/rebuild", async (TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
-    {
-        await workerMgr.RestartAllWorkersAsync();
-        return Results.Ok(new { status = "restarted", restarted = cfg.ArrInstances.Keys.ToArray() });
-    });
+    app.MapPost("/web/arr/rebuild", restartAllHandler);
 
     // Web Log Level — actually changes the Serilog level at runtime
-    app.MapPost("/web/loglevel", (LoggerConfigurationRequest req, LoggingLevelSwitch ls, TorrentarrConfig cfg) =>
+    var logLevelHandler = (LoggerConfigurationRequest req, LoggingLevelSwitch ls, TorrentarrConfig cfg) =>
     {
+        if (ArrSectionHelper.ValidateSectionNames(cfg.ArrInstances.Keys) is { } nameError)
+            return Results.BadRequest(new { error = nameError });
         ls.MinimumLevel = LiveConfigurationRuntime.ParseLevel(req.Level);
         foreach (var instanceName in cfg.ArrInstances.Keys)
             File.WriteAllText(Path.Combine(logsPath, $"worker-{instanceName}.loglevel"), ls.MinimumLevel.ToString());
         return Results.Ok(new { success = true, level = ls.MinimumLevel.ToString() });
-    });
+    };
+    app.MapPost("/web/loglevel", logLevelHandler);
 
     // Web Logs List — returns name, size, and last-modified for each .log file
     app.MapGet("/web/logs", () =>
@@ -699,7 +758,7 @@ try
         var files = new List<object>();
         if (Directory.Exists(logsPath))
         {
-            foreach (var file in Directory.GetFiles(logsPath, "*.log").OrderByDescending(f => f))
+            foreach (var file in LogFileApi.ListFiles(logsPath))
             {
                 var fi = new FileInfo(file);
                 files.Add(new { name = fi.Name, size = fi.Length, modified = fi.LastWriteTimeUtc.ToString("o") });
@@ -714,20 +773,25 @@ try
         if (request.Query["format"] == "json")
             return await LogFileApi.TailFromRequestAsync(logsPath, name, request, request.HttpContext.RequestAborted);
 
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
             return Results.BadRequest(new { error = "Invalid log file name" });
         var logFile = Path.Combine(logsPath, name);
         if (!File.Exists(logFile))
             return Results.NotFound(new { error = "Log file not found" });
 
-        var content = await TailLogFileAsync(logFile, 1000);
-        return Results.Text(content, "text/plain");
+        try
+        {
+            var tail = await LogFileApi.ReadLegacyTailAsync(logFile, 1000, splitLf: false, request.HttpContext.RequestAborted, detectEncoding: false);
+            return Results.Text(tail.PlainText, "text/plain");
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        { return Results.NotFound(new { error = "Log file not found" }); }
     });
 
     // Web Log Download
-    app.MapGet("/web/logs/{name}/download", async (string name, HttpContext context) =>
+    var logDownloadHandler = async (string name, HttpContext context) =>
     {
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
             return Results.BadRequest(new { error = "Invalid log file name" });
         var logFile = Path.Combine(logsPath, name);
         try
@@ -737,32 +801,35 @@ try
         }
         catch (FileNotFoundException) { return Results.NotFound(); }
         catch (DirectoryNotFoundException) { return Results.NotFound(); }
-    });
+    };
+    app.MapGet("/web/logs/{name}/download", logDownloadHandler);
 
-    app.MapGet("/web/logs/{name}/search", (string name, HttpRequest request) =>
+    var logSearchHandler = (string name, HttpRequest request) =>
     {
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
             return Results.BadRequest(new { error = "Invalid log file name" });
         return LogFileApi.SearchFromRequest(logsPath, name, request);
-    });
+    };
+    app.MapGet("/web/logs/{name}/search", logSearchHandler);
 
-    app.MapGet("/web/logs/{name}/stream", async (string name, HttpContext ctx) =>
+    var logStreamHandler = async (string name, HttpContext ctx) =>
     {
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
         {
             ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
             await ctx.Response.WriteAsJsonAsync(new { error = "Invalid log file name" });
             return;
         }
         await LogFileApi.StreamAsync(ctx, logsPath, name, ctx.RequestAborted);
-    });
+    };
+    app.MapGet("/web/logs/{name}/stream", logStreamHandler);
 
     app.MapGet("/web/config/schema", () => Results.Ok(ConfigSchemaBuilder.Build()));
 
     app.MapQbitOverviewEndpoints();
 
     // Web Arr List
-    app.MapGet("/web/arr", async (TorrentarrConfig cfg, CatalogRollupService rollups) =>
+    var arrListHandler = async (TorrentarrConfig cfg, CatalogRollupService rollups) =>
     {
         var arr = cfg.ArrInstances.Select(kvp => new
         {
@@ -782,229 +849,29 @@ try
         };
 
         return Results.Ok(new { arr, ready = true, counts });
-    });
-
-    // Web Lidarr Albums — tracks populated from tracks table
-    app.MapGet("/web/lidarr/{category}/albums", async (string category, TorrentarrConfig cfg, TorrentarrDbContext db, CatalogRollupService rollups, int? page, int? page_size, string? q, bool? monitored, bool? has_file, bool? quality_met, bool? is_request, bool? flat_mode) =>
-    {
-        var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
-        var currentPage = page ?? 0;
-        var currentPageSize = page_size ?? 50;
-        var skip = currentPage * currentPageSize;
-
-        var baseQuery = db.Albums.Where(a => keys.Contains(a.ArrInstance));
-        var query = baseQuery;
-        if (!string.IsNullOrEmpty(q))
-            query = query.Where(a => a.Title.Contains(q));
-        if (monitored.HasValue)
-            query = query.Where(a => a.Monitored == monitored.Value);
-        if (has_file.HasValue)
-            query = query.Where(a => has_file.Value ? a.AlbumFileId != 0 : a.AlbumFileId == 0);
-        if (quality_met.HasValue)
-            query = query.Where(a => a.QualityMet == quality_met.Value);
-        if (is_request.HasValue)
-            query = query.Where(a => a.IsRequest == is_request.Value);
-
-        // flat_mode=true: return tracks instead of album-grouped response
-        if (flat_mode == true)
-        {
-            var (_, _, trackRollupsFlat) = await rollups.GetLidarrRollupsAsync(keys);
-            var trackBaseQuery = db.Tracks.Where(t => keys.Contains(t.ArrInstance));
-            var trackTotal = await trackBaseQuery.CountAsync();
-            var trackAvailable = trackRollupsFlat.Available;
-            var trackMonitored = trackRollupsFlat.Monitored;
-            var tracksFlat = await (
-                from t in trackBaseQuery
-                join a in db.Albums on t.AlbumId equals a.EntryId into aj
-                from album in aj.DefaultIfEmpty()
-                orderby t.TrackNumber
-                select new
-                {
-                    id = t.EntryId,
-                    trackNumber = t.TrackNumber,
-                    title = t.Title,
-                    hasFile = t.HasFile,
-                    duration = t.Duration,
-                    monitored = t.Monitored,
-                    trackFileId = t.TrackFileId,
-                    albumId = t.AlbumId,
-                    albumTitle = album != null ? album.Title : null,
-                    artistTitle = album != null ? album.ArtistTitle : null,
-                    artistId = album != null ? (int?)album.ArtistId : null
-                })
-                .Skip(skip).Take(currentPageSize).ToListAsync();
-            return Results.Ok(new
-            {
-                category,
-                counts = new { available = trackAvailable, monitored = trackMonitored },
-                total = trackTotal,
-                page = currentPage,
-                page_size = currentPageSize,
-                tracks = tracksFlat
-            });
-        }
-
-        var total = await baseQuery.CountAsync();
-        var (albumRollups, _, trackRollups) = await rollups.GetLidarrRollupsAsync(keys);
-
-        var albumPage = await query
-            .OrderBy(a => a.Title)
-            .Skip(skip)
-            .Take(currentPageSize)
-            .Select(a => new
-            {
-                a.EntryId,
-                a.Title,
-                a.ArtistId,
-                a.ArtistTitle,
-                a.ReleaseDate,
-                a.Monitored,
-                a.AlbumFileId,
-                a.Reason,
-                a.QualityProfileId,
-                a.QualityProfileName
-            })
-            .ToListAsync();
-
-        var albumIds = albumPage.Select(a => a.EntryId).ToList();
-
-        var tracksForPage = await db.Tracks
-            .Where(t => keys.Contains(t.ArrInstance) && albumIds.Contains(t.AlbumId))
-            .OrderBy(t => t.TrackNumber)
-            .Select(t => new
-            {
-                albumId = t.AlbumId,
-                id = t.EntryId,
-                trackNumber = t.TrackNumber,
-                title = t.Title,
-                hasFile = t.HasFile,
-                duration = t.Duration,
-                monitored = t.Monitored,
-                trackFileId = t.TrackFileId
-            })
-            .ToListAsync();
-
-        var albums = albumPage.Select(a => new
-        {
-            album = new
-            {
-                id = a.EntryId,
-                title = a.Title,
-                artistId = a.ArtistId,
-                artistName = a.ArtistTitle,
-                releaseDate = a.ReleaseDate,
-                monitored = a.Monitored,
-                hasFile = a.AlbumFileId != 0,
-                reason = a.Reason,
-                qualityProfileId = a.QualityProfileId,
-                qualityProfileName = a.QualityProfileName
-            },
-            totals = new
-            {
-                available = tracksForPage.Count(t => t.albumId == a.EntryId && t.hasFile),
-                monitored = a.Monitored ? 1 : 0,
-                missing = tracksForPage.Count(t => t.albumId == a.EntryId && !t.hasFile)
-            },
-            tracks = tracksForPage.Where(t => t.albumId == a.EntryId).Cast<object>().ToList()
-        }).ToList();
-
-        return Results.Ok(new
-        {
-            category,
-            counts = new
-            {
-                available = albumRollups.Available,
-                monitored = albumRollups.Monitored,
-                missing = albumRollups.Missing,
-                quality_met = albumRollups.QualityMet,
-                requests = albumRollups.Requests
-            },
-            counts_tracks = new
-            {
-                available = trackRollups.Available,
-                monitored = trackRollups.Monitored,
-                missing = trackRollups.Missing
-            },
-            total,
-            page = currentPage,
-            page_size = currentPageSize,
-            albums
-        });
-    });
-
-    // Web Lidarr Tracks — paginated flat track list for a Lidarr instance
-    app.MapGet("/web/lidarr/{category}/tracks", async (string category, TorrentarrConfig cfg, TorrentarrDbContext db, int? page, int? page_size, string? q) =>
-    {
-        var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
-        var currentPage = page ?? 0;
-        var currentPageSize = page_size ?? 50;
-        var skip = currentPage * currentPageSize;
-
-        var baseQuery = db.Tracks.Where(t => keys.Contains(t.ArrInstance));
-        var query = baseQuery;
-        if (!string.IsNullOrEmpty(q))
-            query = query.Where(t => t.Title != null && t.Title.Contains(q));
-
-        var total = await baseQuery.CountAsync();
-        var availableCount = await baseQuery.CountAsync(t => t.HasFile);
-        var monitoredCount = await baseQuery.CountAsync(t => t.Monitored);
-
-        // Left join with albums for album/artist context
-        var tracksPage = await (
-            from t in query
-            join a in db.Albums on t.AlbumId equals a.EntryId into aj
-            from album in aj.DefaultIfEmpty()
-            orderby t.TrackNumber
-            select new
-            {
-                id = t.EntryId,
-                trackNumber = t.TrackNumber,
-                title = t.Title,
-                hasFile = t.HasFile,
-                duration = t.Duration,
-                monitored = t.Monitored,
-                trackFileId = t.TrackFileId,
-                albumId = t.AlbumId,
-                albumTitle = album != null ? album.Title : null,
-                artistTitle = album != null ? album.ArtistTitle : null,
-                artistId = album != null ? (int?)album.ArtistId : null
-            })
-            .Skip(skip)
-            .Take(currentPageSize)
-            .ToListAsync();
-
-        return Results.Ok(new
-        {
-            category,
-            counts = new { available = availableCount, monitored = monitoredCount, missing = total - availableCount },
-            total,
-            page = currentPage,
-            page_size = currentPageSize,
-            tracks = tracksPage
-        });
-    });
+    };
+    app.MapGet("/web/arr", arrListHandler);
 
     // Web Arr Restart
-    app.MapPost("/web/arr/{category}/restart", async (string category, TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
+    var arrRestartHandler = async (string section, TorrentarrConfig cfg, IProcessOrchestrator workerMgr) =>
     {
-        var instanceName = cfg.ArrInstances.ContainsKey(category) ? category : cfg.ArrInstances
-            .FirstOrDefault(kv => kv.Value.Category.Equals(category, StringComparison.OrdinalIgnoreCase)).Key;
+        var instanceName = ArrCatalogIdentity.ResolveInstance(cfg.ArrInstances, section).Key;
         if (instanceName != null)
-            await workerMgr.RestartWorkerAsync(instanceName);
-        return Results.Ok(new { success = instanceName != null, message = instanceName != null ? $"Restarted {instanceName}" : $"No worker found for category '{category}'" });
-    });
+            try { await workerMgr.RestartProcessAsync(instanceName); }
+            catch (ConfigurationBusyException ex) { return Results.Conflict(new { error = ex.Message }); }
+        return Results.Ok(new { success = instanceName != null, message = instanceName != null ? $"Restarted {instanceName}" : $"No worker found for category '{section}'" });
+    };
+    app.MapPost("/web/arr/{section}/restart", arrRestartHandler);
 
     // Web Config Get — return a FLAT structure matching Python qBitrr's config format.
     // ConfigView.tsx expects all sections at the top level (e.g. "Radarr-1080", "qBit"),
     // NOT nested under "ArrInstances" / "QBit". Keys use PascalCase to match field paths.
     app.MapGet("/web/config", (TorrentarrConfig cfg) =>
     {
+        using var snapshot = cfg.BeginOperation();
         var flat = new Dictionary<string, object?>();
         flat["Settings"] = cfg.Settings;
         flat["WebUI"] = cfg.WebUI;
-        foreach (var (key, qbit) in cfg.QBitInstances.Where(kv => kv.Value.Host != "CHANGE_ME" || kv.Value.Disabled ||
-            cfg.Trackers.Any(rule => rule.ClientIds?.Contains(kv.Key, StringComparer.OrdinalIgnoreCase) == true)))
-            flat[key] = qbit;
         flat["TorrentClient"] = cfg.TorrentClients;
         flat["Trackers"] = cfg.Trackers;
         foreach (var (key, arr) in cfg.ArrInstances)
@@ -1017,7 +884,7 @@ try
         };
         // Serialize then redact sensitive keys (API keys, passwords, tokens) before sending to frontend
         var jObj = Newtonsoft.Json.Linq.JObject.FromObject(flat, Newtonsoft.Json.JsonSerializer.Create(jsonSettings));
-        var redacted = WebUIAuthHelpers.RedactConfigResponse(jObj);
+        var redacted = WebUIAuthHelpers.RedactConfigResponse(ConfigReferencePresentation.Canonicalize(cfg, jObj));
 
         // Config version mismatch warning (qBitrr parity): return { config, warning } so frontend can show toast
         var validation = ConfigurationLoader.ValidateConfigVersion(cfg);
@@ -1043,7 +910,11 @@ try
                 return Results.BadRequest(new { error = removedError });
             var renames = payload.TryGetProperty("renames", out var renamesEl)
                 ? Newtonsoft.Json.Linq.JObject.Parse(renamesEl.GetRawText()) : null;
+            if (ConfigurationLoader.LegacyStorageEnvironmentSaveError() is { } storageEnvError)
+                return Results.BadRequest(new { error = storageEnvError });
             ConfigRenameHelper.PreserveSecrets(cfg, changesObj, renames);
+            if (ConfigValidationHelper.NormalizeTorrentClientChanges(cfg, changesObj) is { } clientPathError)
+                return Results.BadRequest(new { error = clientPathError });
             var (updatedConfig, applyError) = ApplyDottedConfigChanges(cfg, changesObj);
             if (applyError != null)
                 return applyError;
@@ -1051,7 +922,9 @@ try
                 return Results.BadRequest(new { error = "Invalid config payload" });
 
             TrackerRules.NormalizeNested(updatedConfig);
+            ArrBlocklistRules.Normalize(updatedConfig);
             InstanceRenamePersistence.Validate(cfg, updatedConfig, renames);
+            ConfigRenameHelper.PreserveRedactedSecrets(cfg, updatedConfig, renames);
             TrackerRules.RenameReferences(cfg, updatedConfig, renames);
             FailedTorrentRouting.RenameReferences(cfg, updatedConfig, renames);
             var (valid, validationError) = ConfigValidationHelper.ValidateAll(updatedConfig);
@@ -1082,7 +955,7 @@ try
     app.MapPost("/api/config", saveConfig);
 
     // §6.10: POST /web/update — trigger binary download + in-place apply
-    app.MapPost("/web/update", async (UpdateService updater, IHostApplicationLifetime lifetime) =>
+    var updateHandler = async (UpdateService updater, IHostApplicationLifetime lifetime) =>
     {
         if (updater.ApplyState.InProgress)
             return Results.Ok(new { success = false, message = "Update already in progress" });
@@ -1093,10 +966,11 @@ try
         if (!updater.ApplyState.InProgress && updater.ApplyState.LastResult == "error")
             return Results.Ok(new { success = false, message = updater.ApplyState.LastError });
         return Results.Ok(new { success = true, message = "Update started — application will restart when complete" });
-    });
+    };
+    app.MapPost("/web/update", updateHandler);
 
     // §6.10: GET /web/download-update — return download URL/name/size for the latest binary
-    app.MapGet("/web/download-update", async (UpdateService updater) =>
+    var updateDownloadHandler = async (UpdateService updater) =>
     {
         await updater.CheckForUpdateAsync();
         var meta = updater.BuildMetaResponse();
@@ -1111,14 +985,15 @@ try
             worker_download_name = (string?)t.GetProperty("worker_download_name")?.GetValue(meta),
             error = (string?)t.GetProperty("binary_download_error")?.GetValue(meta)
         });
-    });
+    };
+    app.MapGet("/web/download-update", updateDownloadHandler);
 
     // Web Test Arr Connection (no auth — frontend uses this directly)
     app.MapPost("/web/arr/test-connection", (TestConnectionRequest req, TorrentarrConfig cfg) =>
         HandleTestConnection(req, cfg));
 
     // Web Torrents Distribution — count media items per qBit category per Arr instance
-    app.MapGet("/web/torrents/distribution", async (TorrentarrConfig cfg, TorrentarrDbContext db) =>
+    var torrentDistributionHandler = async (TorrentarrConfig cfg, TorrentarrDbContext db) =>
     {
         var distribution = new Dictionary<string, Dictionary<string, int>>();
         foreach (var (name, instanceCfg) in cfg.ArrInstances)
@@ -1137,12 +1012,13 @@ try
             distribution[instanceCfg.Category][name] = count;
         }
         return Results.Ok(new { distribution });
-    });
+    };
+    app.MapGet("/web/torrents/distribution", torrentDistributionHandler);
 
     app.MapWebUIAuthentication();
 
     // Local login: username + password → session cookie
-    app.MapPost("/web/login", async (HttpContext ctx, TorrentarrConfig cfg, IPasswordHasher hasher, ILogger<Program> log) =>
+    app.MapPost("/web/login", async (HttpContext ctx, IPasswordHasher hasher) =>
     {
         var ip = ctx.Connection.RemoteIpAddress?.ToString();
         if (ip != null && !LoginRateLimiter.TryAcquire(ip))
@@ -1152,32 +1028,11 @@ try
         if (body == null || string.IsNullOrWhiteSpace(body.Username) || string.IsNullOrWhiteSpace(body.Password))
             return Results.BadRequest(new { error = "Username and password required" });
 
-        if (!cfg.WebUI.LocalAuthEnabled)
-            return Results.Json(new { error = "Local login not configured" }, statusCode: 400);
-
-        if (string.IsNullOrEmpty(cfg.WebUI.PasswordHash))
-            return Results.Json(new { error = "Password not set", code = "SETUP_REQUIRED" }, statusCode: 403);
-
-        // Always run bcrypt verification to avoid timing leak (username enumeration)
-        var passwordValid = hasher.VerifyPassword(body.Password, cfg.WebUI.PasswordHash);
-        var usernameMatch = string.Equals(body.Username.Trim(), cfg.WebUI.Username?.Trim(), StringComparison.Ordinal);
-        if (!usernameMatch || !passwordValid)
-            return Results.Json(new { error = "Unauthorized" }, statusCode: 401);
-
-        var identity = new ClaimsIdentity(CookieAuthenticationDefaults.AuthenticationScheme);
-        identity.AddClaim(new Claim(ClaimTypes.Name, body.Username.Trim()));
-        var principal = new ClaimsPrincipal(identity);
-        await ctx.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme, principal, new AuthenticationProperties
-        {
-            IsPersistent = true,
-            ExpiresUtc = DateTimeOffset.UtcNow.AddDays(7)
-        });
-        log.LogInformation("User {User} logged in via local auth", body.Username);
-        return Results.Ok(new { success = true });
+        return await WebUIAuthentication.SignInLocalAsync(ctx, body.Username, body.Password, hasher);
     });
 
     // Set password (first-time or reset): hash and write to config. Allowed when PasswordHash is empty or via setup token.
-    app.MapPost("/web/auth/set-password", async (HttpContext ctx, TorrentarrConfig cfg, ConfigurationLoader loader, IPasswordHasher hasher, ILogger<Program> log) =>
+    app.MapPost("/web/auth/set-password", async (HttpContext ctx, TorrentarrConfig cfg, ConfigurationLoader loader, IPasswordHasher hasher) =>
     {
         var ip = ctx.Connection.RemoteIpAddress?.ToString();
         if (ip != null && !SetPasswordRateLimiter.TryAcquire(ip))
@@ -1189,157 +1044,42 @@ try
         if (body.Password.Length < 8)
             return Results.BadRequest(new { error = "Password must be at least 8 characters" });
 
-        if (!await WebUIAuthentication.IsPasswordChangeAuthorizedAsync(ctx, cfg, body.SetupToken))
-        {
-            var firstTime = string.IsNullOrEmpty(cfg.WebUI.PasswordHash);
-            return Results.Json(new
-            {
-                error = firstTime
-                    ? "Setup token required. Use TORRENTARR_SETUP_TOKEN or the WebUI.Token value from config.toml."
-                    : "Set password not allowed"
-            }, statusCode: 403);
-        }
-
-        // Capture current values so we can revert if SaveConfig fails
-        var prevUsername = cfg.WebUI.Username;
-        var prevPasswordHash = cfg.WebUI.PasswordHash;
-        var prevAuthDisabled = cfg.WebUI.AuthDisabled;
-        var prevLocalAuthEnabled = cfg.WebUI.LocalAuthEnabled;
-
-        cfg.WebUI.Username = body.Username.Trim();
-        cfg.WebUI.PasswordHash = hasher.HashPassword(body.Password);
-        // Always enable local auth after setting a password, regardless of previous mode
-        if (cfg.WebUI.AuthDisabled)
-            cfg.WebUI.AuthDisabled = false;
-        cfg.WebUI.LocalAuthEnabled = true;
-        try
-        {
-            loader.SaveConfig(cfg);
-        }
-        catch (Exception ex)
-        {
-            log.LogError(ex, "Failed to save config after set-password");
-            // Revert in-memory config so it stays in sync with persisted file
-            cfg.WebUI.Username = prevUsername;
-            cfg.WebUI.PasswordHash = prevPasswordHash;
-            cfg.WebUI.AuthDisabled = prevAuthDisabled;
-            cfg.WebUI.LocalAuthEnabled = prevLocalAuthEnabled;
-            return Results.Json(new { error = "Failed to save configuration" }, statusCode: 500);
-        }
-        if (prevAuthDisabled) ctx.RequestServices.RefreshWebUIAuthentication();
-        log.LogInformation("Password set for user {User}", cfg.WebUI.Username);
-        return Results.Ok(new { success = true });
+        return await WebUIAuthentication.ChangeLocalPasswordAsync(ctx, cfg, loader, body.Username, body.Password, body.SetupToken, hasher);
     });
 
     // Web Qbit Categories (api mirror — same logic as /web/qbit/categories, token-protected)
-    app.MapGet("/api/qbit/categories", async (ITorrentClientRegistry registry, TorrentarrConfig cfg, TorrentStatisticsSnapshots snapshots, CancellationToken ct) =>
-    {
-        var categories = await TorrentClientApiBuilder.CategoriesAsync(cfg, registry, ct: ct, snapshots: snapshots);
-        return Results.Ok(new { categories, ready = true, observations = snapshots.Describe(cfg, registry) });
-    });
+    app.MapGet("/api/qbit/categories", categoriesHandler);
 
     // ==================== /api/* endpoints (Bearer token protected via middleware) ====================
 
-    app.MapGet("/api/meta", async (HttpContext ctx, UpdateService updater, TorrentarrConfig cfg, int? force) =>
+    app.MapGet("/api/meta", async (HttpContext ctx, UpdateService updater, TorrentarrConfig cfg, IHostApplicationLifetime lifetime, int? force) =>
     {
         var forceRefresh = force.GetValueOrDefault() != 0;
         if (forceRefresh && !MetaForceAllowed(ctx, cfg))
             return Results.Json(new { error = "rate_limited", message = "Too many force refresh requests" }, statusCode: 429);
-        await updater.CheckForUpdateAsync(forceRefresh: forceRefresh);
+        if (forceRefresh) await updater.CheckForUpdateAsync(forceRefresh: true, ctx.RequestAborted);
+        else updater.QueueUpdateCheck(lifetime.ApplicationStopping);
         return Results.Ok(updater.BuildMetaResponse());
     });
 
-    app.MapGet("/api/status", async (TorrentarrConfig cfg, ITorrentClientRegistry registry, CancellationToken ct) =>
-    {
-        var qbitInstances = await TorrentClientApiBuilder.StatusAsync(cfg, registry, ct);
-        return Results.Ok(new
-        {
-            qbitInstances,
-            arrs = cfg.ArrInstances.Select(kvp => new
-            {
-                category = kvp.Value.Category,
-                name = kvp.Key,
-                type = kvp.Value.Type,
-                alive = kvp.Value.URI != "CHANGE_ME"
-            }).ToList(),
-            ready = true
-        });
-    });
+    app.MapGet("/api/status", statusHandler);
 
-    app.MapGet("/api/processes", async (ProcessStateManager stateMgr, TorrentarrConfig cfg, WorkerProcessSupervisor workers, TorrentarrDbContext db) =>
-    {
-        var lastActions = await WorkerHistory.LastActionsAsync(db, cfg.ArrInstances.Keys);
-        var processes = stateMgr.GetAll().Select(s => new
-        {
-            category = s.Category,
-            name = s.Name,
-            kind = s.Kind,
-            pid = s.Pid,
-            alive = s.Alive,
-            rebuilding = s.Rebuilding,
-            searchesTriggered = s.SearchesTriggered,
-            itemsSearched = s.ItemsSearched,
-            downloadingCount = s.DownloadingCount,
-            seedingCount = s.SeedingCount,
-            observedAt = s.ObservedAt,
-            observationError = s.ObservationError,
-            pausedLastPass = s.PausedLastPass,
-            resumedLastPass = s.ResumedLastPass,
-            handledLastPass = s.HandledLastPass,
-            monitoredCategoryCount = s.MonitoredCategoryCount,
-            searchSummary = s.SearchSummary,
-            searchTimestamp = s.SearchTimestamp,
-            queueCount = s.QueueCount,
-            categoryCount = s.CategoryCount,
-            metricType = s.MetricType,
-            freeSpacePaused = s.MetricType == "free-space" ? s.CategoryCount : null,
-            restartable = false,
-            status = s.Status
-        }).ToList<object>();
-        foreach (var status in (await workers.GetProcessStatusAsync()).Values)
-            processes.Add(new { category = cfg.ArrInstances.GetValueOrDefault(status.Name)?.Category ?? status.Name, name = status.Name, kind = status.Kind, pid = status.ProcessId, alive = status.IsAlive, rebuilding = false, searchesTriggered = status.SearchesTriggered, itemsSearched = status.ItemsSearched, downloadingCount = status.DownloadingCount, seedingCount = status.SeedingCount, observedAt = status.ObservedAt, observationError = status.ObservationError, pausedLastPass = status.PausedLastPass, resumedLastPass = status.ResumedLastPass, handledLastPass = status.HandledLastPass, searchSummary = status.SearchSummary, searchTimestamp = status.SearchTimestamp, queueCount = status.QueueCount, categoryCount = status.CategoryCount, metricType = status.MetricType, status = status.Status ?? (status.IsAlive ? "Running" : "Stopped"), restartKey = status.Name, restartable = true, torrent = WorkerHistory.RestoreLast(status.Torrent, status.IsAlive, status.Name, "torrent", lastActions), search = WorkerHistory.RestoreLast(status.Search, status.IsAlive, status.Name, "search", lastActions) });
-        return Results.Ok(new { processes });
-    });
+    app.MapGet("/api/processes", processesHandler);
 
-    app.MapPost("/api/processes/{category}/{kind}/restart", async (string category, string kind, TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
-    {
-        var kindNorm = (kind ?? "").Trim().ToLowerInvariant();
-        if (kindNorm != "search" && kindNorm != "torrent" && kindNorm != "category" && kindNorm != "arr" && kindNorm != "worker")
-            return Results.BadRequest(new { error = "kind must be search, torrent, category, arr, or worker" });
+    app.MapPost("/api/processes/{category}/{kind}/restart", restartProcessHandler);
 
-        var instanceName = cfg.ArrInstances.ContainsKey(category) ? category : cfg.ArrInstances
-            .FirstOrDefault(kv => kv.Value.Category.Equals(category, StringComparison.OrdinalIgnoreCase)).Key;
-        if (instanceName != null)
-            await workerMgr.RestartWorkerAsync(instanceName);
-        return Results.Ok(new { status = "restarted", restarted = instanceName != null ? new[] { instanceName } : Array.Empty<string>() });
-    });
+    app.MapPost("/api/processes/restart_all", restartAllHandler);
 
-    app.MapPost("/api/processes/restart_all", async (TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
-    {
-        await workerMgr.RestartAllWorkersAsync();
-        return Results.Ok(new { status = "restarted", restarted = cfg.ArrInstances.Keys.ToArray() });
-    });
+    app.MapPost("/api/arr/rebuild", restartAllHandler);
 
-    app.MapPost("/api/arr/rebuild", async (TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
-    {
-        await workerMgr.RestartAllWorkersAsync();
-        return Results.Ok(new { status = "restarted", restarted = cfg.ArrInstances.Keys.ToArray() });
-    });
-
-    app.MapPost("/api/loglevel", (LoggerConfigurationRequest req, LoggingLevelSwitch ls, TorrentarrConfig cfg) =>
-    {
-        ls.MinimumLevel = LiveConfigurationRuntime.ParseLevel(req.Level);
-        foreach (var instanceName in cfg.ArrInstances.Keys)
-            File.WriteAllText(Path.Combine(logsPath, $"worker-{instanceName}.loglevel"), ls.MinimumLevel.ToString());
-        return Results.Ok(new { success = true, level = ls.MinimumLevel.ToString() });
-    });
+    app.MapPost("/api/loglevel", logLevelHandler);
 
     app.MapGet("/api/logs", () =>
     {
         var files = new List<string>();
         if (Directory.Exists(logsPath))
         {
-            foreach (var file in Directory.GetFiles(logsPath, "*.log").OrderByDescending(f => f))
+            foreach (var file in LogFileApi.ListFiles(logsPath))
                 files.Add(Path.GetFileName(file));
         }
         return Results.Ok(new { files });
@@ -1350,333 +1090,47 @@ try
         if (request.Query["format"] == "json")
             return await LogFileApi.TailFromRequestAsync(logsPath, name, request, request.HttpContext.RequestAborted);
 
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
             return Results.BadRequest(new { error = "Invalid log file name" });
         var logFile = Path.Combine(logsPath, name);
         if (!File.Exists(logFile))
             return Results.NotFound(new { error = "Log file not found" });
-        var lines = await File.ReadAllLinesAsync(logFile);
-        return Results.Text(string.Join("\n", lines.TakeLast(500)), "text/plain");
-    });
-
-    app.MapGet("/api/logs/{name}/download", async (string name, HttpContext context) =>
-    {
-        if (!IsValidLogFileName(name))
-            return Results.BadRequest(new { error = "Invalid log file name" });
-        var logFile = Path.Combine(logsPath, name);
         try
         {
-            var snapshot = await LogFileApi.CreateDownloadSnapshotAsync(logFile, context.RequestAborted);
-            return Results.File(snapshot, "text/plain", name);
+            var tail = await LogFileApi.ReadLegacyTailAsync(logFile, 500, splitLf: false, request.HttpContext.RequestAborted);
+            return Results.Text(tail.PlainText, "text/plain");
         }
-        catch (FileNotFoundException) { return Results.NotFound(); }
-        catch (DirectoryNotFoundException) { return Results.NotFound(); }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        { return Results.NotFound(new { error = "Log file not found" }); }
     });
 
-    app.MapGet("/api/logs/{name}/search", (string name, HttpRequest request) =>
-    {
-        if (!IsValidLogFileName(name))
-            return Results.BadRequest(new { error = "Invalid log file name" });
-        return LogFileApi.SearchFromRequest(logsPath, name, request);
-    });
+    app.MapGet("/api/logs/{name}/download", logDownloadHandler);
 
-    app.MapGet("/api/logs/{name}/stream", async (string name, HttpContext ctx) =>
-    {
-        if (!IsValidLogFileName(name))
-        {
-            ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
-            await ctx.Response.WriteAsJsonAsync(new { error = "Invalid log file name" });
-            return;
-        }
-        await LogFileApi.StreamAsync(ctx, logsPath, name, ctx.RequestAborted);
-    });
+    app.MapGet("/api/logs/{name}/search", logSearchHandler);
+
+    app.MapGet("/api/logs/{name}/stream", logStreamHandler);
 
     app.MapGet("/api/config/schema", () => Results.Ok(ConfigSchemaBuilder.Build()));
 
-    app.MapGet("/api/arr", async (TorrentarrConfig cfg, CatalogRollupService rollups) =>
-    {
-        var arr = cfg.ArrInstances.Select(kvp => new
-        {
-            category = kvp.Value.Category,
-            name = kvp.Key,
-            type = kvp.Value.Type,
-            alive = kvp.Value.URI != "CHANGE_ME"
-        }).ToList();
+    app.MapGet("/api/arr", arrListHandler);
 
-        var (radarr, sonarr, lidarr, readarr) = await rollups.GetAggregatedTypeCountsAsync(cfg);
-        var counts = new
-        {
-            radarr = new { available = radarr.Available, monitored = radarr.Monitored, missing = radarr.Missing },
-            sonarr = new { available = sonarr.Available, monitored = sonarr.Monitored, missing = sonarr.Missing },
-            lidarr = new { available = lidarr.Available, monitored = lidarr.Monitored, missing = lidarr.Missing },
-            readarr = new { available = readarr.Available, monitored = readarr.Monitored, missing = readarr.Missing }
-        };
-
-        return Results.Ok(new { arr, ready = true, counts });
-    });
-
-    app.MapPost("/api/arr/{section}/restart", async (string section, TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
-    {
-        var instanceName = cfg.ArrInstances
-            .FirstOrDefault(kv => kv.Value.Category.Equals(section, StringComparison.OrdinalIgnoreCase)).Key;
-        if (instanceName != null)
-            await workerMgr.RestartWorkerAsync(instanceName);
-        return Results.Ok(new { success = instanceName != null, message = instanceName != null ? $"Restarted {instanceName}" : $"No worker found for category '{section}'" });
-    });
-
-    app.MapGet("/api/lidarr/{category}/albums", async (string category, TorrentarrConfig cfg, TorrentarrDbContext db, CatalogRollupService rollups, int? page, int? page_size, string? q, bool? monitored, bool? has_file, bool? quality_met, bool? is_request, bool? flat_mode) =>
-    {
-        var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
-        var currentPage = page ?? 0;
-        var currentPageSize = page_size ?? 50;
-        var skip = currentPage * currentPageSize;
-
-        var baseQuery = db.Albums.Where(a => keys.Contains(a.ArrInstance));
-        var query = baseQuery;
-        if (!string.IsNullOrEmpty(q))
-            query = query.Where(a => a.Title.Contains(q));
-        if (monitored.HasValue)
-            query = query.Where(a => a.Monitored == monitored.Value);
-        if (has_file.HasValue)
-            query = query.Where(a => has_file.Value ? a.AlbumFileId != 0 : a.AlbumFileId == 0);
-        if (quality_met.HasValue)
-            query = query.Where(a => a.QualityMet == quality_met.Value);
-        if (is_request.HasValue)
-            query = query.Where(a => a.IsRequest == is_request.Value);
-
-        // flat_mode=true: return tracks instead of album-grouped response
-        if (flat_mode == true)
-        {
-            var (_, _, trackRollupsApiFlat) = await rollups.GetLidarrRollupsAsync(keys);
-            var trackBaseQuery = db.Tracks.Where(t => keys.Contains(t.ArrInstance));
-            var trackTotal = await trackBaseQuery.CountAsync();
-            var trackAvailable = trackRollupsApiFlat.Available;
-            var trackMonitored = trackRollupsApiFlat.Monitored;
-            var tracksFlat = await (
-                from t in trackBaseQuery
-                join a in db.Albums on t.AlbumId equals a.EntryId into aj
-                from album in aj.DefaultIfEmpty()
-                orderby t.TrackNumber
-                select new
-                {
-                    id = t.EntryId,
-                    trackNumber = t.TrackNumber,
-                    title = t.Title,
-                    hasFile = t.HasFile,
-                    duration = t.Duration,
-                    monitored = t.Monitored,
-                    trackFileId = t.TrackFileId,
-                    albumId = t.AlbumId,
-                    albumTitle = album != null ? album.Title : null,
-                    artistTitle = album != null ? album.ArtistTitle : null,
-                    artistId = album != null ? (int?)album.ArtistId : null
-                })
-                .Skip(skip).Take(currentPageSize).ToListAsync();
-            return Results.Ok(new
-            {
-                category,
-                counts = new { available = trackAvailable, monitored = trackMonitored },
-                total = trackTotal,
-                page = currentPage,
-                page_size = currentPageSize,
-                tracks = tracksFlat
-            });
-        }
-
-        var total = await baseQuery.CountAsync();
-        var (albumRollupsApi, _, trackRollupsApi) = await rollups.GetLidarrRollupsAsync(keys);
-
-        var albumPage = await query
-            .OrderBy(a => a.Title)
-            .Skip(skip)
-            .Take(currentPageSize)
-            .Select(a => new
-            {
-                a.EntryId,
-                a.Title,
-                a.ArtistId,
-                a.ArtistTitle,
-                a.ReleaseDate,
-                a.Monitored,
-                a.AlbumFileId,
-                a.Reason,
-                a.QualityProfileId,
-                a.QualityProfileName
-            })
-            .ToListAsync();
-
-        var albumIds = albumPage.Select(a => a.EntryId).ToList();
-
-        var tracksForPage = await db.Tracks
-            .Where(t => keys.Contains(t.ArrInstance) && albumIds.Contains(t.AlbumId))
-            .OrderBy(t => t.TrackNumber)
-            .Select(t => new
-            {
-                albumId = t.AlbumId,
-                id = t.EntryId,
-                trackNumber = t.TrackNumber,
-                title = t.Title,
-                hasFile = t.HasFile,
-                duration = t.Duration,
-                monitored = t.Monitored,
-                trackFileId = t.TrackFileId
-            })
-            .ToListAsync();
-
-        var albums = albumPage.Select(a => new
-        {
-            album = new
-            {
-                id = a.EntryId,
-                title = a.Title,
-                artistId = a.ArtistId,
-                artistName = a.ArtistTitle,
-                releaseDate = a.ReleaseDate,
-                monitored = a.Monitored,
-                hasFile = a.AlbumFileId != 0,
-                reason = a.Reason,
-                qualityProfileId = a.QualityProfileId,
-                qualityProfileName = a.QualityProfileName
-            },
-            totals = new
-            {
-                available = tracksForPage.Count(t => t.albumId == a.EntryId && t.hasFile),
-                monitored = a.Monitored ? 1 : 0,
-                missing = tracksForPage.Count(t => t.albumId == a.EntryId && !t.hasFile)
-            },
-            tracks = tracksForPage.Where(t => t.albumId == a.EntryId).Cast<object>().ToList()
-        }).ToList();
-
-        return Results.Ok(new
-        {
-            category,
-            counts = new
-            {
-                available = albumRollupsApi.Available,
-                monitored = albumRollupsApi.Monitored,
-                missing = albumRollupsApi.Missing,
-                quality_met = albumRollupsApi.QualityMet,
-                requests = albumRollupsApi.Requests
-            },
-            counts_tracks = new
-            {
-                available = trackRollupsApi.Available,
-                monitored = trackRollupsApi.Monitored,
-                missing = trackRollupsApi.Missing
-            },
-            total,
-            page = currentPage,
-            page_size = currentPageSize,
-            albums
-        });
-    });
-
-    app.MapGet("/api/lidarr/{category}/tracks", async (string category, TorrentarrConfig cfg, TorrentarrDbContext db, int? page, int? page_size, string? q) =>
-    {
-        var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
-        var currentPage = page ?? 0;
-        var currentPageSize = page_size ?? 50;
-        var skip = currentPage * currentPageSize;
-
-        var baseQuery = db.Tracks.Where(t => keys.Contains(t.ArrInstance));
-        var query = baseQuery;
-        if (!string.IsNullOrEmpty(q))
-            query = query.Where(t => t.Title != null && t.Title.Contains(q));
-
-        var total = await baseQuery.CountAsync();
-        var availableCount = await baseQuery.CountAsync(t => t.HasFile);
-        var monitoredCount = await baseQuery.CountAsync(t => t.Monitored);
-
-        var tracksPage = await (
-            from t in query
-            join a in db.Albums on t.AlbumId equals a.EntryId into aj
-            from album in aj.DefaultIfEmpty()
-            orderby t.TrackNumber
-            select new
-            {
-                id = t.EntryId,
-                trackNumber = t.TrackNumber,
-                title = t.Title,
-                hasFile = t.HasFile,
-                duration = t.Duration,
-                monitored = t.Monitored,
-                trackFileId = t.TrackFileId,
-                albumId = t.AlbumId,
-                albumTitle = album != null ? album.Title : null,
-                artistTitle = album != null ? album.ArtistTitle : null,
-                artistId = album != null ? (int?)album.ArtistId : null
-            })
-            .Skip(skip)
-            .Take(currentPageSize)
-            .ToListAsync();
-
-        return Results.Ok(new
-        {
-            category,
-            counts = new { available = availableCount, monitored = monitoredCount, missing = total - availableCount },
-            total,
-            page = currentPage,
-            page_size = currentPageSize,
-            tracks = tracksPage
-        });
-    });
+    app.MapPost("/api/arr/{section}/restart", arrRestartHandler);
 
     app.MapGet("/api/config", (TorrentarrConfig cfg) =>
     {
+        using var snapshot = cfg.BeginOperation();
         var token = Newtonsoft.Json.Linq.JObject.FromObject(cfg);
-        return Results.Content(WebUIAuthHelpers.RedactConfigResponse(token).ToString(Newtonsoft.Json.Formatting.None), "application/json");
+        return Results.Content(WebUIAuthHelpers.RedactConfigResponse(ConfigReferencePresentation.Canonicalize(cfg, token, flat: false)).ToString(Newtonsoft.Json.Formatting.None), "application/json");
     });
 
-    app.MapPost("/api/update", async (UpdateService updater, IHostApplicationLifetime lifetime) =>
-    {
-        if (updater.ApplyState.InProgress)
-            return Results.Ok(new { success = false, message = "Update already in progress" });
-        await updater.CheckForUpdateAsync();
-        await updater.ApplyUpdateAsync(lifetime);
-        if (!updater.ApplyState.InProgress && updater.ApplyState.LastResult == "error")
-            return Results.Ok(new { success = false, message = updater.ApplyState.LastError });
-        return Results.Ok(new { success = true, message = "Update started — application will restart when complete" });
-    });
+    app.MapPost("/api/update", updateHandler);
 
-    app.MapGet("/api/download-update", async (UpdateService updater) =>
-    {
-        await updater.CheckForUpdateAsync();
-        var meta = updater.BuildMetaResponse();
-        var t = meta.GetType();
-        return Results.Ok(new
-        {
-            download_url = (string?)t.GetProperty("binary_download_url")?.GetValue(meta),
-            download_name = (string?)t.GetProperty("binary_download_name")?.GetValue(meta),
-            download_size = (long?)t.GetProperty("binary_download_size")?.GetValue(meta),
-            worker_download_url = (string?)t.GetProperty("worker_download_url")?.GetValue(meta),
-            worker_download_name = (string?)t.GetProperty("worker_download_name")?.GetValue(meta),
-            error = (string?)t.GetProperty("binary_download_error")?.GetValue(meta)
-        });
-    });
+    app.MapGet("/api/download-update", updateDownloadHandler);
 
     app.MapPost("/api/arr/test-connection", (TestConnectionRequest req, TorrentarrConfig cfg) =>
         HandleTestConnection(req, cfg));
 
-    app.MapGet("/api/torrents/distribution", async (TorrentarrConfig cfg, TorrentarrDbContext db) =>
-    {
-        var distribution = new Dictionary<string, Dictionary<string, int>>();
-        foreach (var (name, instanceCfg) in cfg.ArrInstances)
-        {
-            if (string.IsNullOrEmpty(instanceCfg.Category)) continue;
-            if (!distribution.ContainsKey(instanceCfg.Category))
-                distribution[instanceCfg.Category] = new Dictionary<string, int>();
-            var count = instanceCfg.Type.ToLowerInvariant() switch
-            {
-                "radarr" => await db.Movies.CountAsync(m => m.ArrInstance == name),
-                "sonarr" => await db.Episodes.CountAsync(e => e.ArrInstance == name),
-                "lidarr" => await db.Tracks.CountAsync(t => t.ArrInstance == name),
-                "readarr" => await db.Books.CountAsync(b => b.ArrInstance == name),
-                _ => 0
-            };
-            distribution[instanceCfg.Category][name] = count;
-        }
-        return Results.Ok(new { distribution });
-    });
+    app.MapGet("/api/torrents/distribution", torrentDistributionHandler);
 
     // SPA fallback
     app.MapFallbackToFile("index.html");
@@ -1684,6 +1138,9 @@ try
     Log.Information("Torrentarr WebUI starting on http://localhost:{Port}", config.WebUI.Port);
     Log.Information("Access the WebUI at: http://localhost:{Port}", config.WebUI.Port);
 
+    if (pendingUpdate != null)
+        app.Lifetime.ApplicationStarted.Register(() => _ = app.Services.GetRequiredService<UpdateService>()
+            .ConfirmAfterStartupAsync(pendingUpdate, app.Services.GetRequiredService<WorkerProcessSupervisor>(), app.Lifetime.ApplicationStopping));
     await app.RunAsync();
 }
 catch (Exception ex)
@@ -1701,57 +1158,6 @@ return 0;
 // ── Log file helpers ──────────────────────────────────────────────────────
 
 /// <summary>
-/// Validates that a log file name is a plain filename ending in .log with no path components.
-/// Prevents directory traversal attacks.
-/// </summary>
-static bool IsValidLogFileName(string name) =>
-    !string.IsNullOrWhiteSpace(name)
-    && !name.Contains('/')
-    && !name.Contains('\\')
-    && !name.Contains("..")
-    && name.EndsWith(".log", StringComparison.OrdinalIgnoreCase);
-
-/// <summary>
-/// Reads the last <paramref name="maxLines"/> lines from a log file efficiently,
-/// using FileShare.ReadWrite so Serilog's active write lock is never contested.
-/// Uses a seek heuristic to avoid loading the entire file for large files.
-/// </summary>
-static async Task<string> TailLogFileAsync(string path, int maxLines)
-{
-    await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-    if (fs.Length == 0) return string.Empty;
-
-    // Heuristic: assume ~200 bytes per log line on average.
-    // Seek to an estimated position from the end and read forward from there.
-    const long bytesPerLineEstimate = 200;
-    var seekPos = Math.Max(0, fs.Length - maxLines * bytesPerLineEstimate);
-    fs.Seek(seekPos, SeekOrigin.Begin);
-
-    using var reader = new StreamReader(fs, System.Text.Encoding.UTF8,
-        detectEncodingFromByteOrderMarks: false, bufferSize: 65536, leaveOpen: true);
-
-    // If we landed in the middle of a line, discard the partial first line.
-    if (seekPos > 0) _ = await reader.ReadLineAsync();
-
-    var lines = new List<string>(maxLines + 1);
-    string? line;
-    while ((line = await reader.ReadLineAsync()) != null)
-        lines.Add(line);
-
-    if (lines.Count >= maxLines)
-        return string.Join("\n", lines.TakeLast(maxLines));
-
-    // Heuristic undershot — not enough lines captured; fall back to full read.
-    fs.Seek(0, SeekOrigin.Begin);
-    reader.DiscardBufferedData();
-    lines.Clear();
-    while ((line = await reader.ReadLineAsync()) != null)
-        lines.Add(line);
-
-    return string.Join("\n", lines.TakeLast(maxLines));
-}
-
-/// <summary>
 /// Shared handler for both /web/arr/test-connection and /api/arr/test-connection.
 /// Supports instanceKey for redacted API key lookups and includes retry logic for quality profiles.
 /// Always returns 200 so the frontend doesn't treat Arr errors as WebUI auth failures.
@@ -1762,21 +1168,11 @@ static async Task<IResult> HandleTestConnection(TestConnectionRequest req, Torre
     {
         var uri = req.Uri;
         var apiKey = req.ApiKey;
-        var skipTls = req.SkipTlsVerify ?? false;
-
-        // When instanceKey is provided, load URI and APIKey from config (e.g. when API key is redacted in UI)
-        if (!string.IsNullOrEmpty(req.InstanceKey))
-        {
-            if (string.IsNullOrEmpty(req.ArrType))
-                return Results.BadRequest(new { success = false, message = "Missing required field: arrType" });
-
-            if (!cfg.ArrInstances.TryGetValue(req.InstanceKey, out var arrCfg))
-                return Results.Ok(new { success = false, message = "Instance not found or missing URI/APIKey in config" });
-
-            uri = req.Uri ?? arrCfg.URI;
-            apiKey = arrCfg.APIKey;
-            skipTls = req.SkipTlsVerify ?? arrCfg.SkipTLSVerify;
-        }
+        var skipTlsVerify = req.SkipTlsVerify;
+        if (ArrConnectionTestCredentials.Resolve(cfg, req.InstanceKey, req.ArrType,
+                ref uri, ref apiKey, ref skipTlsVerify) is { } credentialError)
+            return Results.Ok(new { success = false, message = credentialError });
+        var skipTls = skipTlsVerify ?? false;
 
         if (string.IsNullOrEmpty(req.ArrType) || string.IsNullOrEmpty(uri) || string.IsNullOrEmpty(apiKey))
             return Results.Ok(new { success = false, message = "Missing required fields: arrType, uri, or apiKey" });
@@ -1791,6 +1187,7 @@ static async Task<IResult> HandleTestConnection(TestConnectionRequest req, Torre
         var profiles = new List<QualityProfile>();
         var arrType = req.ArrType.ToLowerInvariant();
 
+        IDisposable client;
         Func<Task<SystemInfo>> getSystemInfo;
         Func<Task<List<QualityProfile>>> getProfiles;
 
@@ -1798,21 +1195,25 @@ static async Task<IResult> HandleTestConnection(TestConnectionRequest req, Torre
         {
             case "radarr":
                 var radarr = new Torrentarr.Infrastructure.ApiClients.Arr.RadarrClient(uri, apiKey, skipTls);
+                client = radarr;
                 getSystemInfo = () => radarr.GetSystemInfoAsync();
                 getProfiles = () => radarr.GetQualityProfilesAsync();
                 break;
             case "sonarr":
                 var sonarr = new Torrentarr.Infrastructure.ApiClients.Arr.SonarrClient(uri, apiKey, skipTls);
+                client = sonarr;
                 getSystemInfo = () => sonarr.GetSystemInfoAsync();
                 getProfiles = () => sonarr.GetQualityProfilesAsync();
                 break;
             case "lidarr":
                 var lidarr = new Torrentarr.Infrastructure.ApiClients.Arr.LidarrClient(uri, apiKey, skipTls);
+                client = lidarr;
                 getSystemInfo = () => lidarr.GetSystemInfoAsync();
                 getProfiles = () => lidarr.GetQualityProfilesAsync();
                 break;
             case "readarr":
                 var readarr = new Torrentarr.Infrastructure.ApiClients.Arr.ReadarrClient(uri, apiKey, skipTls);
+                client = readarr;
                 getSystemInfo = () => readarr.GetSystemInfoAsync();
                 getProfiles = () => readarr.GetQualityProfilesAsync();
                 break;
@@ -1820,6 +1221,7 @@ static async Task<IResult> HandleTestConnection(TestConnectionRequest req, Torre
                 return Results.BadRequest(new { error = $"Invalid arrType: {req.ArrType}" });
         }
 
+        using var ownedClient = client;
         systemInfo = await getSystemInfo();
         if (string.IsNullOrWhiteSpace(systemInfo?.Version))
             return Results.Ok(new { success = false, message = "Connection test failed" });
@@ -1887,19 +1289,21 @@ static (TorrentarrConfig? updatedConfig, IResult? error) ApplyDottedConfigChange
     var version = ConfigurationLoader.ValidateConfigVersion(cfg);
     if (!version.IsValid)
         return (null, Results.Conflict(new { error = version.Message }));
+    if (ConfigValidationHelper.ArrSectionChangesError(changesObj.Properties().Select(prop => prop.Name)) is { } nameError)
+        return (null, Results.BadRequest(new { error = nameError }));
 
     var serializer = Newtonsoft.Json.JsonSerializer.Create(CreateConfigMergeSerializerSettings());
 
     var currentObj = new Newtonsoft.Json.Linq.JObject();
     currentObj["Settings"] = Newtonsoft.Json.Linq.JObject.FromObject(cfg.Settings, serializer);
     currentObj["WebUI"] = Newtonsoft.Json.Linq.JObject.FromObject(cfg.WebUI, serializer);
-    foreach (var (key, qbit) in cfg.QBitInstances)
-        currentObj[key] = Newtonsoft.Json.Linq.JObject.FromObject(qbit, serializer);
     currentObj["Trackers"] = Newtonsoft.Json.Linq.JArray.FromObject(cfg.Trackers, serializer);
     currentObj["TorrentClient"] = Newtonsoft.Json.Linq.JObject.FromObject(cfg.TorrentClients, serializer);
     foreach (var (key, arr) in cfg.ArrInstances)
         currentObj[key] = Newtonsoft.Json.Linq.JObject.FromObject(arr, serializer);
 
+    // Mark all inherited credentials as redacted before merging explicit input.
+    WebUIAuthHelpers.RedactConfigResponse(currentObj);
     foreach (var change in changesObj.Properties())
     {
         if (string.Equals(change.Name, "Settings.ConfigVersion", StringComparison.OrdinalIgnoreCase)
@@ -1907,11 +1311,6 @@ static (TorrentarrConfig? updatedConfig, IResult? error) ApplyDottedConfigChange
                 && change.Value is Newtonsoft.Json.Linq.JObject settingsChange
                 && settingsChange.Property("ConfigVersion", StringComparison.OrdinalIgnoreCase) != null)
             return (null, Results.Json(new { error = "Cannot modify protected configuration key: Settings.ConfigVersion" }, statusCode: 403));
-
-        if (IsSensitiveDottedKey(change.Name) &&
-            change.Value.Type == Newtonsoft.Json.Linq.JTokenType.String &&
-            change.Value.ToString() == REDACTED_PLACEHOLDER)
-            continue;
 
         var passwordHashError = WebUIAuthHelpers.RejectPasswordHashConfigChange(
             change.Name,
@@ -1921,6 +1320,8 @@ static (TorrentarrConfig? updatedConfig, IResult? error) ApplyDottedConfigChange
 
         var parts = change.Name.Split('.');
         var rawSectionKey = parts[0];
+        if (rawSectionKey.Equals("qBit", StringComparison.OrdinalIgnoreCase) || rawSectionKey.StartsWith("qBit-", StringComparison.OrdinalIgnoreCase))
+            return (null, Results.BadRequest(new { error = "Use TorrentClient.<id> configuration paths; root qBit sections can only be migrated from TOML." }));
         var sectionKey = currentObj.Properties()
             .FirstOrDefault(p => p.Name.Equals(rawSectionKey, StringComparison.OrdinalIgnoreCase))?.Name
             ?? rawSectionKey;
@@ -1955,8 +1356,6 @@ static (TorrentarrConfig? updatedConfig, IResult? error) ApplyDottedConfigChange
     var updatedConfig = new TorrentarrConfig { Trackers = TrackerRules.ReadJson(currentObj["Trackers"]) };
     if (currentObj["Settings"] is Newtonsoft.Json.Linq.JObject settingsObj)
         updatedConfig.Settings = settingsObj.ToObject<SettingsConfig>(serializer) ?? new SettingsConfig();
-    if (updatedConfig.Settings.IssueAlertsSecretUrl == REDACTED_PLACEHOLDER)
-        updatedConfig.Settings.IssueAlertsSecretUrl = cfg.Settings.IssueAlertsSecretUrl;
     updatedConfig.Settings.ConfigVersion = cfg.Settings.ConfigVersion;
     if (currentObj["WebUI"] is Newtonsoft.Json.Linq.JObject webuiObj)
         updatedConfig.WebUI = webuiObj.ToObject<WebUIConfig>(serializer) ?? new WebUIConfig();
@@ -1968,9 +1367,7 @@ static (TorrentarrConfig? updatedConfig, IResult? error) ApplyDottedConfigChange
     {
         if (prop.Name.Equals("TorrentClient", StringComparison.OrdinalIgnoreCase)) continue;
         if (prop.Value is not Newtonsoft.Json.Linq.JObject sectionObj) continue;
-        var lower = prop.Name.ToLowerInvariant();
         var arrType = ArrSectionHelper.ArrTypeFromSectionName(prop.Name);
-        bool isQbit = lower == "qbit" || lower.StartsWith("qbit-");
         if (arrType != null)
         {
             var arrConfig = sectionObj.ToObject<ArrInstanceConfig>(serializer) ?? new ArrInstanceConfig();
@@ -1978,12 +1375,10 @@ static (TorrentarrConfig? updatedConfig, IResult? error) ApplyDottedConfigChange
                 arrConfig.Type = arrType;
             updatedConfig.ArrInstances[prop.Name] = arrConfig;
         }
-        else if (isQbit)
-        {
-            updatedConfig.QBitInstances[prop.Name] = sectionObj.ToObject<QBitConfig>(serializer) ?? new QBitConfig();
-        }
     }
 
+    if (ConfigValidationHelper.NormalizeArrIdentities(updatedConfig) is { } identityError)
+        return (null, Results.BadRequest(new { error = identityError }));
     return (updatedConfig, null);
 }
 
@@ -2006,7 +1401,7 @@ static async Task<IResult> SaveAndRespondConfigUpdate(
     void Publish()
     {
         applied = reloader?.Apply(updatedConfig) ?? false;
-        if (reloader == null) cfg.Apply(updatedConfig, cfg.Revision + 1);
+        if (reloader == null) cfg.Apply(MaintenanceSimplificationMigration.Normalize(updatedConfig), cfg.Revision + 1);
     }
     if (db != null)
         await InstanceRenamePersistence.SaveAsync(cfg, updatedConfig, null, loader, db, suspend: () => Task.CompletedTask, publish: Publish);
@@ -2026,16 +1421,6 @@ static async Task<IResult> SaveAndRespondConfigUpdate(
         affectedInstances = affectedInstancesList,
         warning
     });
-}
-
-/// <summary>
-/// Returns true if a dotted config key refers to a sensitive value (e.g. "Radarr-1080.APIKey").
-/// </summary>
-static bool IsSensitiveDottedKey(string dottedKey)
-{
-    if (string.IsNullOrEmpty(dottedKey) || !dottedKey.Contains('.')) return false;
-    var lastPart = dottedKey[(dottedKey.LastIndexOf('.') + 1)..];
-    return System.Text.RegularExpressions.Regex.IsMatch(lastPart, WebUIAuthHelpers.SensitiveKeyPattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 }
 
 /// <summary>
@@ -2081,8 +1466,7 @@ static (string reloadType, List<string> affectedInstances) DetermineReloadType(
     var serialize = (object? o) => Newtonsoft.Json.JsonConvert.SerializeObject(o);
 
     // QBit instance changes → full reload (requires process restart)
-    bool hasQBitChanges = serialize(oldCfg.QBitInstances) != serialize(newCfg.QBitInstances)
-        || serialize(oldCfg.TorrentClients) != serialize(newCfg.TorrentClients);
+    bool hasQBitChanges = serialize(oldCfg.TorrentClients) != serialize(newCfg.TorrentClients);
 
     // Settings changes → webui reload; the isolated workers need a restart to load them.
     bool hasSettingsChanges = serialize(oldCfg.Settings) != serialize(newCfg.Settings);
@@ -2133,7 +1517,9 @@ class ProcessOrchestratorService : BackgroundService
     private bool _qbitConfigured;
     private readonly IConfigReloader? _reloader;
     private readonly SemaphoreSlim _configurationChanged = new(0, 1);
-    private readonly Dictionary<string, (int Failed, int Recheck)> _specialCategoryCounts = new(StringComparer.OrdinalIgnoreCase);
+    private long _automationRevision;
+    private readonly Dictionary<string, (int? Failed, int? Recheck, bool FailedComplete, bool RecheckComplete)> _specialCategoryCounts = new(StringComparer.OrdinalIgnoreCase);
+    private (string Failed, string Recheck, bool FailedConflict, bool RecheckConflict) _specialCategoryTargets = ("", "", false, false);
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
 
     public ProcessOrchestratorService(
@@ -2152,10 +1538,16 @@ class ProcessOrchestratorService : BackgroundService
         _scopeFactory = scopeFactory;
         _stateManager = stateManager;
         _safeDeletion = safeDeletion;
+        _automationRevision = config.GetLatestComponentRevision(string.Empty);
         RefreshConfiguration();
     }
 
-    private void OnConfigurationChanged(object? sender, ConfigReloadedEventArgs args) { if (args.Success) NotifyConfigurationChanged(); }
+    private void OnConfigurationChanged(object? sender, ConfigReloadedEventArgs args)
+    {
+        if (!args.Success) return;
+        var revision = _config.GetLatestComponentRevision(string.Empty);
+        if (Interlocked.Exchange(ref _automationRevision, revision) != revision) NotifyConfigurationChanged();
+    }
 
     public void NotifyConfigurationChanged()
     {
@@ -2169,6 +1561,55 @@ class ProcessOrchestratorService : BackgroundService
         _qbitConfigured = _config.GetAllTorrentClients().Values.Any(q =>
             !q.Disabled && q.Host != "CHANGE_ME" &&
             (q.AuthMode == "api-key" || (q.UserName != "CHANGE_ME" && q.Password != "CHANGE_ME")));
+        RefreshSpecialCategoryTargets();
+    }
+
+    private HashSet<string> ConfiguredSpecialClients() => _config.GetAllTorrentClients()
+        .Where(pair => !pair.Value.Disabled && pair.Value.Host != "CHANGE_ME")
+        .Select(pair => pair.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    private void RefreshSpecialCategoryTargets()
+    {
+        var configured = ConfiguredSpecialClients();
+        var retired = _specialCategoryCounts.Keys.Where(id => !configured.Contains(id)).ToArray();
+        foreach (var id in retired) _specialCategoryCounts.Remove(id);
+        var failedCategory = CategoryPathHelper.SpecialCategoryTarget(_config.Settings.FailedCategory);
+        var recheckCategory = CategoryPathHelper.SpecialCategoryTarget(_config.Settings.RecheckCategory);
+        var failedConflict = ConfigValidationHelper.IsConflictingSpecialCategory(_config, failedCategory);
+        var recheckConflict = ConfigValidationHelper.IsConflictingSpecialCategory(_config, recheckCategory);
+        var failedTargetChanged = _specialCategoryTargets.Failed != failedCategory || _specialCategoryTargets.FailedConflict != failedConflict;
+        var recheckTargetChanged = _specialCategoryTargets.Recheck != recheckCategory || _specialCategoryTargets.RecheckConflict != recheckConflict;
+        // A scope change is not a new successful inspection.
+        if (retired.Length > 0 || configured.Any(id => !_specialCategoryCounts.ContainsKey(id)))
+        {
+            if (!failedTargetChanged) PublishSpecialCategory("Failed", failedCategory, failedConflict, configured, failed: true);
+            if (!recheckTargetChanged) PublishSpecialCategory("Recheck", recheckCategory, recheckConflict, configured, failed: false);
+        }
+        if (!failedTargetChanged && !recheckTargetChanged) return;
+        foreach (var id in _specialCategoryCounts.Keys.ToArray())
+        {
+            var old = _specialCategoryCounts[id];
+            _specialCategoryCounts[id] = (failedTargetChanged ? null : old.Failed,
+                recheckTargetChanged ? null : old.Recheck,
+                !failedTargetChanged && old.FailedComplete, !recheckTargetChanged && old.RecheckComplete);
+        }
+        _specialCategoryTargets = (failedCategory, recheckCategory, failedConflict, recheckConflict);
+
+        // Config changes take effect even if no torrent client is currently connected.
+        void Invalidate(string name, string target, bool conflict)
+        {
+            _stateManager.Update(name, state =>
+            {
+                state.Category = target;
+                state.CategoryCount = target.Length == 0 ? 0 : null;
+                state.MonitoredCategoryCount = target.Length == 0 ? 0 : 1;
+                state.HandledLastPass = null;
+                state.ObservedAt = null;
+                state.ObservationError = conflict ? SpecialCategoryConflictMessage : target.Length == 0 ? null : "Waiting for a fresh observation of the configured category.";
+            });
+        }
+        if (failedTargetChanged) Invalidate("Failed", failedCategory, failedConflict);
+        if (recheckTargetChanged) Invalidate("Recheck", recheckCategory, recheckConflict);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -2208,18 +1649,22 @@ class ProcessOrchestratorService : BackgroundService
                 _stateManager.Initialize("Recheck", new ArrProcessState
                 {
                     Name = "Recheck",
-                    Category = "Recheck",
+                    Category = _specialCategoryTargets.Recheck,
                     Kind = "category",
                     Alive = false,
-                    CategoryCount = null
+                    CategoryCount = _specialCategoryTargets.Recheck.Length == 0 ? 0 : null,
+                    ObservationError = _specialCategoryTargets.RecheckConflict ? SpecialCategoryConflictMessage : null,
+                    MonitoredCategoryCount = _specialCategoryTargets.Recheck.Length == 0 ? 0 : 1
                 });
                 _stateManager.Initialize("Failed", new ArrProcessState
                 {
                     Name = "Failed",
-                    Category = "Failed",
+                    Category = _specialCategoryTargets.Failed,
                     Kind = "category",
                     Alive = false,
-                    CategoryCount = null
+                    CategoryCount = _specialCategoryTargets.Failed.Length == 0 ? 0 : null,
+                    ObservationError = _specialCategoryTargets.FailedConflict ? SpecialCategoryConflictMessage : null,
+                    MonitoredCategoryCount = _specialCategoryTargets.Failed.Length == 0 ? 0 : 1
                 });
             }
 
@@ -2232,35 +1677,40 @@ class ProcessOrchestratorService : BackgroundService
                 var connectionRevision = (_qbitManager as QBittorrentConnectionManager)?.ConnectionRevision;
                 var intervals = new Dictionary<string, int>();
                 var due = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                var freeSpaceEnabled = false;
+                var allocateStorage = false;
                 try
                 {
-                    using var configuration = _config.BeginOperation();
+                    using var configuration = _config.BeginAutomationOperation();
+                    passRevision = _config.Revision;
+                    using var cycle = _config.BeginCycle(stoppingToken);
                     RefreshConfiguration();
                     intervals = TorrentScanSchedule.Intervals(_config);
-                    freeSpaceEnabled = TorrentPolicyHelper.EnableFreeSpace(_config);
+                    var freeSpaceEnabled = TorrentPolicyHelper.EnableFreeSpace(_config);
                     if (!freeSpaceEnabled) _stateManager.Update("FreeSpaceManager", state => state.Alive = false);
                     if (_qbitConfigured)
                     {
-                        await _qbitManager.EnsureAllConnectedAsync(_config.GetAllTorrentClients(), stoppingToken);
+                        await _qbitManager.EnsureAllConnectedAsync(_config.GetAllTorrentClients(), cycle.Token);
                         var latest = (_qbitManager as QBittorrentConnectionManager)?.ConnectionRevision;
                         if (refresh || latest != connectionRevision)
                         { scans.Reset(); storageScans.Reset(); refresh = true; }
                         connectionRevision = latest;
-                        due = scans.TakeDue(intervals, passRevision);
+                        due = scans.TakeDue(intervals, _config.GetComponentRevision(string.Empty));
+                        var managedCategories = TorrentPolicyHelper.GetAllMonitoredPolicyCategories(_config);
+                        if (due.Count > 0) await ProcessSpecialCategoriesAsync(cycle.Token, due);
                         if (_qbitManager.IsConnected())
                         {
-                            if (due.Count > 0) await ProcessSpecialCategoriesAsync(stoppingToken, due);
-                            var managedCategories = TorrentPolicyHelper.GetAllMonitoredPolicyCategories(_config);
                             var sort = due.Count > 0 && TorrentPolicyHelper.EnableTrackerSort(_config);
                             if (managedCategories.Count > 0 && sort)
-                                await ProcessTorrentPolicyAsync(managedCategories, due, stoppingToken);
-                            if (managedCategories.Count > 0 && freeSpaceEnabled && (refresh || storageScans.Delay <= TimeSpan.Zero))
-                                await ProcessFreeSpaceManagerAsync(managedCategories, stoppingToken, storageScans);
+                                await ProcessTorrentPolicyAsync(managedCategories, due, cycle.Token);
                         }
+                        allocateStorage = managedCategories.Count > 0 && freeSpaceEnabled;
+                        if (allocateStorage ? refresh || storageScans.Delay <= TimeSpan.Zero : refresh || due.Count > 0)
+                            await ProcessFreeSpaceManagerAsync(managedCategories, cycle.Token, storageScans);
                     }
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
+                catch (OperationCanceledException) when (passRevision != _config.LatestRevision)
+                { refresh = true; continue; }
                 catch (Exception ex)
                 {
                     _logger.LogError(ex, "Error in orchestrator loop");
@@ -2269,7 +1719,7 @@ class ProcessOrchestratorService : BackgroundService
                 refresh = false;
                 _reloader?.Acknowledge("torrent-policy", passRevision);
                 var delay = scans.Delay;
-                if (freeSpaceEnabled && storageScans.Delay < delay) delay = storageScans.Delay;
+                if (allocateStorage && storageScans.Delay < delay) delay = storageScans.Delay;
                 if (delay <= TimeSpan.Zero) delay = TimeSpan.FromSeconds(5);
                 var sleepUntil = Clock.GetUtcNow() + delay;
                 while (sleepUntil > Clock.GetUtcNow())
@@ -2294,92 +1744,185 @@ class ProcessOrchestratorService : BackgroundService
         }
     }
 
+    private const string SpecialCategoryConflictMessage = "Configured category has conflicting processing roles; automatic actions are held.";
+
     private async Task ProcessSpecialCategoriesAsync(CancellationToken cancellationToken, IReadOnlySet<string> clientIds)
     {
         using var processing = ConfigMutationGuard.EnterProcessing();
-        var configured = _config.GetAllTorrentClients();
+        var configured = ConfiguredSpecialClients();
+        RefreshSpecialCategoryTargets();
+        var (failedCategory, recheckCategory, failedConflict, recheckConflict) = _specialCategoryTargets;
         var failedHandled = 0;
         var recheckHandled = 0;
-        var complete = true;
-        foreach (var id in _specialCategoryCounts.Keys.Where(id => !configured.TryGetValue(id, out var cfg) || cfg.Disabled).ToArray())
-            _specialCategoryCounts.Remove(id);
-        foreach (var (instanceName, client) in _qbitManager.GetAllClients().Where(pair => clientIds.Contains(pair.Key)))
+        var due = clientIds.Where(configured.Contains).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        // A missing connection is not a successful observation; unscheduled clients keep their own last result.
+        foreach (var id in due)
         {
+            var previous = _specialCategoryCounts.GetValueOrDefault(id);
+            _specialCategoryCounts[id] = (previous.Failed, previous.Recheck, false, false);
+        }
+        bool ConfigurationCurrent() => _config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending();
+        foreach (var (instanceName, client) in _qbitManager.GetAllClients().Where(pair => due.Contains(pair.Key)))
+        {
+            bool SourceCurrent() => ReferenceEquals(_qbitManager.GetClient(instanceName), client);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!ConfigurationCurrent()) return;
+            if (!SourceCurrent()) continue;
             try
             {
                 using var recoveryScope = _scopeFactory.CreateScope();
                 var recoveryDb = recoveryScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
-                var allTorrents = await client.GetTorrentsAsync(cancellationToken: cancellationToken);
-                MaintenanceRecovery.ObserveExplicitExits(recoveryDb, instanceName, allTorrents, _config.Settings.RecheckCategory);
-                var failedTorrents = allTorrents.Where(t => !t.IsAutomationExcluded() && t.Category.Equals(_config.Settings.FailedCategory, StringComparison.OrdinalIgnoreCase)).ToList();
-                var recheckTorrents = allTorrents.Where(t => !t.IsAutomationExcluded() && t.Category.Equals(_config.Settings.RecheckCategory, StringComparison.OrdinalIgnoreCase)).ToList();
-                _specialCategoryCounts[instanceName] = (failedTorrents.Count, recheckTorrents.Count);
+                var inventoryStartedAt = DateTimeOffset.MinValue;
+                var allTorrents = await ReadObservedInventoryAsync(recoveryScope.ServiceProvider, instanceName, client, null,
+                    () =>
+                    {
+                        inventoryStartedAt = DateTimeOffset.UtcNow;
+                        return client.GetTorrentsAsync(cancellationToken: cancellationToken);
+                    }, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!ConfigurationCurrent()) return;
+                if (!SourceCurrent()) continue;
+                var failedTorrents = allTorrents.Where(t => !failedConflict && !t.IsAutomationExcluded() && CategoryPathHelper.MatchesSpecialCategory(t.Category, failedCategory)).ToList();
+                var recheckTorrents = allTorrents.Where(t => !recheckConflict && !t.IsAutomationExcluded() && CategoryPathHelper.MatchesSpecialCategory(t.Category, recheckCategory)).ToList();
+                _specialCategoryCounts[instanceName] = (failedConflict ? null : failedTorrents.Count, recheckConflict ? null : recheckTorrents.Count, false, false);
+                var failedComplete = true;
+                var recheckComplete = true;
+                if (!recheckConflict)
+                {
+                    try { recheckComplete = MaintenanceRecovery.ObserveExplicitExits(recoveryDb, instanceName, allTorrents, recheckCategory, inventoryStartedAt, client); }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        recheckComplete = false;
+                        _logger.Log(ex is ConfigurationBusyException ? LogLevel.Debug : LogLevel.Error, ex,
+                            "[{Instance}] Recheck receipt observation failed", instanceName);
+                    }
+                }
                 foreach (var torrent in failedTorrents)
                 {
-                    // §2.13: Settings-level IgnoreTorrentsYoungerThan applies to failed/recheck
-                    if (torrent.AddedOn > 0)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!ConfigurationCurrent()) return;
+                    if (!SourceCurrent()) { failedComplete = false; break; }
+                    try
                     {
-                        var addedAt = DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn).UtcDateTime;
-                        if ((DateTime.UtcNow - addedAt).TotalSeconds < _config.Settings.IgnoreTorrentsYoungerThan)
+                        // §2.13: Settings-level IgnoreTorrentsYoungerThan applies to failed/recheck
+                        if (torrent.AddedOn > 0)
                         {
-                            _logger.LogTrace("[{Instance}] Skipping failed torrent too young: {Name} (age {Age:F0}s < {Threshold}s)",
-                                instanceName, torrent.Name,
-                                (DateTime.UtcNow - addedAt).TotalSeconds,
-                                _config.Settings.IgnoreTorrentsYoungerThan);
-                            continue;
+                            var addedAt = DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn).UtcDateTime;
+                            if ((DateTime.UtcNow - addedAt).TotalSeconds < _config.Settings.IgnoreTorrentsYoungerThan)
+                            {
+                                _logger.LogTrace("[{Instance}] Skipping failed torrent too young: {Name} (age {Age:F0}s < {Threshold}s)",
+                                    instanceName, torrent.Name,
+                                    (DateTime.UtcNow - addedAt).TotalSeconds,
+                                    _config.Settings.IgnoreTorrentsYoungerThan);
+                                continue;
+                            }
                         }
+                        _logger.LogWarning("[{Instance}] Deleting failed torrent: {Name}", instanceName, torrent.Name);
+                        torrent.ClientInstanceId = instanceName;
+                        var deletion = await _safeDeletion.RemoveObservedTorrentAsync(torrent, TorrentRemovalIntent.SeedingLimit, cancellationToken);
+                        if (deletion.Success) failedHandled++;
+                        if (deletion.NativeDeletionFailed || deletion.ExecutionFailed || deletion.VerificationIncomplete || deletion.RemovalDecision?.InspectionError != null
+                            || deletion.RemovalDecision?.Blockers.Any(b => b.Code is "database.timer-contention" or "removal.inspection-failed" or "config.pending") == true)
+                            failedComplete = false;
+                        if (!deletion.Success)
+                            _logger.LogWarning("[{Instance}] Safe deletion skipped for {Name}: {Reason}", instanceName, torrent.Name, deletion.Error);
                     }
-                    _logger.LogWarning("[{Instance}] Deleting failed torrent: {Name}", instanceName, torrent.Name);
-                    var deletion = await _safeDeletion.RemoveTorrentAsync(instanceName, torrent.Hash, removeContent: true, ct: cancellationToken);
-                    if (deletion.Success) failedHandled++;
-                    if (!deletion.Success)
-                        _logger.LogWarning("[{Instance}] Safe deletion skipped for {Name}: {Reason}", instanceName, torrent.Name, deletion.Error);
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        failedComplete = false;
+                        _logger.Log(ex is ConfigurationBusyException ? LogLevel.Debug : LogLevel.Error, ex,
+                            "[{Instance}] Error processing failed torrent {Hash}", instanceName, torrent.Hash);
+                    }
                 }
 
+                var counts = _specialCategoryCounts[instanceName];
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!ConfigurationCurrent()) return;
+                if (!SourceCurrent()) continue;
+                _specialCategoryCounts[instanceName] = (counts.Failed, counts.Recheck, failedComplete, false);
+                if (!recheckComplete) continue;
                 foreach (var torrent in recheckTorrents)
                 {
-                    // §2.13: Settings-level IgnoreTorrentsYoungerThan applies to failed/recheck
-                    if (torrent.AddedOn > 0)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!ConfigurationCurrent()) return;
+                    if (!SourceCurrent()) { recheckComplete = false; break; }
+                    try
                     {
-                        var addedAt = DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn).UtcDateTime;
-                        if ((DateTime.UtcNow - addedAt).TotalSeconds < _config.Settings.IgnoreTorrentsYoungerThan)
+                        // §2.13: Settings-level IgnoreTorrentsYoungerThan applies to failed/recheck
+                        if (torrent.AddedOn > 0)
                         {
-                            _logger.LogTrace("[{Instance}] Skipping recheck torrent too young: {Name} (age {Age:F0}s < {Threshold}s)",
-                                instanceName, torrent.Name,
-                                (DateTime.UtcNow - addedAt).TotalSeconds,
-                                _config.Settings.IgnoreTorrentsYoungerThan);
-                            continue;
+                            var addedAt = DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn).UtcDateTime;
+                            if ((DateTime.UtcNow - addedAt).TotalSeconds < _config.Settings.IgnoreTorrentsYoungerThan)
+                            {
+                                _logger.LogTrace("[{Instance}] Skipping recheck torrent too young: {Name} (age {Age:F0}s < {Threshold}s)",
+                                    instanceName, torrent.Name,
+                                    (DateTime.UtcNow - addedAt).TotalSeconds,
+                                    _config.Settings.IgnoreTorrentsYoungerThan);
+                                continue;
+                            }
+                        }
+                        torrent.ClientInstanceId = instanceName;
+                        using var recheckScope = _scopeFactory.CreateScope();
+                        var recheckDb = recheckScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+                        var recheck = await MaintenanceRecovery.RequestWithResultAsync(recheckDb, _config, _qbitManager,
+                            client, torrent, "ExplicitRecheck", new ErrorRecoveryConfig(), cancellationToken);
+                        if (recheck.Success)
+                        {
+                            recheckHandled++;
+                            _logger.LogInformation("[{Instance}] Requested recheck for torrent: {Name}", instanceName, torrent.Name);
+                        }
+                        else if (!recheck.Deferred || recheck.ExecutionFailed)
+                        {
+                            recheckComplete = false;
+                            _logger.LogWarning("[{Instance}] Recheck was not confirmed for {Name}: {Reason}", instanceName, torrent.Name, recheck.Error);
+                        }
+                        else if (recheck.VerificationIncomplete || MaintenanceRecovery.Read(recheckDb, torrent, "ExplicitRecheck") is
+                        { Stage: "rejected" or "unconfirmed" } or { Stage: "requested", DispatchConfirmed: not true })
+                        {
+                            // A retry hold is not recovery of a previously refused or unconfirmed native request.
+                            recheckComplete = false;
                         }
                     }
-                    torrent.ClientInstanceId = instanceName;
-                    if (await MaintenanceRecovery.RequestExplicitAsync(recoveryDb, client, torrent, cancellationToken))
+                    catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        recheckHandled++;
-                        _logger.LogInformation("[{Instance}] Requested recheck for torrent: {Name}", instanceName, torrent.Name);
+                        recheckComplete = false;
+                        _logger.Log(ex is ConfigurationBusyException ? LogLevel.Debug : LogLevel.Error, ex,
+                            "[{Instance}] Error processing recheck torrent {Hash}", instanceName, torrent.Hash);
                     }
                 }
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!ConfigurationCurrent()) return;
+                var currentSource = SourceCurrent();
+                _specialCategoryCounts[instanceName] = (counts.Failed, counts.Recheck,
+                    currentSource && failedComplete, currentSource && recheckComplete);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                complete = false;
-                _logger.LogError(ex, "[{Instance}] Error processing special categories", instanceName);
+                _logger.Log(ex is ConfigurationBusyException ? LogLevel.Debug : LogLevel.Error, ex,
+                    "[{Instance}] Error processing special categories", instanceName);
             }
         }
-        _stateManager.Update("Failed", s =>
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!ConfigurationCurrent()) return;
+        PublishSpecialCategory("Failed", failedCategory, failedConflict, configured, failed: true, due.Count > 0 ? failedHandled : null);
+        PublishSpecialCategory("Recheck", recheckCategory, recheckConflict, configured, failed: false, due.Count > 0 ? recheckHandled : null);
+    }
+
+    private void PublishSpecialCategory(string name, string category, bool conflict, IReadOnlySet<string> configured,
+        bool failed, int? handled = null)
+    {
+        var complete = category.Length == 0 || configured.All(id => _specialCategoryCounts.TryGetValue(id, out var counts)
+            && (failed ? counts.FailedComplete : counts.RecheckComplete));
+        var observedCounts = _specialCategoryCounts.Values.Select(counts => failed ? counts.Failed : counts.Recheck).ToArray();
+        _stateManager.Update(name, s =>
         {
-            s.CategoryCount = _specialCategoryCounts.Values.Sum(counts => counts.Failed);
-            s.MonitoredCategoryCount = string.IsNullOrWhiteSpace(_config.Settings.FailedCategory) ? 0 : 1;
+            s.Category = category;
+            s.CategoryCount = category.Length == 0 || configured.Count == 0 ? 0
+                : observedCounts.Any(count => count.HasValue) ? observedCounts.Sum(count => count.GetValueOrDefault()) : null;
+            s.MonitoredCategoryCount = category.Length == 0 ? 0 : 1;
             s.Alive = true;
-            s.ObservationError = complete ? null : "Some clients could not be inspected; retaining the last completed pass.";
-            if (complete) { s.HandledLastPass = failedHandled; s.ObservedAt = DateTimeOffset.UtcNow; }
-        });
-        _stateManager.Update("Recheck", s =>
-        {
-            s.CategoryCount = _specialCategoryCounts.Values.Sum(counts => counts.Recheck);
-            s.MonitoredCategoryCount = string.IsNullOrWhiteSpace(_config.Settings.RecheckCategory) ? 0 : 1;
-            s.Alive = true;
-            s.ObservationError = complete ? null : "Some clients could not be inspected; retaining the last completed pass.";
-            if (complete) { s.HandledLastPass = recheckHandled; s.ObservedAt = DateTimeOffset.UtcNow; }
+            s.ObservationError = conflict ? SpecialCategoryConflictMessage : complete ? null : "Some client work could not be completed; retaining the last completed pass.";
+            if (complete && !conflict && handled.HasValue) { s.HandledLastPass = handled; s.ObservedAt = DateTimeOffset.UtcNow; }
         });
     }
 
@@ -2388,28 +1931,43 @@ class ProcessOrchestratorService : BackgroundService
         using var processing = ConfigMutationGuard.EnterProcessing();
         using var scope = _scopeFactory.CreateScope();
         var seeding = scope.ServiceProvider.GetRequiredService<ISeedingService>();
-        await PreSortTrackerTagSyncAsync(seeding, managedCategories, clientIds, cancellationToken);
-        await SortManagedTorrentsByTrackerPriorityAsync(managedCategories, clientIds, cancellationToken);
+        var sync = await PreSortTrackerTagSyncAsync(seeding, managedCategories, clientIds, cancellationToken);
+        var ready = clientIds.Where(id => !sync.DeferredClients.Contains(id)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (ready.Count > 0) await SortManagedTorrentsByTrackerPriorityAsync(managedCategories, ready, cancellationToken);
+        if (sync.Failures.Count > 0)
+            _logger.LogError(new AggregateException("Some tracker synchronization work failed.", sync.Failures),
+                "Tracker synchronization incomplete; affected clients were not reordered");
     }
 
     /// <summary>
     /// qBitrr <c>TorrentPolicyManager._sync_tracker_tags_before_sort</c>.
     /// </summary>
-    private async Task PreSortTrackerTagSyncAsync(
+    private async Task<(HashSet<string> DeferredClients, List<Exception> Failures)> PreSortTrackerTagSyncAsync(
         ISeedingService seeding,
         HashSet<string> managedCategories,
         IReadOnlySet<string> clientIds, CancellationToken cancellationToken)
     {
+        var deferred = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var failures = new List<Exception>();
         foreach (var (instanceName, client) in _qbitManager.GetAllClients().Where(pair => clientIds.Contains(pair.Key)))
         {
+            if (_config.GetTorrentClient(instanceName) is not { Disabled: false }) continue;
+            List<TorrentInfo>? fullInventory = null;
             foreach (var category in managedCategories)
             {
+                if (CategoryRoutingHelper.ResolveProcessingCategory(_config, category, instanceName) != category) continue;
                 List<TorrentInfo> torrents;
                 try
                 {
-                    torrents = await client.GetTorrentsAsync(category, cancellationToken: cancellationToken);
+                    using var inventoryScope = _scopeFactory.CreateScope();
+                    if (CategoryRoutingHelper.PrefixMatchAllowedForRoute(_config, category, instanceName))
+                        torrents = fullInventory ??= await ReadObservedInventoryAsync(inventoryScope.ServiceProvider, instanceName, client, null,
+                            () => client.GetTorrentsAsync(cancellationToken: cancellationToken), cancellationToken);
+                    else
+                        torrents = await ReadObservedInventoryAsync(inventoryScope.ServiceProvider, instanceName, client, category,
+                            () => client.GetTorrentsAsync(category, cancellationToken: cancellationToken), cancellationToken);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                 {
                     _logger.LogDebug(ex, "[{Instance}] Pre-sort sync: skip category {Category}", instanceName, category);
                     continue;
@@ -2419,19 +1977,46 @@ class ProcessOrchestratorService : BackgroundService
                 {
                     foreach (var t in torrents)
                     {
-                        if (t.IsAutomationExcluded()) continue;
+                        if (t.IsAutomationExcluded()
+                            || CategoryRoutingHelper.ResolveProcessingCategory(_config, t.Category, instanceName) != category) continue;
                         t.QBitInstanceName = instanceName;
-                        await seeding.ApplyTrackerActionsForTorrentAsync(t, cancellationToken);
+                        TorrentInfo? current;
+                        try
+                        {
+                            current = await SeedingService.ReadMutationTargetAsync(_config, _qbitManager, client, t, cancellationToken);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException && !cancellationToken.IsCancellationRequested)
+                        {
+                            _logger.LogDebug(ex, "[{Instance}] Pre-sort sync: target verification incomplete", instanceName);
+                            continue;
+                        }
+                        if (current == null || CategoryRoutingHelper.ResolveProcessingCategory(_config, current.Category, instanceName) != category) continue;
+                        try { await seeding.ApplyTrackerActionsForTorrentAsync(current, cancellationToken); }
+                        catch (NativeTorrentAbsentException) { continue; }
+                        catch (ConfigurationBusyException)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) throw;
+                            deferred.Add(instanceName);
+                            if (!ReferenceEquals(_qbitManager.GetClient(instanceName), client)) break;
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            deferred.Add(instanceName);
+                            failures.Add(ex);
+                            _logger.LogWarning(ex, "[{Instance}] Pre-sort tracker synchronization failed for {Hash}", instanceName, t.Hash);
+                        }
                     }
                 }
                 if (seeding is SeedingService trackedSeeding)
-                    await trackedSeeding.CollectTrackerObservationsAsync(
-                        CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "", instanceName,
-                        ScanTrackersAsync, cancellationToken);
+                    deferred.UnionWith(await trackedSeeding.CollectTrackerObservationsAsync(
+                        CategoryRoutingHelper.FindArrForProcessingCategory(_config, category) ?? "", instanceName,
+                        ScanTrackersAsync, cancellationToken));
                 else
                     await ScanTrackersAsync();
             }
         }
+        return (deferred, failures);
     }
 
     private async Task ProcessFreeSpaceManagerAsync(HashSet<string> managedCategories, CancellationToken cancellationToken, TorrentScanSchedule schedule)
@@ -2451,6 +2036,34 @@ class ProcessOrchestratorService : BackgroundService
         });
     }
 
+    private Task<List<TorrentInfo>> ReadObservedInventoryAsync(IServiceProvider services, string clientId, ITorrentClient client,
+        string? category, Func<Task<List<TorrentInfo>>> read, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        return AutomationInventoryObservation.ReadAsync(services.GetRequiredService<TorrentarrDbContext>(), _config, clientId, category, read,
+            TimeProvider.System, ct, _logger, services.GetService<IOperationalIssueReporter>(), source: client);
+    }
+
+    internal static async Task<List<TorrentTracker>?> ReadTrackersForSortAsync(
+        ITorrentClient client, TorrentInfo torrent, CancellationToken cancellationToken)
+    {
+        try { return await TrackerObservation.ReadAsync(client, torrent, cancellationToken); }
+        catch (NativeTorrentAbsentException) { return null; }
+    }
+
+    private bool IsManagedTrackerPolicyTarget(TorrentInfo torrent, string instanceName, HashSet<string> managedCategories)
+        => !torrent.IsAutomationExcluded() && _config.GetTorrentClient(instanceName) is { Disabled: false }
+            && CategoryRoutingHelper.ResolveProcessingCategory(_config, torrent.Category, instanceName) is { } owner
+            && managedCategories.Contains(owner, StringComparer.Ordinal);
+
+    private static int? SelectedTrackerSortPriority(TorrentInfo torrent, IEnumerable<TrackerConfig> rules, List<TorrentTracker> announces)
+    {
+        var tags = torrent.Tags.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return rules.Where(rule => rule.SortTorrents && (SeedingService.MatchesTracker(rule, announces)
+            || rule.AddTags.Any(tag => tags.Contains(tag.Trim())))).Select(rule => (int?)rule.Priority).Max();
+    }
+
     /// <summary>
     /// qBitrr <c>Arr._sort_torrents_by_tracker_priority</c> when <c>categories</c> is set (TorrentPolicyManager).
     /// </summary>
@@ -2462,19 +2075,21 @@ class ProcessOrchestratorService : BackgroundService
         {
             try
             {
-                List<TorrentInfo> torrentList;
-                try
-                {
-                    torrentList = await client.GetTorrentsAsync(category: null, "priority", cancellationToken);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    _logger.LogDebug(ex, "[{Instance}] SortTorrents: falling back to added_on sort", instanceName);
-                    torrentList = await client.GetTorrentsAsync(category: null, "added_on", cancellationToken);
-                }
+                using var inventoryScope = _scopeFactory.CreateScope();
+                var torrentList = await ReadObservedInventoryAsync(inventoryScope.ServiceProvider, instanceName, client, null,
+                    async () =>
+                    {
+                        try { return await client.GetTorrentsAsync(category: null, "priority", cancellationToken); }
+                        catch (Exception ex) when (ex is not (OperationCanceledException or ConfigurationBusyException) && !cancellationToken.IsCancellationRequested)
+                        {
+                            _logger.LogDebug(ex, "[{Instance}] SortTorrents: falling back to added_on sort", instanceName);
+                            cancellationToken.ThrowIfCancellationRequested();
+                            return await client.GetTorrentsAsync(category: null, "added_on", cancellationToken);
+                        }
+                    }, cancellationToken);
 
                 torrentList = torrentList
-                    .Where(t => !t.IsAutomationExcluded() && !string.IsNullOrEmpty(t.Category) && managedCategories.Contains(t.Category))
+                    .Where(t => IsManagedTrackerPolicyTarget(t, instanceName, managedCategories))
                     .ToList();
                 foreach (var t in torrentList)
                     t.QBitInstanceName = instanceName;
@@ -2484,12 +2099,10 @@ class ProcessOrchestratorService : BackgroundService
                 {
                     var rules = TrackerRules.ForTorrent(_config, torrent).Where(rule => rule.SortTorrents).ToList();
                     if (rules.Count == 0) continue;
-                    var announces = await client.GetTorrentTrackersAsync(torrent.Hash, cancellationToken);
-                    var tags = torrent.Tags.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
-                    var priorities = rules.Where(rule => SeedingService.MatchesTracker(rule, announces) ||
-                        rule.AddTags.Any(tag => tags.Contains(tag.Trim()))).Select(rule => rule.Priority).ToList();
-                    if (priorities.Count != 0) sortPriorities[torrent.Hash] = priorities.Max();
+                    var announces = await ReadTrackersForSortAsync(client, torrent, cancellationToken);
+                    if (announces == null) continue;
+                    if (SelectedTrackerSortPriority(torrent, rules, announces) is { } priority)
+                        sortPriorities[torrent.Hash] = priority;
                 }
                 torrentList = torrentList.Where(torrent => sortPriorities.ContainsKey(torrent.Hash)).ToList();
                 if (torrentList.Count <= 1) continue;
@@ -2539,13 +2152,35 @@ class ProcessOrchestratorService : BackgroundService
                 {
                     var queueTorrents = sortedTorrents.Where(t => queueMembership.GetValueOrDefault(t.Hash) == queueIsSeeding).ToList();
                     foreach (var torrent in queueTorrents.AsEnumerable().Reverse())
-                        await client.SetTopPriorityAsync(torrent.Hash, cancellationToken);
+                    {
+                        using var verification = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        verification.CancelAfter(TimeSpan.FromSeconds(5));
+                        TorrentInfo? current;
+                        List<TorrentTracker>? announces;
+                        try
+                        {
+                            announces = await ReadTrackersForSortAsync(client, torrent, verification.Token);
+                            if (announces == null) continue;
+                            current = await SeedingService.ReadMutationTargetAsync(_config, _qbitManager, client, torrent, verification.Token);
+                            verification.Token.ThrowIfCancellationRequested();
+                        }
+                        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                        {
+                            _logger.LogDebug(ex, "[{Instance}] SortTorrents: target verification incomplete", instanceName);
+                            continue;
+                        }
+                        if (current == null || !IsManagedTrackerPolicyTarget(current, instanceName, managedCategories)
+                            || TorrentPolicyHelper.IsQueueSeedingForSort(current.State) != queueIsSeeding
+                            || SelectedTrackerSortPriority(current, TrackerRules.ForTorrent(_config, current), announces) != sortPriorities[torrent.Hash]) continue;
+                        await client.SetTopPriorityAsync(current.Hash, cancellationToken);
+                    }
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "[{Instance}] SortTorrents policy step failed", instanceName);
+                _logger.Log(ex is ConfigurationBusyException ? LogLevel.Debug : LogLevel.Error, ex,
+                    "[{Instance}] SortTorrents policy step failed", instanceName);
             }
         }
     }

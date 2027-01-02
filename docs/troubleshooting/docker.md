@@ -104,7 +104,7 @@ networks:
 **config.toml:**
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "qbittorrent"  # Use container name, NOT "localhost"
 Port = 8080
 ```
@@ -120,7 +120,7 @@ Port = 8080
 **macOS/Windows:**
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "host.docker.internal"  # Special DNS name
 Port = 8080
 ```
@@ -128,7 +128,7 @@ Port = 8080
 **Linux:**
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "172.17.0.1"  # Docker bridge IP
 Port = 8080
 ```
@@ -145,7 +145,7 @@ services:
 ```
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "localhost"  # Now localhost works
 Port = 8080
 ```
@@ -241,7 +241,7 @@ services:
 **config.toml:**
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 DownloadPath = "/data/torrents"
 ```
 
@@ -339,7 +339,7 @@ docker logs -f torrentarr
 1. **Config error:** Fix config.toml syntax
 2. **Missing dependencies:** Use official image (not custom builds)
 3. **Out of memory:** Increase Docker memory limit
-4. **Database corruption:** Delete `/config/torrentarr.db` (will rebuild)
+4. **Database corruption:** Stop the Host, all Workers and any standalone WebUI using the data directory. Preserve the database, sidecars and recovery journals, then follow [offline recovery](database.md#2-database-corruption). Do not delete the active database.
 
 ---
 
@@ -353,13 +353,7 @@ docker stats torrentarr
 
 **Solutions:**
 
-1. **Limit memory:**
-   ```yaml
-   services:
-     torrentarr:
-       mem_limit: 512m
-       memswap_limit: 512m
-   ```
+1. **Check any configured memory limit:** Allow enough memory for measured cold-start and active catalog peaks as well as steady use. Do not impose a fixed low cap or disable swap just to report lower memory usage.
 
 2. **Reduce logging:**
    ```toml
@@ -462,7 +456,7 @@ networks:
 **Matching config.toml:**
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 DownloadPath = "/data/torrents"
 Host = "qbittorrent"  # Docker service name
 Port = 8080
@@ -624,19 +618,7 @@ docker-compose restart torrentarr
 
 ### Resource Limits
 
-```yaml
-services:
-  torrentarr:
-    image: feramance/torrentarr:latest
-    deploy:
-      resources:
-        limits:
-          cpus: '0.5'      # Limit to 50% of 1 CPU
-          memory: 512M     # Limit to 512MB RAM
-        reservations:
-          cpus: '0.25'     # Reserve 25% of 1 CPU
-          memory: 256M     # Reserve 256MB RAM
-```
+Use Docker resource limits only if needed for your host and size them using your measured workload. There is no universal safe CPU or RAM quota for a workload-dependent, multi-worker application. Verify normal scans, startup and catalog refresh after any change.
 
 ### Logging Configuration
 

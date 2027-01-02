@@ -72,16 +72,6 @@ public class TorrentCacheServiceTests
     }
 
     [Fact]
-    public void RemoveFromIgnoreCache_RemovesEntry()
-    {
-        var svc = CreateService();
-        svc.AddToIgnoreCache("qBit", "abc123", TimeSpan.FromHours(1));
-        svc.RemoveFromIgnoreCache("qBit", "abc123");
-
-        svc.IsInIgnoreCache("qBit", "abc123").Should().BeFalse();
-    }
-
-    [Fact]
     public void CleanExpired_RemovesOnlyExpiredEntries()
     {
         var svc = CreateService();
@@ -192,22 +182,6 @@ public class TorrentCacheServiceTests
     }
 
     [Fact]
-    public void GetStats_ReturnsCorrectCounts()
-    {
-        var svc = CreateService();
-        svc.SetCategory("qBit", "h1", "radarr");
-        svc.SetCategory("qBit", "h2", "sonarr");
-        svc.SetName("qBit", "h1", "Movie 1");
-        svc.AddToIgnoreCache("qBit", "h3", TimeSpan.FromHours(1));
-
-        var stats = svc.GetStats();
-
-        stats.CategoryCacheSize.Should().Be(2);
-        stats.NameCacheSize.Should().Be(1);
-        stats.IgnoreCacheSize.Should().Be(1);
-    }
-
-    [Fact]
     public async Task ThreadSafety_ConcurrentSets_DoNotThrow()
     {
         var svc = CreateService();
@@ -220,8 +194,10 @@ public class TorrentCacheServiceTests
 
         await Task.WhenAll(tasks);
 
-        // No exceptions thrown — verify at least some entries exist
-        var stats = svc.GetStats();
-        stats.CategoryCacheSize.Should().BeGreaterThan(0);
+        for (var i = 0; i < 50; i++)
+        {
+            svc.GetCategory("qBit", $"hash-{i}").Should().Be($"cat-{i}");
+            svc.GetName("qBit", $"hash-{i}").Should().Be($"name-{i}");
+        }
     }
 }

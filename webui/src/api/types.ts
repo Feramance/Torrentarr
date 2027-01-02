@@ -81,6 +81,15 @@ export interface ArrInfo {
   name: string;
   type: ArrType;
   alive?: boolean;
+  configured?: boolean;
+  health?:
+    | "unconfigured"
+    | "unmanaged"
+    | "unknown"
+    | "stopped"
+    | "observed"
+    | "unhealthy";
+  observedAt?: string | null;
 }
 
 export interface ArrListResponse {
@@ -103,14 +112,9 @@ export interface QbitInstance {
   host: string;
   port: number;
   version: string | null;
-}
-
-export interface TorrentDistribution {
-  distribution: {
-    [category: string]: {
-      [instanceName: string]: number;
-    };
-  };
+  configured?: boolean;
+  health?: "disabled" | "unconfigured" | "observed" | "unknown";
+  observedAt?: string | null;
 }
 
 export interface QbitCategorySeedingConfig {
@@ -153,6 +157,9 @@ export interface LogSearchMatch {
   file: string;
   line: number;
   text: string;
+  start_bytes?: number;
+  end_bytes?: number;
+  inode?: number;
   context_before?: string[];
   context_after?: string[];
 }
@@ -262,8 +269,6 @@ export interface QbitTorrentPage {
   observation: QbitObservation;
 }
 
-export type QbitOverviewTorrent = QbitTorrentOverview;
-
 export interface ConfigSchemaField {
   section: string;
   path: string[];
@@ -286,6 +291,7 @@ export interface ConfigSchemaField {
   maximum?: number;
   arrKinds?: string[];
   itemFields?: ConfigSchemaField[];
+  ruleOptions?: { id: string; label: string; arrKinds: string[] }[];
 }
 
 export interface ConfigSchemaResponse {
@@ -296,6 +302,7 @@ export interface ConfigSchemaResponse {
 export interface StatusResponse {
   qbitInstances: { [instanceName: string]: QbitInstance }; // Multi-instance info
   arrs: ArrInfo[];
+  workerSupervisionSupported?: boolean;
   ready?: boolean;
 }
 
@@ -402,7 +409,7 @@ export interface LidarrTrack {
   id?: number;
   trackNumber?: number | string;
   title?: string;
-  duration?: number;
+  duration?: number | null;
   hasFile?: boolean;
   trackFileId?: number | null;
   monitored?: boolean;
@@ -410,24 +417,6 @@ export interface LidarrTrack {
   albumTitle?: string;
   artistTitle?: string;
   artistId?: number;
-}
-
-export interface LidarrAlbum {
-  id?: number;
-  title?: string;
-  artistId?: number;
-  artistName?: string;
-  releaseDate?: string;
-  monitored?: boolean;
-  hasFile?: boolean;
-  reason?: string | null;
-  tracks?: LidarrTrack[];
-  trackCount?: number;
-  trackFileCount?: number;
-  percentOfTracks?: number;
-  qualityProfileId?: number | null;
-  qualityProfileName?: string | null;
-  [key: string]: unknown;
 }
 
 export interface LidarrAlbumEntry {
@@ -462,8 +451,6 @@ export interface LidarrArtistEntry {
   };
 }
 
-export type LidarrArtistBrowseEntry = LidarrArtistEntry;
-
 export interface LidarrArtistsResponse {
   category: string;
   counts: LidarrCounts;
@@ -481,19 +468,6 @@ export interface LidarrArtistDetailResponse {
   counts_tracks?: LidarrCounts;
   artist: LidarrArtistEntry["artist"];
   albums: LidarrAlbumEntry[];
-}
-
-export interface LidarrTracksResponse {
-  category: string;
-  counts: {
-    available: number;
-    monitored: number;
-    missing: number;
-  };
-  total: number;
-  page: number;
-  page_size: number;
-  tracks: LidarrTrack[];
 }
 
 export interface ReadarrCounts {
@@ -583,6 +557,7 @@ export interface UpdateState {
 export interface MetaResponse {
   update_channel?: "latest" | "stable" | "nightly";
   auto_update_supported?: boolean;
+  auto_update_error?: string | null;
   current_version: string;
   is_test_build?: boolean;
   latest_version: string | null;
@@ -661,7 +636,8 @@ export type MaintenanceOperation =
   | "PrivateTagging"
   | "TrackerErrorTagging"
   | "RepairPaused"
-  | "RecycleRetention";
+  | "RecycleRetention"
+  | "DuplicateTorrentCleanup";
 
 export interface MaintenanceAction {
   operation: MaintenanceOperation;
@@ -709,6 +685,7 @@ export interface MaintenanceOperationResult {
 }
 
 export interface MaintenancePlan {
+  canContinueInspection?: boolean;
   isDraft?: boolean;
   planId: string;
   expiresAt: string;
@@ -768,6 +745,7 @@ export interface MaintenanceStatus {
     stage: string;
     reason: string;
     attempts: number;
+    requiresAttention?: boolean;
     failureSince?: string;
   }[];
   operations?: {
@@ -794,6 +772,13 @@ export interface MaintenanceStatus {
     reason: string;
     trackerStatus?: number | null;
     trackerMessage?: string | null;
+    trackerMessageReported?: boolean;
+    trackerCause?: string | null;
+    trackerNetworkFailure?: boolean;
+    trackerRegistrationLost?: boolean;
+    requiredSeedSeconds?: number;
+    ratioClearsTimeAt?: number | null;
+    clearanceGraceSeconds?: number | null;
     observedSeedSeconds: number;
     remainingSeedSeconds: number;
     deadline?: string;
@@ -817,6 +802,7 @@ export interface MaintenanceStatus {
   }[];
   running: boolean;
   currentRun?: MaintenanceRunSummary;
+  currentRuns?: MaintenanceRunSummary[];
   lastRun?: MaintenanceRunSummary;
   armed: Record<string, boolean>;
   armedOperations: Record<string, MaintenanceOperation[]>;
@@ -827,6 +813,8 @@ export interface LogTailPayload {
   start_bytes?: number;
   start_inode?: number;
   start_line?: number;
+  older_bytes?: number | null;
+  line_start_bytes?: number[] | null;
   content: string;
   next_bytes: number;
   size: number;
@@ -860,6 +848,12 @@ export interface LiveConfigurationEvent {
     theme: string;
     viewDensity: string;
     liveArr: boolean;
+  };
+  listener?: {
+    savedHost: string;
+    savedPort: number;
+    proof: string;
+    error?: string | null;
   };
 }
 
@@ -897,6 +891,12 @@ export interface FailureDiagnosis {
 
 export interface IssueEvidence {
   failure?: FailureDiagnosis | null;
+  automaticRecheckEligibleAt?: string | null;
+  searchDispatchFailure?: {
+    subjectId: string;
+    attemptId: string;
+    endpointBinding: string;
+  } | null;
   detail?: string | null;
   removal?: {
     name: string;
@@ -906,6 +906,7 @@ export interface IssueEvidence {
     blockers: { code: string; reason: string; remediation: string }[];
   } | null;
   operations?: string[] | null;
+  affectedArrInstances?: string[] | null;
   affectedFiles?: number | null;
   affectedTorrents?: number | null;
   files?:
@@ -918,18 +919,40 @@ export interface IssueEvidence {
     | null;
 }
 
+export interface OperationalRepairProgress {
+  state: "checking" | "waiting" | "blocked" | "upstream" | "verified";
+  lastAttemptAt?: string | null;
+  nextAttemptAt?: string | null;
+  verifiedAt?: string | null;
+  verifiedOperations?: string[] | null;
+  pendingOperations?: string[] | null;
+  currentHealthOnly?: boolean | null;
+}
+
+export interface OperationalRepairHistoryEntry {
+  startedAt: string;
+  finishedAt: string;
+  outcome: "verified" | "blocked" | "not-verified";
+  detail?: string | null;
+}
+
 export interface OperationalIssue {
   id: number;
   code: string;
   category: "automation" | "system";
   arrInstance: string;
   clientInstance: string;
+  configuredClientInstance?: string | null;
+  configuredArrInstance?: string | null;
   subjectType: string;
   subjectId: string;
   subjectName?: string | null;
   subjectCategory?: string | null;
   relatedLogStream?: string | null;
+  repairProgress?: OperationalRepairProgress | null;
+  repairHistory?: OperationalRepairHistoryEntry[] | null;
   evidence?: IssueEvidence | null;
+  evidenceUnavailable?: boolean;
   severity: "warning" | "error";
   title: string;
   impact: string;
@@ -1019,7 +1042,7 @@ export interface WorkerHistoryEvent {
   instance: string;
   loop: string;
   type: string;
-  source: "worker" | "observed";
+  source: "worker" | "observed" | "host";
   subjectType: string;
   subjectId: string;
   summary: string;

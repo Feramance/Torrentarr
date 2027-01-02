@@ -21,7 +21,7 @@ public class AutomationLoggingTests
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         var logger = new ActivityLogger<SeedingService>(LogLevel.Trace);
         var config = new TorrentarrConfig();
-        config.QBitInstances["seedbox"] = new()
+        config.TorrentClients["seedbox"] = new()
         {
             CategorySeeding = new() { MaxUploadRatio = 2, MaxSeedingTime = 600, RemoveTorrent = 1 },
             Trackers = [new() { Uri = "https://tracker.example/private-passkey/announce", MaxUploadRatio = 3 }]
@@ -39,6 +39,7 @@ public class AutomationLoggingTests
             .And.Contain("ratio=0.5000/3").And.Contain("ratioMet=False").And.Contain("seed=100s/600s")
             .And.NotContain("private-passkey").And.NotContain("private-api-key");
         client.Verify(c => c.GetTorrentTrackersAsync("abc", It.IsAny<CancellationToken>()), Times.Once);
+        client.VerifyGet(c => c.Identity, Times.AtLeastOnce());
         client.VerifyNoOtherCalls();
         torrent.State.Should().Be("uploading");
     }
@@ -52,7 +53,7 @@ public class AutomationLoggingTests
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         var logger = new ActivityLogger<SeedingService>();
         var config = new TorrentarrConfig();
-        config.QBitInstances["seedbox"] = new() { Trackers = [new() { Uri = tracker, AddTrackerIfMissing = true }] };
+        config.TorrentClients["seedbox"] = new() { ManagedCategories = ["movies"], Trackers = [new() { Uri = tracker, AddTrackerIfMissing = true }] };
         var client = new Mock<Torrentarr.Core.Interfaces.ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(Torrentarr.Core.Models.TorrentClientCapabilities.None with { TrackerMutation = true });
         client.Setup(c => c.GetTorrentTrackersAsync("abc", It.IsAny<CancellationToken>())).ReturnsAsync([]);
@@ -60,7 +61,9 @@ public class AutomationLoggingTests
         var registry = new Mock<Torrentarr.Core.Interfaces.ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("seedbox")).Returns(client.Object);
         var service = new SeedingService(logger, db, config, registry.Object);
-        await service.ApplyTrackerActionsForTorrentAsync(new() { Hash = "abc", QBitInstanceName = "seedbox", Name = "Example" });
+        var torrent = new Torrentarr.Core.Models.TorrentInfo { Hash = "abc", Category = "movies", QBitInstanceName = "seedbox", Name = "Example", AddedOn = 1 };
+        client.Setup(c => c.GetTorrentAsync("abc", It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        await service.ApplyTrackerActionsForTorrentAsync(torrent);
         var messages = string.Join('\n', logger.Messages);
         messages.Should().Contain("tracker.example").And.Contain("Client accepted tracker addition")
             .And.NotContain("password").And.NotContain("private-passkey").And.NotContain("token=secret");
@@ -106,10 +109,13 @@ public class AutomationLoggingTests
     }
 
     [Theory]
-    [InlineData("radarr")]
-    [InlineData("lidarr")]
-    [InlineData("readarr")]
-    public async Task SearchEligibility_LogsExcludedAndSelectedItems_WithoutChangingFilters(string type)
+    [InlineData("radarr", LogLevel.Debug)]
+    [InlineData("lidarr", LogLevel.Debug)]
+    [InlineData("readarr", LogLevel.Debug)]
+    [InlineData("radarr", LogLevel.Information)]
+    [InlineData("lidarr", LogLevel.Information)]
+    [InlineData("readarr", LogLevel.Information)]
+    public async Task SearchEligibility_LogsExcludedAndSelectedItems_WithoutChangingFilters(string type, LogLevel level)
     {
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         var config = new TorrentarrConfig();
@@ -127,26 +133,73 @@ public class AutomationLoggingTests
         var executor = new Mock<ISearchExecutor>();
         executor.Setup(e => e.ExecuteSearchesAsync("Arr-test", It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new SearchResult());
-        var logger = new ActivityLogger<ArrMediaService>(LogLevel.Debug);
+        var logger = new ActivityLogger<ArrMediaService>(level);
         var service = new ArrMediaService(logger, db, config, executor.Object,
-            new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new()));
+            new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db));
         await service.SearchMissingMediaAsync("media");
-        logger.Messages.Should().Contain(m => m.Contains("Search skipped for") && m.Contains("Excluded"));
-        logger.Messages.Should().Contain(m => m.Contains("Search eligibility for") && m.Contains("Eligible"));
+        if (level == LogLevel.Debug)
+        {
+            logger.Messages.Should().Contain(m => m.Contains("Search skipped for") && m.Contains("Excluded"));
+            logger.Messages.Should().Contain(m => m.Contains("Search eligibility for") && m.Contains("Eligible"));
+        }
+        else
+        {
+            logger.Messages.Should().NotContain(m => m.Contains("Search skipped for") || m.Contains("Search eligibility for"));
+            logger.Messages.Should().Contain(m => m.Contains("Search complete"));
+        }
         executor.Verify(e => e.ExecuteSearchesAsync("Arr-test", It.Is<IEnumerable<SearchCandidate>>(c => c.Count() == 1 && c.Single().ArrId == 1), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
-    public void SonarrEligibility_LogsSpecialsAndUnairedDecisions()
+    public async Task RadarrUpgradeSelectsOnlyUnmetEligibleMoviesFromTheOwningInstance()
     {
-        var logger = new ActivityLogger<ArrMediaService>(LogLevel.Debug);
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Arr-test"] = new()
+        {
+            Type = "radarr",
+            Category = "media",
+            Search = new() { CustomFormatUnmetSearch = true, QualityUnmetSearch = true }
+        };
+        db.Movies.AddRange(
+            new MoviesFilesModel { ArrInstance = "Arr-test", ArrId = 1, Monitored = true, HasFile = true, QualityMet = false, CustomFormatMet = false },
+            new MoviesFilesModel { ArrInstance = "Arr-test", ArrId = 2, Monitored = true, HasFile = true, QualityMet = false, CustomFormatMet = true },
+            new MoviesFilesModel { ArrInstance = "Arr-test", ArrId = 3, Monitored = true, HasFile = false, QualityMet = false, CustomFormatMet = false },
+            new MoviesFilesModel { ArrInstance = "Arr-test", ArrId = 4, Monitored = true, HasFile = true, Searched = true, QualityMet = false, CustomFormatMet = false },
+            new MoviesFilesModel { ArrInstance = "Arr-test", ArrId = 5, Monitored = true, HasFile = true, QualityMet = true, CustomFormatMet = true },
+            new MoviesFilesModel { ArrInstance = "Sibling", ArrId = 1, Monitored = true, HasFile = true, QualityMet = false, CustomFormatMet = false });
+        await db.SaveChangesAsync();
+        List<SearchCandidate> submitted = [];
+        var executor = new Mock<ISearchExecutor>();
+        executor.Setup(e => e.ExecuteSearchesAsync("Arr-test", It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()))
+            .Callback((string _, IEnumerable<SearchCandidate> candidates, CancellationToken _) => submitted = candidates.ToList())
+            .ReturnsAsync(new SearchResult());
+        var service = new ArrMediaService(NullLogger<ArrMediaService>.Instance, db, config, executor.Object,
+            new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db));
+
+        await service.SearchQualityUpgradesAsync("media");
+
+        submitted.Select(candidate => (candidate.ArrId, candidate.Reason))
+            .Should().BeEquivalentTo(new[] { (1, "CustomFormat"), (2, "Quality") });
+    }
+
+    [Theory]
+    [InlineData(LogLevel.Debug)]
+    [InlineData(LogLevel.Information)]
+    public void SonarrEligibility_LogsSpecialsAndUnairedDecisions(LogLevel level)
+    {
+        var logger = new ActivityLogger<ArrMediaService>(level);
         var candidates = SonarrSearchScope.Candidates([
             new() { ArrInstance = "Sonarr", ArrId = 1, SeriesTitle = "Special", SeasonNumber = 0, Monitored = true },
             new() { ArrInstance = "Sonarr", ArrId = 2, SeriesTitle = "Future", SeasonNumber = 1, Monitored = true, AirDateUtc = DateTime.UtcNow.AddDays(1) }
         ], new SearchConfig { SearchMissing = true }, DateTime.UtcNow, logger: logger);
         candidates.Should().BeEmpty();
-        logger.Messages.Should().Contain(m => m.Contains("Special") && m.Contains("specialsAllowed=False"));
-        logger.Messages.Should().Contain(m => m.Contains("Future") && m.Contains("No enabled search applies"));
+        if (level == LogLevel.Debug)
+        {
+            logger.Messages.Should().Contain(m => m.Contains("Special") && m.Contains("specialsAllowed=False"));
+            logger.Messages.Should().Contain(m => m.Contains("Future") && m.Contains("No enabled search applies"));
+        }
+        else logger.Messages.Should().NotContain(m => m.Contains("Special") || m.Contains("Future"));
     }
 }
 

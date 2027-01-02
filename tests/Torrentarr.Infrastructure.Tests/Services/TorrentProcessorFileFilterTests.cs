@@ -260,19 +260,34 @@ public class TorrentProcessorFileFilterTests
 
     // ── Invalid regex handled gracefully ─────────────────────────────────────
 
-    [Fact]
-    public void ShouldExclude_InvalidRegexPattern_SkippedGracefully()
+    [Theory]
+    [InlineData("FolderExclusionRegex", "Movie/extras/clip.mkv")]
+    [InlineData("FolderExclusionRegex", "Movie/clip.mkv")]
+    [InlineData("FileNameExclusionRegex", "Movie/clip.mkv")]
+    [InlineData("FileExtensionAllowlist", "Movie/clip.mkv")]
+    public void InvalidRegexIsUnknownNotAnAllowedOrExcludedFile(string field, string path)
     {
-        var cfg = new TorrentConfig
+        var cfg = new TorrentConfig { FolderExclusionRegex = [], FileNameExclusionRegex = [], FileExtensionAllowlist = [] };
+        switch (field)
         {
-            FolderExclusionRegex = ["[invalid regex("],  // malformed pattern
-            FileNameExclusionRegex = [],
-            FileExtensionAllowlist = []
-        };
+            case "FolderExclusionRegex": cfg.FolderExclusionRegex = ["[invalid regex("]; break;
+            case "FileNameExclusionRegex": cfg.FileNameExclusionRegex = ["[invalid regex("]; break;
+            default: cfg.FileExtensionAllowlist = [".mkv", "[invalid regex("]; break;
+        }
+        var act = () => CallShouldExcludeFile(path, cfg);
+        act.Should().Throw<IOException>().WithMessage("*" + field + "*");
+    }
 
-        // Should not throw — bad regex is caught and skipped
-        var act = () => CallShouldExcludeFile("Movie/extras/clip.mkv", cfg);
-        act.Should().NotThrow();
+    [Theory]
+    [InlineData("movie.mkv", "mkv", false)]
+    [InlineData("movie.!qB", ".!qB", false)]
+    [InlineData("movie.c++", "c++", false)]
+    [InlineData("movie.txt", "c++", true)]
+    [InlineData("movie.avi", @"\.(mkv|avi)", false)]
+    public void LiteralAndValidRegexExtensionSyntaxRemainsSupported(string path, string pattern, bool excluded)
+    {
+        var cfg = new TorrentConfig { FolderExclusionRegex = [], FileNameExclusionRegex = [], FileExtensionAllowlist = [pattern] };
+        CallShouldExcludeFile(path, cfg).Should().Be(excluded);
     }
 
     // ── Allowlist + folder combined ───────────────────────────────────────────

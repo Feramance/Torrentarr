@@ -6,10 +6,8 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
-using Microsoft.Extensions.Logging;
 using System.Net.Http.Headers;
 using Torrentarr.Core.Configuration;
-using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
@@ -47,7 +45,7 @@ public class HostWebUrlBaseCollection : ICollectionFixture<UrlBaseWebApplication
 /// - Writes a minimal, known-good config.toml to a temp file and points
 ///   TORRENTARR_CONFIG at it so Program.cs never touches the user's real config.
 /// - Replaces the SQLite on-disk database with an in-process SQLite :memory: database.
-/// - Prevents ArrWorkerManager and ProcessOrchestratorService from spawning processes.
+/// - Prevents hosted services, including WorkerProcessSupervisor, from starting worker processes.
 /// </summary>
 public class TorrentarrWebApplicationFactory : WebApplicationFactory<Program>, IDisposable
 {
@@ -128,9 +126,6 @@ public class TorrentarrWebApplicationFactory : WebApplicationFactory<Program>, I
             services.AddHostedService(sp => sp.GetRequiredService<BackgroundOperation<List<TagMigrationResult>>>());
             services.AddHostedService(sp => sp.GetRequiredService<BackgroundOperation<ConfigurationRenameResult>>());
 
-            // Remove the singleton ArrWorkerManager (registered separately) and replace with stub.
-            services.RemoveAll<ArrWorkerManager>();
-            services.AddSingleton<ArrWorkerManager, NoOpArrWorkerManager>();
         });
     }
 
@@ -722,18 +717,4 @@ public static class CatalogTestDataSeeder
             });
         await db.SaveChangesAsync();
     }
-}
-
-/// <summary>Stub that does nothing — prevents worker process spawning in tests.</summary>
-public class NoOpArrWorkerManager : ArrWorkerManager
-{
-    public NoOpArrWorkerManager(
-        ILogger<ArrWorkerManager> logger,
-        IServiceScopeFactory scopeFactory,
-        TorrentarrConfig config,
-        ProcessStateManager stateManager,
-        IConnectivityService connectivityService)
-        : base(logger, scopeFactory, config, stateManager, connectivityService) { }
-
-    protected override Task ExecuteAsync(CancellationToken stoppingToken) => Task.CompletedTask;
 }

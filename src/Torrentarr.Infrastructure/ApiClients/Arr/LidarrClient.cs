@@ -1,3 +1,4 @@
+using Newtonsoft.Json.Linq;
 using Newtonsoft.Json;
 using RestSharp;
 
@@ -25,13 +26,10 @@ public partial class LidarrClient : IArrActivityClient
         var request = new RestRequest("/api/v1/artist", Method.Get);
         AddApiKeyHeader(request);
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        ArrClientResponse.EnsureSuccess(response, "GET /api/v1/artist");
+        using var response = await ArrCatalogBody.FetchAsync(_client, request, "GET /api/v1/artist", ct);
 
-        if (string.IsNullOrEmpty(response.Content))
-            return new List<LidarrArtist>();
-
-        return JsonConvert.DeserializeObject<List<LidarrArtist>>(response.Content) ?? new List<LidarrArtist>();
+        return ArrCatalogInventory.Read<LidarrArtist>(response, "artist", additionalEvidence: item => ArrCatalogInventory.ValidMonitoredProfile(item)
+            && ArrCatalogInventory.ValidOptionalExternalIdentity(item, "foreignArtistId"), streamRows: true, ct: ct);
     }
 
     /// <summary>
@@ -57,12 +55,7 @@ public partial class LidarrClient : IArrActivityClient
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
 
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<LidarrArtist>(response.Content);
-        }
-
-        return null;
+        return ArrQualityProfilePut.ReadMedia<LidarrArtist>(response, artistId, "foreignArtistId");
     }
 
     /// <summary>
@@ -76,13 +69,24 @@ public partial class LidarrClient : IArrActivityClient
         if (artistId.HasValue)
             request.AddQueryParameter("artistId", artistId.Value.ToString());
 
+        using var response = await ArrCatalogBody.FetchAsync(_client, request, "GET /api/v1/album", ct);
+
+        // A full library can repeat large embedded artist/release payloads for thousands of albums.
+        return ArrCatalogInventory.Read<LidarrAlbum>(response, "album", "foreignAlbumId", parentId: "artistId", expectedParent: artistId,
+            additionalEvidence: ArrCatalogInventory.ValidAlbumState, streamRows: !artistId.HasValue, ct: ct);
+    }
+
+    internal async Task<LidarrAlbum> ReadAlbumAsync(int albumId, CancellationToken ct)
+    {
+        var request = new RestRequest($"/api/v1/album/{albumId}", Method.Get);
+        AddApiKeyHeader(request);
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        ArrClientResponse.EnsureSuccess(response, "GET /api/v1/album");
-
-        if (string.IsNullOrEmpty(response.Content))
-            return new List<LidarrAlbum>();
-
-        return JsonConvert.DeserializeObject<List<LidarrAlbum>>(response.Content) ?? new List<LidarrAlbum>();
+        ArrClientResponse.EnsureSuccess(response, "GET /api/v1/album/{id}");
+        if (ArrEvidenceJson.Read(response.Content, Newtonsoft.Json.DateParseHandling.None) is not JObject album)
+            throw new IOException("Invalid Lidarr album identity or statistics evidence.");
+        return ArrCatalogInventory.Read<LidarrAlbum>(new JArray(album).ToString(Newtonsoft.Json.Formatting.None), "album",
+            "foreignAlbumId", parentId: "artistId", additionalEvidence: item =>
+                item["id"]?.Value<int>() == albumId && ArrCatalogInventory.ValidAlbumState(item)).Single();
     }
 
     /// <summary>
@@ -102,13 +106,16 @@ public partial class LidarrClient : IArrActivityClient
         request.AddJsonBody(command);
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        return response.IsSuccessful;
+        return ArrCommandReceipt.Confirm(response);
     }
 
     /// <summary>
     /// Trigger album search
     /// </summary>
-    public async Task<bool> SearchAlbumAsync(List<int> albumIds, CancellationToken ct = default)
+    public async Task<bool> SearchAlbumAsync(List<int> albumIds, CancellationToken ct = default) =>
+        ArrCommandReceipt.Confirm(await SubmitAlbumSearchAsync(albumIds, ct));
+
+    internal Task<RestResponse> SubmitAlbumSearchAsync(List<int> albumIds, CancellationToken ct = default)
     {
         var request = new RestRequest("/api/v1/command", Method.Post);
         AddApiKeyHeader(request);
@@ -121,36 +128,16 @@ public partial class LidarrClient : IArrActivityClient
 
         request.AddJsonBody(command);
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        return response.IsSuccessful;
-    }
-
-    /// <summary>
-    /// Update artist
-    /// </summary>
-    public async Task<LidarrArtist?> UpdateArtistAsync(LidarrArtist artist, CancellationToken ct = default)
-    {
-        var request = new RestRequest($"/api/v1/artist/{artist.Id}", Method.Put);
-        AddApiKeyHeader(request);
-
-        request.AddJsonBody(artist);
-
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<LidarrArtist>(response.Content);
-        }
-
-        return null;
+        return ArrClientResponse.ExecuteOnceAsync(_client, request, ct);
     }
 
     /// <summary>
     /// Update an artist's quality profile (§1.2 UseTempForMissing), preserving unmapped fields
     /// via a raw JSON round-trip.
     /// </summary>
-    public Task<bool> UpdateArtistQualityProfileAsync(int artistId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null) =>
-        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v1/artist/{artistId}", qualityProfileId, ct, expectedProfileId);
+    public Task<bool> UpdateArtistQualityProfileAsync(int artistId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null,
+        bool singleSubmission = false, string? expectedMedia = null) =>
+        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v1/artist/{artistId}", artistId, "foreignArtistId", qualityProfileId, ct, expectedProfileId, singleSubmission || expectedMedia != null, expectedMedia: expectedMedia);
 
     /// <summary>
     /// Get wanted/missing albums
@@ -183,14 +170,12 @@ public partial class LidarrClient : IArrActivityClient
 
         request.AddQueryParameter("page", page.ToString());
         request.AddQueryParameter("pageSize", pageSize.ToString());
+        request.AddQueryParameter("includeUnknownArtistItems", "true");
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/queue");
 
-        if (string.IsNullOrEmpty(response.Content))
-            return new LidarrQueueResponse();
-
-        return JsonConvert.DeserializeObject<LidarrQueueResponse>(response.Content) ?? new LidarrQueueResponse();
+        return ArrQueuePaging.ReadPage<LidarrQueueResponse>(response.Content, page);
     }
 
     /// <summary>
@@ -203,35 +188,6 @@ public partial class LidarrClient : IArrActivityClient
             return (response.Page, response.PageSize, response.TotalRecords, response.Records);
         }, item => item.Id, ct);
 
-    public async Task<CommandResponse?> TriggerDownloadedAlbumsScanAsync(
-        string path,
-        string downloadClientId,
-        string importMode = "Auto",
-        CancellationToken ct = default)
-    {
-        var request = new RestRequest("/api/v1/command", Method.Post);
-        AddApiKeyHeader(request);
-
-        var command = new
-        {
-            name = "DownloadedAlbumsScan",
-            path = path,
-            downloadClientId = downloadClientId.ToUpper(),
-            importMode = importMode
-        };
-
-        request.AddJsonBody(command);
-
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<CommandResponse>(response.Content);
-        }
-
-        return null;
-    }
-
     /// <summary>
     /// Get command status
     /// </summary>
@@ -243,33 +199,13 @@ public partial class LidarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
 
         ArrClientResponse.EnsureSuccess(response, "GET commands");
-        if (string.IsNullOrWhiteSpace(response.Content)) throw new IOException("Arr returned no command inventory.");
-        return JsonConvert.DeserializeObject<List<CommandStatus>>(response.Content)
-            ?? throw new IOException("Arr returned an invalid command inventory.");
-    }
-
-    /// <summary>
-    /// Get track file by ID
-    /// </summary>
-    public async Task<TrackFile?> GetTrackFileAsync(int trackFileId, CancellationToken ct = default)
-    {
-        var request = new RestRequest($"/api/v1/trackfile/{trackFileId}", Method.Get);
-        AddApiKeyHeader(request);
-
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<TrackFile>(response.Content);
-        }
-
-        return null;
+        return ArrCommandInventory.ReadTyped(response.Content);
     }
 
     /// <summary>
     /// Get tracks for an album or artist.
     /// </summary>
-    public async Task<List<Track>> GetTracksAsync(int? albumId = null, CancellationToken ct = default, int? artistId = null)
+    public async Task<List<Track>> GetTracksAsync(int? albumId = null, CancellationToken ct = default, int? artistId = null, bool requireFileState = false)
     {
         var request = new RestRequest("/api/v1/track", Method.Get);
         AddApiKeyHeader(request);
@@ -279,14 +215,18 @@ public partial class LidarrClient : IArrActivityClient
         if (artistId.HasValue)
             request.AddQueryParameter("artistId", artistId.Value.ToString());
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        ArrClientResponse.EnsureSuccess(response, "GET /api/v1/track");
+        using var response = await ArrCatalogBody.FetchAsync(_client, request, "GET /api/v1/track", ct);
 
-        if (string.IsNullOrWhiteSpace(response.Content))
-            throw new IOException("Arr returned no track inventory.");
-
-        return JsonConvert.DeserializeObject<List<Track>>(response.Content)
-            ?? throw new IOException("Arr returned an invalid track inventory.");
+        return ArrCatalogInventory.Read<Track>(response, "track", parentId: "artistId", expectedParent: artistId,
+            secondParentId: "albumId", expectedSecondParent: albumId, additionalEvidence: item =>
+                ArrCatalogInventory.OptionalInteger(item["trackFileId"], 0)
+                && item.Property("trackFileId", StringComparison.OrdinalIgnoreCase)?.Name is null or "trackFileId"
+                && item.Property("hasFile", StringComparison.OrdinalIgnoreCase)?.Name is null or "hasFile"
+                && item["hasFile"]?.Type is null or JTokenType.Boolean
+                && (!requireFileState || item["trackFileId"]?.Type == JTokenType.Integer
+                    && item.Property("hasFile", StringComparison.OrdinalIgnoreCase)?.Name == "hasFile"
+                    && item["hasFile"]?.Type == JTokenType.Boolean
+                    && (item.Value<int>("trackFileId") > 0) == item.Value<bool>("hasFile")), streamRows: !albumId.HasValue, ct: ct);
     }
 
     /// <summary>
@@ -297,14 +237,8 @@ public partial class LidarrClient : IArrActivityClient
         var request = new RestRequest($"/api/v1/queue/{id}", Method.Delete);
         AddApiKeyHeader(request);
 
-        request.AddQueryParameter("removeFromClient", removeFromClient.ToString().ToLower());
-        request.AddQueryParameter("blocklist", blocklist.ToString().ToLower());
-        request.AddQueryParameter("skipRedownload", skipRedownload.ToString().ToLowerInvariant());
-
-        var response = singleAttempt ? await ArrClientResponse.ExecuteOnceAsync(_client, request, ct)
-            : await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        if (throwOnFailure) ArrClientResponse.EnsureSuccess(response, $"DELETE queue/{id} (blocklist={blocklist})");
-        return response.IsSuccessful;
+        return await ArrClientResponse.DeleteQueueAsync(_client, request, id, removeFromClient, blocklist,
+            skipRedownload, throwOnFailure, singleAttempt, ct);
     }
 
     /// <summary>
@@ -353,18 +287,16 @@ public partial class LidarrClient : IArrActivityClient
     /// Get quality profiles
     /// </summary>
     public async Task<List<QualityProfile>> GetQualityProfilesAsync(CancellationToken ct = default)
+        => (await ReadQualityProfileInventoryAsync(ct)).RequireVerified();
+
+    internal async Task<ArrQualityProfileInventory> ReadQualityProfileInventoryAsync(CancellationToken ct)
     {
         var request = new RestRequest("/api/v1/qualityprofile", Method.Get);
         AddApiKeyHeader(request);
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<List<QualityProfile>>(response.Content) ?? new List<QualityProfile>();
-        }
-
-        return new List<QualityProfile>();
+        ArrClientResponse.EnsureSuccess(response, "GET qualityprofile");
+        return ArrQualityProfileInventory.Read(response);
     }
 
     public async Task<List<TrackFile>> GetTrackFilesByAlbumAsync(int albumId, CancellationToken ct = default)
@@ -375,12 +307,20 @@ public partial class LidarrClient : IArrActivityClient
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
 
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<List<TrackFile>>(response.Content) ?? new List<TrackFile>();
-        }
+        ArrClientResponse.EnsureSuccess(response, "GET /api/v1/trackfile");
+        return ArrCatalogInventory.Read<TrackFile>(response.Content, "track file", parentId: "albumId", expectedParent: albumId,
+            secondParentId: "artistId", additionalEvidence: ArrCatalogInventory.ValidFileMetadata);
+    }
 
-        return new List<TrackFile>();
+    internal async Task<List<TrackFile>> ReadTrackFilesByArtistAsync(int artistId, CancellationToken ct)
+    {
+        var request = new RestRequest("/api/v1/trackfile", Method.Get);
+        AddApiKeyHeader(request);
+        request.AddQueryParameter("artistId", artistId.ToString());
+
+        using var response = await ArrCatalogBody.FetchAsync(_client, request, "GET /api/v1/trackfile", ct);
+        return ArrCatalogInventory.Read<TrackFile>(response, "artist track file", parentId: "albumId",
+            secondParentId: "artistId", expectedSecondParent: artistId, additionalEvidence: ArrCatalogInventory.ValidFileMetadata, streamRows: true, ct: ct);
     }
 
     /// <summary>§6.7: Trigger a full library rescan (RescanArtist command)</summary>
@@ -461,6 +401,9 @@ public class LidarrAlbum
     [JsonProperty("artistId")]
     public int ArtistId { get; set; }
 
+    [JsonProperty("artist")]
+    public LidarrArtist? Artist { get; set; }
+
     [JsonProperty("monitored")]
     public bool Monitored { get; set; }
 
@@ -480,7 +423,7 @@ public class LidarrAlbum
 public class AlbumStatistics
 {
     [JsonProperty("trackFileCount")]
-    public int TrackFileCount { get; set; }
+    public int? TrackFileCount { get; set; }
 
     [JsonProperty("trackCount")]
     public int TrackCount { get; set; }
@@ -492,7 +435,7 @@ public class AlbumStatistics
     public long SizeOnDisk { get; set; }
 
     [JsonProperty("percentOfTracks")]
-    public double PercentOfTracks { get; set; }
+    public double? PercentOfTracks { get; set; }
 }
 
 public class WantedAlbumResponse
@@ -556,6 +499,9 @@ public class LidarrQueueItem
 
     [JsonProperty("outputPath")]
     public string? OutputPath { get; set; }
+
+    [JsonProperty("downloadClient")]
+    public string? DownloadClient { get; set; }
 }
 
 /// <summary>
@@ -587,6 +533,9 @@ public class TrackFile
     [JsonProperty("customFormats")]
     public List<CustomFormat>? CustomFormats { get; set; }
 
+    [JsonProperty("qualityCutoffNotMet")]
+    public bool? QualityCutoffNotMet { get; set; }
+
     [JsonProperty("customFormatScore")]
     public int? CustomFormatScore { get; set; }
 }
@@ -614,8 +563,13 @@ public class Track
     [JsonProperty("duration")]
     public int? Duration { get; set; }
 
+    private bool? _hasFile;
+
     [JsonProperty("hasFile")]
-    public bool HasFile { get; set; }
+    public bool HasFile { get => _hasFile ?? false; set => _hasFile = value; }
+
+    [JsonIgnore]
+    internal bool HasVerifiedFileState => _hasFile.HasValue && TrackFileId is >= 0 && HasFile == (TrackFileId > 0);
 
     [JsonProperty("trackFileId")]
     public int? TrackFileId { get; set; }

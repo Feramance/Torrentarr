@@ -51,7 +51,8 @@ downloads and live tailing without changing the stored log files.
 
 Arr catalogs include Radarr movies, Sonarr series/episodes, Lidarr artists/albums/tracks,
 and Readarr authors/books. Catalog responses use endpoint-specific pagination,
-filters and rollups; the WebUI adapters normalize these contracts. Arr links are
+filters and rollups. Catalog page sizes default to 50 and are clamped to 1–1000,
+including supported legacy page-size aliases. The WebUI adapters normalize these contracts. Arr links are
 resolved through the validated Arr open endpoint. Thumbnail responses reject HTML
 and cache validated image content; an unavailable image does not imply missing media.
 See [Arr views](arr-views.md) for workflows and [parity reference](../parity/contract-baseline.md)
@@ -69,14 +70,14 @@ POST `config` accepts dotted changed leaves and optional renames:
 ```json
 {
   "changes": {
-    "TorrentClient.seedbox.Maintenance.ErrorRecovery.Enabled": true,
+    "TorrentClient.seedbox.Maintenance.Operations.ErrorRecovery.Enabled": true,
     "TorrentClient.seedbox.Maintenance.Operations.OrphanScan.ExecutionMode": "manual"
   }
 }
 ```
 
 Partial changes retain unknown saved fields, unrelated values and redacted secrets.
-Canonical TorrentClient IDs and legacy qBit names remain supported. Validation errors
+All client configuration writes use `TorrentClient.<id>` dotted paths; old root qBit sections are migration inputs only. Validation errors
 return 400. Busy publication or interrupted rename recovery may return 409. A successful
 save can include an activation warning: the saved revision is durable but a worker/client
 needs attention. Do not repeat an already saved rename. Worker cycles adopt ordinary
@@ -95,7 +96,7 @@ The Maintenance sidebar group uses the existing `/web/maintenance/*` and `/api/m
 | --- | --- |
 | GET maintenance/status | Operation state, authorization, next run, active run |
 | GET maintenance/history | Recent runs; optional `limit` |
-| POST maintenance/preview | Inspect selected clients and any of the ten operations |
+| POST maintenance/preview | Inspect selected clients and any supported maintenance operation |
 | POST maintenance/apply | Apply a current preview; `authorizeOnce: true` permits one reviewed execution |
 | POST maintenance/arm | Deprecated: returns 410; save Automatic mode to enable scheduling |
 | POST maintenance/disarm | Deprecated: returns 410; save Manual mode to stop scheduling |
@@ -148,6 +149,6 @@ reads category inventories and makes no changes.
 
 ### Worker history
 
-`GET /web/history` (or `/api/history` on Host) returns persisted Arr worker actions and observed item changes. Optional filters are `worker` (exact instance name) and `type` (for example `search`, `import`, `torrent-removal`, `add`, `update`, `delete`, or `temp-profile`). `pageSize` defaults to 50 and accepts 1–100; pass the returned `nextCursor` as `cursor` for older entries. Responses contain `entries`, `workers` (including retained former workers), `types`, and `nextCursor`.
+`GET /web/history` (or `/api/history` on Host) returns persisted Arr worker actions, observed item changes, and native removal actions from Torrentarr and Maintenance. Optional filters are `worker` (exact instance name) and `type` (for example `search`, `import`, `media-validation`, `torrent-removal`, `add`, `update`, `delete`, or `temp-profile`). `pageSize` defaults to 50 and accepts 1–100; pass the returned `nextCursor` as `cursor` for older entries. Responses contain `entries`, `workers` (including retained former workers and application removal sources), `types`, and `nextCursor`.
 
-Entries distinguish worker-initiated actions from observed catalog changes, include outcomes and bounded details, and retain accepted commands as submitted until completion evidence is available. History starts collecting after upgrade and is retained according to `Settings.HistoryRetentionDays` (default 30 days).
+Entries distinguish worker-initiated actions, observed catalog changes, and application-initiated removals (`source: host`, related logs: `all`), include outcomes and bounded details, and retain accepted commands as submitted until completion evidence is available or the seven-day evidence window expires. A native `recheck` entry with `outcome: accepted` records only the client acknowledgement, without a completion timestamp or Arr command ID; it does not prove that the disk check finished. Older recheck acknowledgements are displayed with the same meaning. Explicit refusals are `failed` and an unconfirmed dispatch is `unknown`. History starts collecting after upgrade and is retained according to `Settings.HistoryRetentionDays` (default 30 days).

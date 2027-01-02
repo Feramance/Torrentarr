@@ -9,6 +9,7 @@ using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Database.Models;
 
@@ -17,7 +18,11 @@ namespace Torrentarr.Infrastructure.Services;
 /// <summary>Worker identity follows async calls, including calls through shared clients.</summary>
 public static class WorkerHistory
 {
-    private sealed record Context(IServiceScopeFactory Scopes, ILogger Logger, string Instance, string Loop, ArrInstanceConfig Config);
+    private sealed record SourceIdentity(string Server, string? ArrType)
+    {
+        public static SourceIdentity From(ArrInstanceConfig config) => new(ArrActivityTracking.ServerKey(config), config.Type);
+    }
+    private sealed record Context(IServiceScopeFactory Scopes, ILogger Logger, string Instance, string Loop, SourceIdentity Identity, bool Host = false);
     private static readonly AsyncLocal<Context?> Current = new();
     private sealed record Subject(string Type, string Id, string Title, string Reason, string RunId);
     private static readonly AsyncLocal<Subject?> CurrentSubject = new();
@@ -26,6 +31,14 @@ public static class WorkerHistory
         var previous = CurrentSubject.Value;
         CurrentSubject.Value = new(type, id, SafeText(title), SafeText(reason), runId);
         return new Release(() => CurrentSubject.Value = previous);
+    }
+    private sealed record RemovalAuthorization(string Client, string Hash, TorrentRemovalIntent Intent, bool? RegistrationLossRetirement, bool RegistrationCleanup);
+    private static readonly AsyncLocal<RemovalAuthorization?> CurrentRemoval = new();
+    internal static IDisposable ForRemoval(TorrentInfo target, TorrentRemovalIntent intent, RemovalDecision? decision, bool registrationCleanup = false)
+    {
+        var previous = CurrentRemoval.Value;
+        CurrentRemoval.Value = new(target.ClientInstanceId, target.Hash, intent, decision?.RegistrationLossRetirement, registrationCleanup);
+        return new Release(() => CurrentRemoval.Value = previous);
     }
     private static readonly AsyncLocal<bool> Catalog = new();
     private static readonly AsyncLocal<string?> ProfileOperation = new();
@@ -49,19 +62,30 @@ public static class WorkerHistory
         return new Release(() => Catalog.Value = previous);
     }
     private sealed record Activity(string Summary, DateTimeOffset At);
-    private sealed record Progress(Activity? Current, Activity? Last);
+    private sealed record Progress(SourceIdentity Identity, Activity? Current, Activity? Last);
     private static readonly ConcurrentDictionary<(string, string), Progress> ProgressByLoop = new();
     public static IDisposable Begin(IServiceScopeFactory scopes, ILogger logger, string instance, string loop, ArrInstanceConfig config)
     {
         var previous = Current.Value;
-        Current.Value = new(scopes, logger, instance, loop, config);
+        var identity = SourceIdentity.From(config);
+        Current.Value = new(scopes, logger, instance, loop, identity);
+        ProgressByLoop.AddOrUpdate((instance, loop), new Progress(identity, null, null),
+            (_, previousProgress) => previousProgress.Identity == identity ? previousProgress : new Progress(identity, null, null));
         return new Release(() => Current.Value = previous);
+    }
+    internal static IDisposable? BeginHostRemoval(IServiceScopeFactory? scopes, ILogger logger, bool maintenance)
+    {
+        if (scopes == null || Current.Value != null) return null;
+        Current.Value = new(scopes, logger, maintenance ? "Maintenance" : "Torrentarr", maintenance ? "maintenance" : "torrent",
+            new SourceIdentity("", null), Host: true);
+        return new Release(() => Current.Value = null);
     }
     private sealed class Release(Action release) : IDisposable { public void Dispose() => release(); }
 
-    public static WorkerLoopProgress Describe(string instance, string loop, WorkerLoopProgress progress)
+    public static WorkerLoopProgress Describe(string instance, string loop, WorkerLoopProgress progress, ArrInstanceConfig? settings)
     {
         var action = ProgressByLoop.GetValueOrDefault((instance, loop));
+        if (settings == null || action?.Identity != SourceIdentity.From(settings)) action = null;
         return progress with
         {
             CurrentAction = action?.Current?.Summary,
@@ -72,22 +96,28 @@ public static class WorkerHistory
     }
 
     public static async Task<Dictionary<(string, string), WorkerHistoryEvent>> LastActionsAsync(TorrentarrDbContext db,
-        IEnumerable<string> instances, CancellationToken ct = default)
+        IReadOnlyDictionary<string, ArrInstanceConfig> instances, CancellationToken ct = default)
     {
         var result = new Dictionary<(string, string), WorkerHistoryEvent>();
-        foreach (var instance in instances)
+        foreach (var (instance, settings) in instances)
+        {
+            var identity = SourceIdentity.From(settings);
             foreach (var loop in new[] { "search", "torrent" })
             {
-                var entry = await db.WorkerHistory.AsNoTracking().Where(e => e.Instance == instance && e.Loop == loop)
+                var entry = await db.WorkerHistory.AsNoTracking().Where(e => (e.ReconciliationInstance ?? e.Instance) == instance
+                        && e.Loop == loop && e.Server == identity.Server && e.ArrType == identity.ArrType)
                     .OrderByDescending(e => e.Id).FirstOrDefaultAsync(ct);
                 if (entry != null) result[(instance, loop)] = entry;
             }
+        }
         return result;
     }
 
     public static WorkerLoopProgress? RestoreLast(WorkerLoopProgress? progress, bool alive, string instance, string loop,
-        IReadOnlyDictionary<(string, string), WorkerHistoryEvent> last)
+        IReadOnlyDictionary<(string, string), WorkerHistoryEvent> last, bool progressSourceCurrent = true)
     {
+        if (!progressSourceCurrent && progress != null)
+            progress = progress with { CurrentAction = null, CurrentActionAt = null, LastAction = null, LastActionAt = null };
         var entry = last.GetValueOrDefault((instance, loop));
         if (progress == null && entry == null) return null;
         progress ??= new(alive ? "Running" : "Stopped", DateTimeOffset.UtcNow);
@@ -106,13 +136,15 @@ public static class WorkerHistory
     internal static bool IsRecording => Current.Value != null;
     internal static IDisposable Active(string summary)
     {
-        if (Current.Value is not { } context) return new Release(() => { });
+        if (Current.Value is not { Host: false } context) return new Release(() => { });
         var key = (context.Instance, context.Loop);
         var activity = new Activity(DiagnosticText.Safe(summary), DateTimeOffset.UtcNow);
-        var previous = ProgressByLoop.GetValueOrDefault(key)?.Current;
-        ProgressByLoop.AddOrUpdate(key, new Progress(activity, null), (_, value) => value with { Current = activity });
-        return new Release(() => ProgressByLoop.AddOrUpdate(key, new Progress(previous, activity),
-            (_, value) => value with { Current = previous, Last = value.Last ?? activity }));
+        var existing = ProgressByLoop.GetValueOrDefault(key);
+        var previous = existing?.Identity == context.Identity ? existing.Current : null;
+        ProgressByLoop.AddOrUpdate(key, new Progress(context.Identity, activity, null),
+            (_, value) => value.Identity == context.Identity ? value with { Current = activity } : value);
+        return new Release(() => ProgressByLoop.AddOrUpdate(key, new Progress(context.Identity, previous, activity),
+            (_, value) => value.Identity == context.Identity ? value with { Current = previous, Last = value.Last ?? activity } : value));
     }
 
     internal static Task RecordAsync(WorkerHistoryEvent entry) => RecordBatchAsync([entry]);
@@ -125,7 +157,9 @@ public static class WorkerHistory
         {
             entry.Instance = context.Instance;
             entry.Loop = context.Loop;
-            entry.Server = ArrActivityTracking.ServerKey(context.Config);
+            entry.Server = context.Identity.Server;
+            entry.ArrType = context.Identity.ArrType;
+            if (context.Host) entry.Source = "host";
             entry.Timestamp = now;
             entry.Summary = SafeText(entry.Summary);
             entry.SubjectId = SafeText(entry.SubjectId);
@@ -146,11 +180,15 @@ public static class WorkerHistory
                         return await db.SaveChangesAsync(token);
                     }
                     finally { db.ChangeTracker.Clear(); }
-                }, CancellationToken.None, context.Logger, issues, context.Instance);
+                }, CancellationToken.None, context.Logger, issues, context.Host ? "" : context.Instance,
+                    client: context.Host ? batch[0].ClientInstance : "");
             }
-            var activity = new Activity(entries[^1].Summary, now);
-            ProgressByLoop.AddOrUpdate((context.Instance, context.Loop), new Progress(null, activity),
-                (_, value) => value with { Last = activity });
+            if (!context.Host)
+            {
+                var activity = new Activity(entries[^1].Summary, now);
+                ProgressByLoop.AddOrUpdate((context.Instance, context.Loop), new Progress(context.Identity, null, activity),
+                    (_, value) => value.Identity == context.Identity ? value with { Last = activity } : value);
+            }
         }
         catch (SqliteWriteBusyException) { }
         catch (Exception ex)
@@ -166,12 +204,12 @@ public static class WorkerHistory
         return safe[..Math.Min(500, safe.Length)];
     }
 
-    internal sealed record RequestInfo(string Type, string SubjectType, string SubjectId, string Summary, string Details);
-    internal static RequestInfo? DescribeRequest(RestRequest request, bool torrent = false)
+    internal sealed record RequestInfo(string Type, string SubjectType, string SubjectId, string Summary, string Details, string? CommandName = null);
+    internal static RequestInfo? DescribeRequest(RestRequest request, string? client = null)
     {
         if (!IsRecording || request.Method is Method.Get or Method.Head or Method.Options) return null;
         var parts = request.Resource.Split('?', '#')[0].Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (torrent)
+        if (client != null)
         {
             if (!parts.Contains("torrents") || parts.Length == 0) return null;
             var operation = parts[^1];
@@ -191,6 +229,15 @@ public static class WorkerHistory
             var metadata = new Dictionary<string, string>();
             foreach (var parameter in request.Parameters.Where(p => p.Name is "deleteFiles" or "category" or "tags" or "priority" or "ratioLimit" or "seedingTimeLimit" or "inactiveSeedingTimeLimit" or "limit" or "value" or "enable"))
                 metadata[parameter.Name!] = SafeText(parameter.Value?.ToString() ?? "");
+            if (operation == "delete" && CurrentRemoval.Value is { } removal
+                && StringComparer.OrdinalIgnoreCase.Equals(client, removal.Client)
+                && StringComparer.OrdinalIgnoreCase.Equals(hash, removal.Hash))
+            {
+                metadata["intent"] = removal.Intent.ToString();
+                if (removal.RegistrationCleanup) metadata["trigger"] = "RegistrationCleanup";
+                if (removal.RegistrationLossRetirement is { } registrationLoss)
+                    metadata["registrationLossRetirement"] = registrationLoss ? "true" : "false";
+            }
             return new(type, "torrent", hash, $"{operation} · {SafeText(hash)}", JsonSerializer.Serialize(metadata));
         }
         if (parts.Length < 3) return null;
@@ -236,83 +283,129 @@ public static class WorkerHistory
             details["reason"] = subjectInfo.Reason;
         }
         if (Profile.Value is { } target) label = $"Profile {ProfileOperation.Value ?? "change"} · {subject} {id} → {target.After}";
-        return new(action, subject, id, label, details.ToString(Newtonsoft.Json.Formatting.None));
+        return new(action, subject, id, label, details.ToString(Newtonsoft.Json.Formatting.None), command.Length == 0 ? null : command);
     }
 
     private static string SafeOperation(RestRequest request)
         => DiagnosticText.Safe($"{request.Method} {request.Resource.Split('?', '#')[0]}");
 
+    // Inventory reads can race a user removing a torrent. Hold only that exact
+    // per-hash 404 until the inventory caller verifies absence on the same client.
+    private static readonly AsyncLocal<InventoryNotFoundObservation?> InventoryNotFound = new();
+    internal sealed class InventoryNotFoundObservation : IDisposable
+    {
+        private readonly InventoryNotFoundObservation? _previous = InventoryNotFound.Value;
+        private readonly string _client, _hash, _resource;
+        private FailureDiagnosis? _pending;
+        internal InventoryNotFoundObservation(string client, string hash, string resource)
+        {
+            _client = client; _hash = hash; _resource = resource;
+            InventoryNotFound.Value = this;
+        }
+        internal bool TryDefer(RestRequest request, string? client, FailureDiagnosis failure)
+        {
+            if (failure.HttpStatus != 404 || request.Method != Method.Get || client != _client
+                || request.Resource != _resource || !request.Parameters.Any(p => p.Name == "hash" && p.Value?.ToString() == _hash)) return false;
+            _pending = failure;
+            return true;
+        }
+        internal bool HasPendingNotFound => _pending != null;
+        internal void ConfirmAbsent() => _pending = null;
+        public void Dispose()
+        {
+            InventoryNotFound.Value = _previous;
+            if (_pending is { } failure) ReportDependencyFailure(failure);
+        }
+    }
+
+    private static void ReportDependencyFailure(FailureDiagnosis failure)
+    {
+        FailureObservation.Record(failure);
+        if (Current.Value == null) Serilog.Log.Warning("Dependency failure: {Dependency}; operation={Operation}; cause={Cause}; HTTP={Status}; transport={Transport}; retryAt={RetryAt}",
+            failure.Dependency, failure.Operation, failure.Cause, failure.HttpStatus, failure.TransportStatus, failure.RetryAt);
+        (Current.Value?.Logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance).LogWarning("Dependency failure: {Dependency}; operation={Operation}; cause={Cause}; confidence={Confidence}; HTTP={Status}; transport={Transport}; retryAt={RetryAt}",
+            failure.Dependency, failure.Operation, failure.Cause, failure.Confidence, failure.HttpStatus, failure.TransportStatus, failure.RetryAt);
+    }
+
     internal static async Task<RestResponse> ExecuteAsync(RestRequest request, Func<Task<RestResponse>> execute, string? client = null, CancellationToken ct = default)
     {
-        var info = DescribeRequest(request, torrent: client != null);
+        var info = DescribeRequest(request, client);
+        var submission = client == null ? ArrActivityTracking.PrepareCommand(request, info?.CommandName) : null;
         using var action = info == null ? null : Active(info.Summary);
         try
         {
             var response = await execute();
-            if (!ct.IsCancellationRequested && ResponseFailure.Diagnose(response, client == null ? "Arr" : "qBittorrent", SafeOperation(request)) is { } failure)
+            var completedToken = HttpRetryHelper.IsRead(request) ? ct : ConfigMutationGuard.DispatchedActionToken(ct);
+            if (!completedToken.IsCancellationRequested && ResponseFailure.Diagnose(response, client == null ? "Arr" : "qBittorrent", SafeOperation(request)) is { } failure)
             {
-                FailureObservation.Record(failure);
-                if (Current.Value == null) Serilog.Log.Warning("Dependency failure: {Dependency}; operation={Operation}; cause={Cause}; HTTP={Status}; transport={Transport}; retryAt={RetryAt}",
-                    failure.Dependency, failure.Operation, failure.Cause, failure.HttpStatus, failure.TransportStatus, failure.RetryAt);
-                (Current.Value?.Logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance).LogWarning("Dependency failure: {Dependency}; operation={Operation}; cause={Cause}; confidence={Confidence}; HTTP={Status}; transport={Transport}; retryAt={RetryAt}",
-                    failure.Dependency, failure.Operation, failure.Cause, failure.Confidence, failure.HttpStatus, failure.TransportStatus, failure.RetryAt);
+                if (InventoryNotFound.Value?.TryDefer(request, client, failure) != true) ReportDependencyFailure(failure);
             }
             else if (response.IsSuccessful) FailureObservation.Complete(client == null ? "Arr" : "qBittorrent", SafeOperation(request));
-            await RecordResponseAsync(info, response, client ?? "", ct.IsCancellationRequested, SafeOperation(request));
+            await RecordResponseAsync(info, response, client ?? "", completedToken.IsCancellationRequested, SafeOperation(request),
+                ArrActivityTracking.BindResponse(response, submission));
             return response;
         }
         catch (Exception ex)
         {
-            var failure = ex is OperationCanceledException && ct.IsCancellationRequested ? null
+            var failure = ex is MutationNotDispatchedException || ex is OperationCanceledException && ct.IsCancellationRequested ? null
                 : FailureDiagnostics.FromException(ex, client == null ? "Arr" : "qBittorrent", SafeOperation(request));
             if (failure != null) FailureObservation.Record(failure);
             var details = info == null ? null : JObject.Parse(info.Details);
             if (failure != null && details != null) details["failure"] = JObject.FromObject(failure);
+            var subject = info?.Type == "torrent-removal" ? null : CurrentSubject.Value;
             if (info != null) await RecordAsync(new()
             {
                 Type = info.Type,
-                SubjectType = CurrentSubject.Value?.Type ?? info.SubjectType,
-                SubjectId = CurrentSubject.Value?.Id ?? info.SubjectId,
+                SubjectType = subject?.Type ?? info.SubjectType,
+                SubjectId = subject?.Id ?? info.SubjectId,
                 RunId = CurrentSubject.Value?.RunId ?? "",
                 Summary = info.Summary,
                 Details = details!.ToString(Newtonsoft.Json.Formatting.None),
-                Outcome = "unknown",
+                Outcome = ex is MutationNotDispatchedException ? "skipped" : "unknown",
                 ClientInstance = client ?? ArrActivityTracking.ClientInstance
             });
             throw;
         }
     }
 
-    internal static async Task RecordResponseAsync(RequestInfo? info, RestResponse response, string client = "", bool cancelled = false, string? operation = null)
+    internal static async Task RecordResponseAsync(RequestInfo? info, RestResponse response, string client = "", bool cancelled = false, string? operation = null, ArrActivityTracking.CommandSubmission? submission = null)
     {
         if (info == null) return;
         int? commandId = null;
         if (info.SubjectType == "command" && response.IsSuccessful)
-        {
-            try { commandId = JObject.Parse(response.Content ?? "{}")["id"]?.Value<int>(); }
-            catch (Exception) { /* A missing receipt is an uncertain result, not completion. */ }
-            if (commandId is <= 0) commandId = null;
-        }
+            commandId = ArrCommandReceipt.ReadId(response.Content);
         var outcome = response.IsSuccessful ? info.SubjectType == "command" ? commandId.HasValue ? "submitted" : "unknown" : "completed"
             : response.ResponseStatus != ResponseStatus.Completed || (int)response.StatusCode == 0 ? "unknown" : "failed";
+        if (info.Type == "recheck" && response.IsSuccessful) outcome = "accepted";
+        if (info.Type is "torrent-removal" or "recheck" && !response.IsSuccessful)
+            outcome = ResponseFailure.IsExplicitMutationRefusal(response) ? "failed" : "unknown";
         if (info.Type == "torrent-add" && response.IsSuccessful && response.Content != "Ok.") outcome = "failed";
         var details = JObject.Parse(info.Details);
         details["httpStatus"] = (int)response.StatusCode;
         if (!cancelled && ResponseFailure.Diagnose(response, client.Length == 0 ? "Arr" : "qBittorrent", operation ?? info.Type) is { } failure)
             details["failure"] = JObject.FromObject(failure);
         if (outcome is "failed" or "unknown") details["responseStatus"] = response.ResponseStatus.ToString();
+        // The native deletion target and actual manual-import torrent are authoritative
+        // even when a command was invoked from another subject's workflow.
+        var subject = info.Type == "torrent-removal" ? null : CurrentSubject.Value;
+        var importHash = info.Type == "import" && info.SubjectType == "command" ? ArrActivityTracking.TorrentHash : "";
         await RecordAsync(new()
         {
             Type = info.Type,
-            SubjectType = CurrentSubject.Value?.Type ?? info.SubjectType,
-            SubjectId = CurrentSubject.Value?.Id ?? info.SubjectId,
+            SubjectType = importHash.Length > 0 ? "torrent" : subject?.Type ?? info.SubjectType,
+            SubjectId = importHash.Length > 0 ? importHash : subject?.Id ?? info.SubjectId,
             RunId = CurrentSubject.Value?.RunId ?? "",
             Summary = info.Summary,
             Details = details.ToString(Newtonsoft.Json.Formatting.None),
             Outcome = outcome,
             ClientInstance = client.Length > 0 ? client : ArrActivityTracking.ClientInstance,
             CommandId = commandId,
-            SubmittedAt = commandId.HasValue ? DateTimeOffset.UtcNow.ToUnixTimeSeconds() : null,
+            SubmittedAt = commandId.HasValue ? submission?.SubmittedAt ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds() : null,
+            SubmissionId = commandId.HasValue ? submission?.Id : null,
+            CommandName = commandId.HasValue ? submission?.Name : null,
+            NativeQueuedAt = commandId.HasValue ? submission?.NativeQueuedAt : null,
+            TorrentAddedOn = commandId.HasValue ? submission?.TorrentAddedOn : null,
+            ClientEndpointBinding = commandId.HasValue ? submission?.ClientEndpointBinding : null,
             CompletedAt = outcome == "completed" ? DateTimeOffset.UtcNow : null
         });
     }
@@ -340,7 +433,13 @@ public static class WorkerHistory
             if (!types.TryGetValue(entry.Metadata.ClrType, out var type)) continue;
             var instance = entry.Properties.FirstOrDefault(p => p.Metadata.Name == "ArrInstance")?.CurrentValue?.ToString();
             if (instance != Current.Value!.Instance) continue;
-            var changes = entry.Properties.Where(p => fields.Contains(p.Metadata.Name) && (entry.State != EntityState.Modified || !Equals(p.OriginalValue, p.CurrentValue)))
+            var changes = entry.Properties.Where(p =>
+                    (fields.Contains(p.Metadata.Name)
+                        || (entry.Metadata.ClrType == typeof(AlbumFilesModel) || entry.Metadata.ClrType == typeof(BookFilesModel))
+                            && entry.State == EntityState.Modified
+                            && p.Metadata.Name == "Reason" && p.OriginalValue is SonarrSearchScope.FileMetadataUnavailable
+                            && p.CurrentValue is string reason && reason != SonarrSearchScope.FileMetadataUnavailable)
+                    && (entry.State != EntityState.Modified || !Equals(p.OriginalValue, p.CurrentValue)))
                 .ToDictionary(p => p.Metadata.Name, p => new { before = entry.State == EntityState.Added ? null : BoundedValue(p.OriginalValue), after = entry.State == EntityState.Deleted ? null : BoundedValue(p.CurrentValue) });
             if (entry.State == EntityState.Modified && changes.Count == 0) continue;
             var action = entry.State == EntityState.Added ? "add" : entry.State == EntityState.Deleted ? "delete" : "update";

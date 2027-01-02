@@ -1,4 +1,6 @@
 using FluentAssertions;
+using Moq;
+using Torrentarr.Core.Interfaces;
 using Microsoft.Extensions.Logging.Abstractions;
 using System.Net.Sockets;
 using Torrentarr.Core.Configuration;
@@ -119,6 +121,38 @@ public class ConnectivityServiceTests
 
         result.Should().BeFalse();
         svc.IsConnected.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task IsConnectedAsync_HealthyClientDoesNotWaitForUnavailableSibling()
+    {
+        var unavailable = new Mock<ITorrentClient>();
+        var healthy = new Mock<ITorrentClient>();
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        unavailable.Setup(c => c.GetVersionAsync(It.IsAny<CancellationToken>())).Returns(async (CancellationToken ct) =>
+        {
+            try { await Task.Delay(Timeout.InfiniteTimeSpan, ct); }
+            catch (OperationCanceledException) { cancelled.TrySetResult(); throw; }
+            return "";
+        });
+        healthy.Setup(c => c.GetVersionAsync(It.IsAny<CancellationToken>())).ReturnsAsync("5.3.0");
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(x => x.GetAllClients()).Returns(new Dictionary<string, ITorrentClient>
+        { ["unavailable"] = unavailable.Object, ["healthy"] = healthy.Object });
+        var service = new ConnectivityService(NullLogger<ConnectivityService>.Instance, registry.Object, new(),
+            (_, _) => throw new InvalidOperationException("Host probes should not be needed"));
+
+        (await service.IsQBittorrentReachableAsync().WaitAsync(TimeSpan.FromSeconds(2))).Should().BeTrue();
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    [Fact]
+    public async Task IsConnectedAsync_OneThrowingHostDoesNotPreventTheNextProbe()
+    {
+        var cfg = new TorrentarrConfig { Settings = { PingURLS = ["first.invalid", "second.invalid"] } };
+        var service = CreateService(cfg, (host, _) => host == "first.invalid"
+            ? throw new IOException("probe failed") : Task.FromResult(true));
+        (await service.IsConnectedAsync()).Should().BeTrue();
     }
 
     [Fact]

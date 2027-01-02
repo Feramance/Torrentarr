@@ -6,62 +6,10 @@
     {
       "app_slug": "github-actions",
       "name": "Check external documentation links"
-    },
-    {
-      "app_slug": "github-actions",
-      "name": "pre-commit-autofix"
     }
   ],
-  "category_required": {
-    "docs": [
-      {
-        "app_slug": "github-actions",
-        "name": "Build documentation"
-      },
-      {
-        "app_slug": "github-actions",
-        "name": "Check internal documentation links"
-      }
-    ]
-  },
-  "category_required_patterns": {
-    "ambiguous": [
-      {
-        "app_slug": "github-actions",
-        "pattern": "^Analyze \\(.*\\)$"
-      }
-    ],
-    "bug_fix": [
-      {
-        "app_slug": "github-actions",
-        "pattern": "^Analyze \\(.*\\)$"
-      }
-    ],
-    "ci": [
-      {
-        "app_slug": "github-actions",
-        "pattern": "^Analyze \\(.*\\)$"
-      }
-    ],
-    "feature": [
-      {
-        "app_slug": "github-actions",
-        "pattern": "^Analyze \\(.*\\)$"
-      }
-    ],
-    "other": [
-      {
-        "app_slug": "github-actions",
-        "pattern": "^Analyze \\(.*\\)$"
-      }
-    ],
-    "refactor": [
-      {
-        "app_slug": "github-actions",
-        "pattern": "^Analyze \\(.*\\)$"
-      }
-    ]
-  },
+  "category_required": {},
+  "category_required_patterns": {},
   "default_branch": "master",
   "fork_rules": {
     "inapplicable": [
@@ -82,22 +30,9 @@
     },
     {
       "app_slug": "github-actions",
-      "name": "lint"
-    },
-    {
-      "app_slug": "github-actions",
-      "name": "pre-commit"
+      "name": "CI gate"
     }
   ],
-  "required_patterns": [
-    {
-      "app_slug": "github-actions",
-      "pattern": "^build \\(.*\\)$"
-    },
-    {
-      "app_slug": "github-actions",
-      "pattern": "^Build and push Docker image \\(PR\\)$"
-    }
-  ],
+  "required_patterns": [],
   "schema_version": 1
 }

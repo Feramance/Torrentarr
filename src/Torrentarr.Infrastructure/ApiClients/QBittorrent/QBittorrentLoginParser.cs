@@ -18,15 +18,15 @@ internal static class QBittorrentLoginParser
         cookieHeader = null;
         var body = content?.Trim() ?? "";
 
-        if (body.Equals("Fails.", StringComparison.OrdinalIgnoreCase))
-        {
-            failureReason = "qBittorrent rejected credentials (Fails.)";
-            return false;
-        }
-
         if (statusCode < 200 || statusCode > 299)
         {
             failureReason = $"HTTP {statusCode}";
+            return false;
+        }
+
+        if (body.Equals("Fails.", StringComparison.OrdinalIgnoreCase))
+        {
+            failureReason = "qBittorrent rejected credentials (Fails.)";
             return false;
         }
 
@@ -35,7 +35,7 @@ internal static class QBittorrentLoginParser
         {
             failureReason = cookies.Count == 0
                 ? "no Set-Cookie on login response"
-                : $"no SID/QBT_SID cookie (got: {string.Join(", ", cookies.Select(c => c.Name))})";
+                : "no SID/QBT_SID cookie";
             return false;
         }
 
