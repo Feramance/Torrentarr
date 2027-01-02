@@ -70,6 +70,8 @@ internal sealed class ImportPlanReceipt
     public string? PolicyFingerprint { get; set; }
     public bool AwaitingInitialPayloadProof { get; set; }
     public bool QueueRejectionReconciled { get; set; }
+    [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)]
+    public bool MediaRejectionReconciled { get; set; }
     public bool NativePathKeys { get; set; }
     public string State { get; set; } = "blocked";
     public List<ImportPlanFile> Files { get; set; } = [];
@@ -114,7 +116,8 @@ internal sealed class ImportPlanReceipt
         var expected = value.Files.Any(file => file.State == "pending") ? "pending"
             : value.Files.Count > 0 && value.Files.All(file => file.State == "confirmed") ? "confirmed"
             : value.Files.Any(file => file.State == "confirmed") ? "partial" : "blocked";
-        if (expected != value.State || value.QueueRejectionReconciled && !value.IsUndispatchedBlockedPlan())
+        if (expected != value.State || value.QueueRejectionReconciled && !value.IsUndispatchedBlockedPlan()
+            || value.MediaRejectionReconciled && !value.IsUndispatchedMediaRejectionPlan())
             throw new InvalidDataException("Import plan outcome is inconsistent with its files.");
         return value;
     }
@@ -132,7 +135,12 @@ internal sealed class ImportPlanReceipt
         .Concat(Files.SelectMany(file => new[] { file.Path, file.OwnedPath, file.NativeOwnedPath, file.MappedHistorySource?.DroppedPath }))
         .Any(ArrImportService.IsAmbiguousLegacyPath));
 
-    internal bool IsReconciledQueueRejection(TorrentInfo torrent) => QueueRejectionReconciled && IsUndispatchedBlockedPlan() && !LegacyPathRisk(torrent)
+    internal bool IsReconciledQueueRejection(TorrentInfo torrent) => QueueRejectionReconciled && ReconciledRejectionIdentity(torrent);
+    internal bool IsUndispatchedMediaRejectionPlan() => IsUndispatchedBlockedPlan()
+        && Files.All(file => file.SubmissionId == null && !file.ExternalHistoryConfirmed && file.CurrentContentProof == null);
+    internal bool IsReconciledMediaRejection(TorrentInfo torrent) => MediaRejectionReconciled
+        && IsUndispatchedMediaRejectionPlan() && ReconciledRejectionIdentity(torrent);
+    private bool ReconciledRejectionIdentity(TorrentInfo torrent) => IsUndispatchedBlockedPlan() && !LegacyPathRisk(torrent)
         && AddedOn == torrent.AddedOn && ClientEndpointBinding is { Length: 64 } && ClientEndpointBinding == torrent.EndpointBinding
         && Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase) && Client.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
         && ArrImportService.ImportPathEquals(ContentPath, torrent.ContentPath)
@@ -151,6 +159,7 @@ internal sealed class ImportPlanReceipt
                 if (receipt.AddedOn != torrent.AddedOn) continue;
                 if (receipt.LegacyPathRisk(torrent) || receipt.RequiresConfirmedNativeMigration(torrent)) return true;
                 if (configuredQueueRejection && receipt.IsReconciledQueueRejection(torrent)) continue;
+                if (intent == TorrentRemovalIntent.RejectedByAllowlist && receipt.IsReconciledMediaRejection(torrent)) continue;
                 if ((!allowUnconfirmedImport && receipt.State != "confirmed") || intent is TorrentRemovalIntent.StalledDownload
                     or TorrentRemovalIntent.RejectedByAllowlist or TorrentRemovalIntent.RejectedByCustomFormat or TorrentRemovalIntent.UnregisteredDownload)
                     return true;
@@ -387,7 +396,7 @@ public partial class ArrImportService
                     // replacement can itself be reconciled if fresh history still proves no import.
                     item.Decision.HistoryFenceFromRejectedPayload = earlier.State == "blocked" && earlier.SubmittedAt == 0
                         && earlier.CommandId == null && !earlier.MoveSourceConfirmed && earlier.MappedHistorySource == null
-                        && (receipt!.QueueRejectionReconciled || earlier.HistoryFenceFromRejectedPayload);
+                        && (receipt!.QueueRejectionReconciled || receipt.MediaRejectionReconciled || earlier.HistoryFenceFromRejectedPayload);
                 }
                 else if (same && receipt!.State == "confirmed" && item.Decision.OwnedPath.Length > 0)
                     item.Decision.HistoryNotBefore = reviewedAt + 1;
@@ -682,6 +691,7 @@ public partial class ArrImportService
             : receipt.Files.Any(file => file.State == "confirmed") ? "partial" : "blocked";
         if (receipt.State == "confirmed") receipt.AwaitingInitialPayloadProof = false;
         if (!receipt.IsUndispatchedBlockedPlan()) receipt.QueueRejectionReconciled = false;
+        if (!receipt.IsUndispatchedMediaRejectionPlan()) receipt.MediaRejectionReconciled = false;
     }
 
     private static Task RecordImportPlanAsync(TorrentInfo torrent, ImportPlanReceipt receipt, string outcome) => WorkerHistory.RecordAsync(new()
@@ -926,7 +936,7 @@ public partial class ArrImportService
         if (pending.Count == 0) return false;
         var shared = _sharedFilters?.Capture(arr.Torrent);
         var scan = TorrentContentScan.ReadSettled(_dbContext, torrent, TorrentContentScan.Policy(_config, torrent, arr.Torrent, shared));
-        return scan?.Files.Any(file => pending.Contains(file.Index) && file.NativeVersion != null && file.Verdict is "valid" or "invalid") == true;
+        return scan?.Files.Any(file => pending.Contains(file.Index) && file.NativeVersion != null && file.ProbeRevision == TorrentContentScan.CurrentProbeRevision && file.Verdict is "valid" or "invalid") == true;
     }
 
     private async Task<List<PreparedImport>> PrepareImportFilesAsync(TorrentInfo torrent, ArrInstanceConfig arr, IArrImportClient client,

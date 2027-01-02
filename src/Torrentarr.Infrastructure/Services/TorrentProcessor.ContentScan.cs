@@ -14,7 +14,7 @@ public partial class TorrentProcessor
         => TorrentContentScan.Policy(_config, torrent, cfg, shared);
 
     private async Task<TorrentContentScan.Scan?> EnsureContentScanAsync(TorrentInfo torrent, ITorrentClient client,
-        TorrentConfig? cfg, CancellationToken ct, IReadOnlyList<TorrentFileRecord>? files = null, SharedFileFilterService.View? shared = null)
+        TorrentConfig? cfg, CancellationToken ct, IReadOnlyList<TorrentFileRecord>? files = null, SharedFileFilterService.View? shared = null, bool requireCurrentProbeRevision = false)
     {
         if (_mediaValidation == null || !TorrentContentScan.Complete(torrent)) return null;
         shared ??= cfg == null ? null : CaptureSharedFilters(cfg);
@@ -23,8 +23,20 @@ public partial class TorrentProcessor
         var previous = TorrentContentScan.ReadSettled(_dbContext, torrent, policy, files);
         if (previous is { CheckedAt: not null })
         {
-            await ReconcileContentScanIssueAsync(torrent, previous, ct);
-            return previous;
+            // Old probe formats are not proof for a new import/rejection action. Do not
+            // re-probe already imported historical torrents just because recognition rules changed.
+            if (requireCurrentProbeRevision && previous.Files.Any(file => file.Priority > 0 && file.Downloaded
+                    && MediaValidationService.RequiresProbe(file.Name) && file.Verdict is "valid" or "invalid"
+                    && file.ProbeRevision != TorrentContentScan.CurrentProbeRevision))
+            {
+                await TorrentContentScan.InvalidateAsync(_dbContext, torrent, previous, ct);
+                previous = TorrentContentScan.ReadSettled(_dbContext, torrent, policy, files);
+            }
+            else
+            {
+                await ReconcileContentScanIssueAsync(torrent, previous, ct);
+                return previous;
+            }
         }
         FileFilterMatcher? matcher;
         try { matcher = cfg == null ? null : new FileFilterMatcher(cfg); }
@@ -98,6 +110,6 @@ public partial class TorrentProcessor
         var eligible = scan.Files.Where(file => file.Priority > 0 && file.Downloaded && file.LocalExclusion == null
             && file.SharedExclusion == null && ArrImportService.IsImportMedia(file.Name, arrType.ToLowerInvariant())).ToArray();
         return scan.CheckedAt.HasValue && eligible.Length > 0 && eligible.All(file => MediaValidationService.RequiresProbe(file.Name)
-            && file.Verdict == "invalid" && file.NativeVersion != null);
+            && file.Verdict == "invalid" && file.NativeVersion != null && file.ProbeRevision == TorrentContentScan.CurrentProbeRevision);
     }
 }

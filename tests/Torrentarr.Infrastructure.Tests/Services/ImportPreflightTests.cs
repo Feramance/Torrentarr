@@ -1220,6 +1220,51 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BlockedUndispatchedPlanCanReconcileMediaRejectionOnlyWithoutImportHistory(bool imported)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("episode.mkv", [1], 1000, 1100);
+        await Service().TriggerImportAsync(_torrent, "media");
+        Receipt().IsUndispatchedMediaRejectionPlan().Should().BeTrue();
+        _queueClear = true;
+        if (imported) _history = [ImportEvent(1, "episode.mkv")];
+        var reconciled = await Service().VerifyInactiveForContentRejectionAsync(_torrent, "media");
+        reconciled.Should().Be(!imported);
+        Receipt().MediaRejectionReconciled.Should().Be(!imported);
+        ImportRescueReceipt.BlocksRemoval(_db, _torrent, TorrentRemovalIntent.RejectedByAllowlist).Should().Be(imported);
+        ImportRescueReceipt.BlocksRemoval(_db, _torrent, TorrentRemovalIntent.StalledDownload).Should().BeTrue();
+        _posts.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExternalImportHistoryRemainsConfirmedWhenSourceLaterFailsMediaProbe(bool badWasImported)
+    {
+        AddEpisode("good.mkv", [1], 1000, 900);
+        AddEpisode("bad.mkv", [2], 1000, 900);
+        _torrent.EndpointBinding = new string('A', 64);
+        _torrent.Size = _torrent.TotalSize = 8; _torrent.ReportedDownloadPath = "";
+        _resources["remotepathmapping"] = new JArray(new JObject
+        { ["host"] = "fixture", ["remotePath"] = "/downloads", ["localPath"] = "/arr" });
+        var media = new Mock<IMediaValidationService>(); media.SetupGet(m => m.IsFFprobeAvailable).Returns(true);
+        media.Setup(m => m.ValidateFileAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((string path, CancellationToken _) =>
+            path.EndsWith("good.mkv") ? new MediaValidationResult { IsValid = true, IsMediaFile = true }
+                : new MediaValidationResult { Failure = FailureDiagnostics.Create("ffprobe", "validate media", "media-rejected") });
+        var policy = TorrentContentScan.Policy(_config, _torrent, _config.ArrInstances["Arr"].Torrent, null);
+        await TorrentContentScan.InspectAsync(_db, _torrent, _client.Object, media.Object, policy,
+            name => Path.Combine(_root, name), _ => (null, null), _ => Task.FromResult(true), default, clock: _clock);
+        _queueClear = true;
+        _history = badWasImported ? [ImportEvent(1, "good.mkv"), ImportEvent(2, "bad.mkv")] : [ImportEvent(1, "good.mkv")];
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, clock: _clock, mediaValidation: media.Object);
+        (await service.IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        Receipt().Files.Should().HaveCount(badWasImported ? 2 : 1).And.OnlyContain(file => file.State == "confirmed");
+        _posts.Should().BeEmpty();
+    }
+
+    [Theory]
     [InlineData("invalid")]
     [InlineData("pending")]
     public async Task VerifiedMediaGateSubmitsOnlyValidSiblingAndNeverInvalidOrUnverifiedFile(string sibling)

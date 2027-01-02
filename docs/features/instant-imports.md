@@ -20,8 +20,8 @@ With Torrentarr's instant imports:
 1. qBittorrent finishes downloading
 2. **Torrentarr detects completion instantly** (within seconds)
 3. Torrentarr classifies the native torrent files and probes completed audio/video payloads once per torrent incarnation.
-4. Torrentarr triggers Arr import (`Downloaded*Scan`).
-5. With `Torrent.AutoDelete`, confirmed no-valid-content results may trigger protected cleanup; unavailable evidence never authorizes removal.
+4. Torrentarr submits only eligible, verified files through Arr’s per-file `ManualImport` command. Valid siblings are preserved; invalid files are omitted, and inconclusive files remain pending.
+5. If all eligible media definitively fail validation, no import is submitted. With `Torrent.AutoDelete`, this can trigger protected cleanup after checking current native, Arr and tracker evidence; unavailable evidence never authorizes removal.
 
 ---
 
@@ -36,11 +36,11 @@ graph TD
     C --> D{Managed by Arr?}
     D -->|Yes| E[Reuse or complete native content scan]
     D -->|No| Z[No Arr import]
-    E --> G[Trigger import command]
-    G --> I[Arr imports]
-    G --> H{AutoDelete and no valid content confirmed?}
-    H -->|Yes| J[Protected cleanup]
-    H -->|No or unknown| K[Preserve payload]
+    E --> H{Media evidence}
+    H -->|Valid eligible files| G[Submit per-file ManualImport]
+    G --> I[Arr imports valid files]
+    H -->|All eligible files definitively invalid and AutoDelete| J[Protected cleanup]
+    H -->|Unknown or cleanup disabled| K[Preserve payload]
 ```
 
 ---
@@ -232,7 +232,7 @@ ImportMode = "Copy"
 
 ### FFprobe Validation
 
-Enable pre-import file validation:
+FFprobe is used for pre-import media validation. The updater setting controls binary updates, not whether validation is required:
 
 ```toml
 [Settings]
@@ -240,19 +240,7 @@ Enable pre-import file validation:
 FFprobeAutoUpdate = true
 ```
 
-**When enabled:**
-
-- Torrentarr validates media files before triggering import
-- Invalid/corrupt files are rejected
-- Automatic re-search for valid releases
-
-**When disabled:**
-
-- Files imported without validation
-- Faster imports (no validation delay)
-- Risk of importing fake/corrupt files
-
-**Recommendation:** Keep enabled for quality assurance.
+Torrentarr validates completed eligible audio/video files before submitting them. Binary unavailability, incomplete data and inconclusive probe results defer import instead of proving invalid content. For supported partial single-file torrents, Torrentarr may recognize media earlier using a bounded, piece-hash-verified native prefix. This preliminary positive result neither marks the lifetime scan complete nor authorizes rejection. Definitive rejection requires completed native evidence; valid siblings are not rejected.
 
 ---
 

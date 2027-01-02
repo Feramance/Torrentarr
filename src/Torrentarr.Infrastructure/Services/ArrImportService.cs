@@ -348,6 +348,7 @@ public partial class ArrImportService : IArrImportService
                 if (!priorFiles.TryAdd(prior.OwnedPath, prior)) return false;
         }
         var decisions = new List<(ImportPlanFile File, FileInfo? Info)>();
+        var invalidUnconfirmed = new HashSet<ImportPlanFile>();
         var historyItems = IndexExternalImportHistory(history);
         var scan = TorrentContentScan.ReadSettled(_dbContext, torrent, TorrentContentScan.Policy(_config, torrent, arr.Torrent, filters), files);
         foreach (var file in files)
@@ -359,8 +360,8 @@ public partial class ArrImportService : IArrImportService
                 && owned != root || file.Progress != 1 || !seen.Add(owned)) return false;
             var local = settings.Maintenance.PathMappings.Count > 0 ? mapper.Resolve(raw, settings.Maintenance.PathMappings)
                 : new PathMappingResult(raw, LocalRoot: torrent.SavePath);
-            if (priorFiles?.GetValueOrDefault(owned)?.State != "confirmed"
-                && VerifiedMediaVerdict(scan, file, local, mapper) == TorrentContentScan.ImportVerdict.Invalid) continue;
+            var definitivelyInvalid = priorFiles?.GetValueOrDefault(owned)?.State != "confirmed"
+                && VerifiedMediaVerdict(scan, file, local, mapper) == TorrentContentScan.ImportVerdict.Invalid;
             // Without a local mapping, a remote native source can still prove selection and history.
             // Never downgrade a configured mapping or a mismatched readable local payload.
             var nativeOnly = settings.Maintenance.PathMappings.Count == 0
@@ -393,6 +394,7 @@ public partial class ArrImportService : IArrImportService
                 decision.HistoryNotBefore = Math.Max(prior.SubmittedAt, prior.HistoryNotBefore);
             receipt.Files.Add(decision);
             decisions.Add((decision, info));
+            if (definitivelyInvalid) invalidUnconfirmed.Add(decision);
         }
 
         VerifiedImportMapping? mapping = null;
@@ -414,7 +416,20 @@ public partial class ArrImportService : IArrImportService
                     mappedHistory = mapping == null ? null : IndexMappedHistoryPaths(_config, torrent, receipt, mapping, files);
                     mappingChecked = true;
                 }
-                if (mappedHistory == null || !TryConfirmExternalHistory(historyItems, evidence, decision, mapping, mappedHistory, historyObservedAt)) continue;
+                if (mappedHistory == null || !TryConfirmExternalHistory(historyItems, evidence, decision, mapping, mappedHistory, historyObservedAt))
+                {
+                    // A current media rejection cannot erase a genuine earlier import, including
+                    // one performed directly by Arr. Only omit an invalid unsubmitted selection
+                    // when the complete history has no candidate for any verified native alias.
+                    if (invalidUnconfirmed.Contains(decision) && mappedHistory != null
+                        && mappedHistory.Aliases.TryGetValue(decision.OwnedPath, out var aliases)
+                        && !ExternalHistoryAt(historyItems, decision, aliases).Any()
+                        && history.All(item => item["data"] is JObject data && data["droppedPath"] is JValue { Type: JTokenType.String, Value: string path }
+                            && QueuePayloadPath(path) is { } dropped && mappedHistory.CanonicalOwners.TryGetValue(NormalizeQueueAlias(dropped), out var source)
+                            && source != null && source != decision.OwnedPath))
+                        receipt.Files.Remove(decision);
+                    continue;
+                }
             }
             if (priorFiles?.Remove(decision.OwnedPath, out var prior) == true
                 && (decision.PayloadStamp != prior.PayloadStamp || !prior.MediaIds.ToHashSet().SetEquals(decision.MediaIds)

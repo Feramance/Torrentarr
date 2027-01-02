@@ -159,7 +159,47 @@ public partial class ArrImportService
         var instance = CategoryRoutingHelper.FindArrForProcessingCategory(_config, category);
         if (instance == null || !_config.ArrInstances.TryGetValue(instance, out var arr)
             || !CategoryRoutingHelper.MatchesArrProcessingRoute(_config, arr, torrent)) return false;
-        return await IsImportInactiveAsync(_config, arr, torrent, ct, includeSecondary: true, registry: _qbitManager);
+        if (!_dbContext.Database.IsSqlite() || !_config.IsOperationCurrent() || !TorrentLibraryIdentity.IsBound(torrent)
+            || ImportReceiptScope.HasConflictingLegacyRows(_dbContext, torrent, "import-plan")) return false;
+        var key = ImportReceiptScope.ResolveKey(_dbContext, torrent, arr, "import-plan");
+        var raw = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefaultAsync(ct);
+        var plan = raw == null ? null : ImportPlanReceipt.Parse(raw);
+        if (plan?.AddedOn != torrent.AddedOn) plan = null;
+        if (plan != null && (!HasImportReceiptScope(plan, torrent, instance, arr) || plan.ClientEndpointBinding != torrent.EndpointBinding
+            || !plan.IsUndispatchedMediaRejectionPlan() || plan.LegacyPathRisk(torrent))) return false;
+        // An old blocked decision is not a recorded dispatch. Reconcile only exact, independently
+        // undispatched evidence after checking current Arr history and all associated import queues.
+        if (await TorrentLibraryIdentity.UnverifiedImportRows(_dbContext, torrent).AsNoTracking().AnyAsync(ct)
+            || await TorrentLibraryIdentity.IncarnationRows(_dbContext, torrent).AsNoTracking().AnyAsync(row => row.Imported
+                || row.ImportSubmittedAt != null || row.AutoDeletePendingAddedOn != null, ct)
+            || await HasRecordedImportOperationAsync(torrent, ct)
+            || !await IsImportInactiveAsync(_config, arr, torrent, ct, includeSecondary: true, registry: _qbitManager)
+            ) return false;
+        var paths = new string?[] { torrent.ContentPath }.Concat(plan?.Files.SelectMany(file => new[] { file.Path, file.OwnedPath }) ?? []).ToArray();
+        foreach (var integration in RemovalImportIntegrations(_config, torrent))
+            if (!await HasNoQueueRejectionImportHistoryAsync(integration, torrent, paths, ct)) return false;
+        if (!await IsImportInactiveAsync(_config, arr, torrent, ct, includeSecondary: true, registry: _qbitManager)
+            || !_config.IsOperationCurrent()) return false;
+        using (ConfigMutationGuard.EnterActionAdmission(ct))
+        {
+            await using var transaction = await _dbContext.Database.BeginTransactionAsync(ct);
+            if (!_config.IsOperationCurrent() || await HasRecordedImportOperationAsync(torrent, ct)
+                || await TorrentLibraryIdentity.UnverifiedImportRows(_dbContext, torrent).AsNoTracking().AnyAsync(ct)
+                || await TorrentLibraryIdentity.IncarnationRows(_dbContext, torrent).AsNoTracking().AnyAsync(row => row.Imported
+                    || row.ImportSubmittedAt != null || row.AutoDeletePendingAddedOn != null, ct)) return false;
+            if (await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefaultAsync(ct) != raw)
+                return false;
+            if (plan != null && !plan.MediaRejectionReconciled)
+            {
+                plan.MediaRejectionReconciled = true;
+                var reconciled = JsonConvert.SerializeObject(plan);
+                if (await _dbContext.MaintenanceState.Where(row => row.Key == key && row.Data == raw)
+                    .ExecuteUpdateAsync(set => set.SetProperty(row => row.Data, reconciled), ct) != 1) return false;
+            }
+            if (ImportRescueReceipt.BlocksRemoval(_dbContext, torrent, TorrentRemovalIntent.RejectedByAllowlist)) return false;
+            await transaction.CommitAsync(ct);
+        }
+        return true;
     }
 
     public Task PreparePostImportBlocklistAsync(TorrentInfo torrent, string category, CancellationToken ct = default) =>

@@ -200,8 +200,8 @@ public class MediaValidationServiceTests : IDisposable
         var probe = Path.Combine(_probeDirectory, "ffprobe");
         await File.WriteAllTextAsync(probe, """
             #!/bin/sh
-            [ "$#" -eq 10 ] && [ "$3" = '-protocol_whitelist' ] && [ "$4" = 'file,pipe' ] && [ "$9" = '-i' ] && [ -f "${10}" ] || exit 1
-            printf '%s\n' '{"format":{"format_name":"matroska","duration":"1.0"},"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080}]}'
+            [ "$#" -eq 11 ] && [ "$3" = '-protocol_whitelist' ] && [ "$4" = 'file,pipe' ] && [ "${10}" = '-i' ] && [ -f "${11}" ] || exit 1
+            printf '%s\n' '{"format":{"format_name":"matroska","duration":"1.0"},"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080,"disposition":{"attached_pic":0}}]}'
             """);
         File.SetUnixFileMode(probe, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 
@@ -216,7 +216,7 @@ public class MediaValidationServiceTests : IDisposable
     [InlineData("[]")]
     [InlineData("[{\"codec_type\":\"audio\",\"codec_name\":\"aac\"}]")]
     [InlineData("[{\"codec_type\":\"video\",\"codec_name\":\"mjpeg\",\"width\":640,\"height\":480,\"disposition\":{\"attached_pic\":1}}]")]
-    [InlineData("[{\"codec_type\":\"video\",\"codec_name\":\"h264\",\"width\":0,\"height\":0}]")]
+    [InlineData("[{\"codec_type\":\"video\",\"codec_name\":\"h264\",\"width\":0,\"height\":0,\"disposition\":{\"attached_pic\":0}}]")]
     public async Task SuccessfulProbeWithoutAnActualVideoStreamIsNotValidVideo(string streams)
     {
         Skip.If(OperatingSystem.IsWindows(), "Uses a temporary POSIX probe fixture");
@@ -231,6 +231,55 @@ public class MediaValidationServiceTests : IDisposable
         result.Failure!.Cause.Should().Be("media-rejected");
         issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "media.inspection"), It.IsAny<CancellationToken>()), Times.Never);
         issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "media.inspection" && r.SubjectId == media), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [SkippableTheory]
+    [InlineData("png_pipe", false)]
+    [InlineData("jpeg_pipe", false)]
+    [InlineData("image2", false)]
+    [InlineData("avi", true)]
+    public async Task StillImageDemuxersAreNotMoviesButMjpegMovieContainersAreValid(string format, bool valid)
+    {
+        if (OperatingSystem.IsWindows()) { Skip.If(true, "Uses a temporary POSIX probe fixture"); return; }
+        var media = Path.Combine(_probeDirectory, "movie.mkv"); await File.WriteAllTextAsync(media, "fixture");
+        var probe = Path.Combine(_probeDirectory, "ffprobe");
+        var output = "{\"format\":{\"format_name\":\"" + format + "\"},\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"mjpeg\",\"width\":640,\"height\":480,\"disposition\":{\"attached_pic\":0}}]}";
+        await File.WriteAllTextAsync(probe, $"#!/bin/sh\nprintf '%s' '{output}'\n");
+        File.SetUnixFileMode(probe, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var service = CreateService(); var result = await service.ValidateFileAsync(media);
+        result.IsValid.Should().Be(valid); (await service.RecognizePartialMediaAsync(media)).Should().Be(valid);
+        if (!valid) result.Failure!.Cause.Should().Be("media-rejected");
+    }
+
+    [SkippableTheory]
+    [InlineData("{}")]
+    [InlineData("{\"format\":{\"format_name\":\"matroska\"}}")]
+    [InlineData("{\"format\":{\"format_name\":\"matroska\"},\"streams\":[{}]}")]
+    [InlineData("{\"format\":{\"format_name\":\"matroska\"},\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\"}]}")]
+    public async Task NominallySuccessfulMalformedProbeIsInconclusiveRatherThanDefinitiveRejection(string output)
+    {
+        if (OperatingSystem.IsWindows()) { Skip.If(true, "Uses a temporary POSIX probe fixture"); return; }
+        var media = Path.Combine(_probeDirectory, "file.mkv"); await File.WriteAllTextAsync(media, "fixture");
+        var probe = Path.Combine(_probeDirectory, "ffprobe");
+        await File.WriteAllTextAsync(probe, $"#!/bin/sh\nprintf '%s' '{output}'\n");
+        File.SetUnixFileMode(probe, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var service = CreateService(); var result = await service.ValidateFileAsync(media);
+        result.IsValid.Should().BeFalse(); result.Failure!.Cause.Should().Be("probe-execution");
+        (await service.RecognizePartialMediaAsync(media)).Should().BeFalse();
+    }
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExcessiveProbeOutputIsBoundedAndNeverAuthorizesRejection(bool stderr)
+    {
+        if (OperatingSystem.IsWindows()) { Skip.If(true, "Uses a temporary POSIX probe fixture"); return; }
+        var media = Path.Combine(_probeDirectory, "file.mkv"); await File.WriteAllTextAsync(media, "fixture");
+        var probe = Path.Combine(_probeDirectory, "ffprobe");
+        await File.WriteAllTextAsync(probe, "#!/bin/sh\nhead -c 300000 /dev/zero " + (stderr ? ">&2" : "") + "\n");
+        File.SetUnixFileMode(probe, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var result = await CreateService().ValidateFileAsync(media);
+        result.IsValid.Should().BeFalse(); result.Failure!.Cause.Should().Be("probe-execution");
     }
 
     [SkippableFact]
@@ -323,14 +372,17 @@ public class MediaValidationServiceTests : IDisposable
     }
 
     [SkippableTheory]
-    [InlineData("Invalid data found when processing input", "media-rejected", 1)]
-    [InlineData("Permission denied", "probe-execution", 1)]
-    [InlineData("", "probe-execution", 0)]
-    public async Task ProbeEvidenceDistinguishesInvalidInputFromExecutionFailure(string stderr, string cause, int exitCode)
+    [InlineData("Invalid data found when processing input", -1094995529, "media-rejected", 1)]
+    [InlineData("movie Invalid data found when processing input.mkv: Permission denied", -13, "probe-execution", 1)]
+    [InlineData("Invalid data found when processing input", null, "probe-execution", 1)]
+    [InlineData("Permission denied", -13, "probe-execution", 1)]
+    [InlineData("", null, "probe-execution", 0)]
+    public async Task ProbeEvidenceDistinguishesInvalidInputFromExecutionFailure(string stderr, int? code, string cause, int exitCode)
     {
         Skip.If(OperatingSystem.IsWindows(), "Uses a local POSIX probe fixture");
         var probe = Path.Combine(_probeDirectory, "ffprobe");
-        await File.WriteAllTextAsync(probe, $"#!/bin/sh\nprintf '%s' '{stderr}' >&2\nprintf 'null'\nexit {exitCode}\n");
+        var output = code.HasValue ? "{\"error\":{\"code\":" + code.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) + "}}" : "{}";
+        await File.WriteAllTextAsync(probe, $"#!/bin/sh\nprintf '%s' '{stderr}' >&2\nprintf '%s' '{output}'\nexit {exitCode}\n");
         if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(probe, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         var media = Path.Combine(_probeDirectory, "movie.mkv");
         await File.WriteAllTextAsync(media, "fixture");
@@ -363,7 +415,11 @@ public class MediaValidationServiceTests : IDisposable
         }
         var corrupt = Path.Combine(_probeDirectory, "corrupt.wav");
         await File.WriteAllTextAsync(corrupt, "not audio");
+        var still = Path.Combine(_probeDirectory, "still.mkv");
+        await File.WriteAllBytesAsync(still, Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX1sAAAAASUVORK5CYII="));
         var service = CreateService();
+        (await service.ValidateFileAsync(still)).Failure!.Cause.Should().Be("media-rejected");
+        (await service.RecognizePartialMediaAsync(still)).Should().BeFalse();
 
         var valid = await service.ValidateFileAsync(audio);
         valid.IsValid.Should().BeTrue();

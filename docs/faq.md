@@ -134,8 +134,8 @@ These must match in:
 Torrentarr monitors qBittorrent for completed torrents. When a download finishes:
 
 1. Torrentarr records a native content scan and reuses completed file evidence across restarts.
-2. Torrentarr triggers Arr `Downloaded*Scan`.
-3. With `Torrent.AutoDelete`, a completed scan confirming no valid eligible content can trigger protected cleanup; unknown evidence cannot.
+2. Torrentarr submits verified eligible files using Arr’s per-file `ManualImport`. Valid siblings remain eligible; definitively invalid files are omitted and inconclusive files wait for evidence.
+3. With `Torrent.AutoDelete`, a completed scan confirming all eligible media are definitively invalid can trigger protected cleanup; unknown evidence cannot. Preliminary recognition of verified partial data never authorizes rejection.
 
 ### What is MaxETA?
 

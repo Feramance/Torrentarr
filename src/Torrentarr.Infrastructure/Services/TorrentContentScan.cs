@@ -14,12 +14,14 @@ namespace Torrentarr.Infrastructure.Services;
 internal static partial class TorrentContentScan
 {
     private const string Kind = "content-scan:v1";
+    internal const int CurrentProbeRevision = 1;
     private static readonly TimeSpan LeaseDuration = TimeSpan.FromMinutes(3);
     internal sealed record FileEvidence(int Index, string Name, long Size, int Priority, bool Downloaded,
         string? LocalPath, long? LastWriteTicks, string? Verdict, string? LocalExclusion, string? SharedExclusion, string? NativeVersion = null,
         [property: JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)] string? UnverifiedReason = null,
         [property: JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)] long? ObservedLength = null,
-        [property: JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)] int UnverifiedObservations = 0);
+        [property: JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)] int UnverifiedObservations = 0,
+        [property: JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)] int ProbeRevision = 0);
     internal sealed record Scan(string Endpoint, long AddedOn, string Layout, string Policy, string? Lease, long LeaseUntil,
         long? CheckedAt, FileEvidence[] Files, bool FilterApplied = false, long UpdatedAt = 0, long RetryAfter = 0, bool ProbeAvailable = true,
         [property: JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)] long UnverifiedAt = 0,
@@ -51,7 +53,7 @@ internal static partial class TorrentContentScan
         if (scan?.Files.FirstOrDefault(e => e.Index == file.Index) is not { } item || file.Priority <= 0 || file.Progress != 1
             || item.Name != file.Name || item.Size != file.Size || item.Priority != file.Priority || !item.Downloaded
             || localPath == null || item.LocalPath == null || !SafeDeletionService.OrphanReferenceComparer.Equals(item.LocalPath, localPath)
-            || item.LastWriteTicks == null || item.NativeVersion == null || Version(localPath, file.Size) != item.LastWriteTicks
+            || item.ProbeRevision != CurrentProbeRevision || item.LastWriteTicks == null || item.NativeVersion == null || Version(localPath, file.Size) != item.LastWriteTicks
             || NativeVersion(localPath) != item.NativeVersion) return ImportVerdict.Pending;
         return item.Verdict switch
         {
@@ -154,15 +156,15 @@ internal static partial class TorrentContentScan
                         item = item with { LocalPath = path, LastWriteTicks = version, NativeVersion = nativeVersion };
                         var reusable = prior.TryGetValue(file.Index, out var saved) && saved.Name == file.Name && saved.Size == item.Size
                             && saved.LocalPath == path && saved.LastWriteTicks == version && saved.NativeVersion == nativeVersion
-                            && saved.Verdict is "valid" or "invalid";
+                            && saved.ProbeRevision == CurrentProbeRevision && saved.Verdict is "valid" or "invalid";
                         if (reusable)
-                            item = item with { Verdict = saved!.Verdict };
+                            item = item with { Verdict = saved!.Verdict, ProbeRevision = saved.ProbeRevision };
                         else if (probeAvailable)
                         {
                             var result = await media.ValidateFileAsync(path, ct);
                             if (!await current(ct) || Version(path, file.Size) != version || NativeVersion(path) != nativeVersion) return null;
-                            if (result.Failure?.Cause == "media-rejected") item = item with { Verdict = "invalid" };
-                            else if (result.Failure == null && result.IsValid && result.IsMediaFile) item = item with { Verdict = "valid" };
+                            if (result.Failure?.Cause == "media-rejected") item = item with { Verdict = "invalid", ProbeRevision = CurrentProbeRevision };
+                            else if (result.Failure == null && result.IsValid && result.IsMediaFile) item = item with { Verdict = "valid", ProbeRevision = CurrentProbeRevision };
                         }
                         if (nativeVersion == null && file.Priority > 0 && item.Verdict is "valid" or "invalid")
                         {
@@ -300,7 +302,7 @@ internal static partial class TorrentContentScan
         foreach (var file in scan.Files.Where(file => file.Verdict == "invalid" && file.Priority > 0 && file.LocalExclusion == null && file.SharedExclusion == null))
         {
             var path = resolvePath(file.Name);
-            if (file.NativeVersion != null && path == file.LocalPath && Version(path, file.Size) == file.LastWriteTicks
+            if (file.ProbeRevision == CurrentProbeRevision && file.NativeVersion != null && path == file.LocalPath && Version(path, file.Size) == file.LastWriteTicks
                 && NativeVersion(path) == file.NativeVersion) continue;
             // Changed or unverifiable payload evidence cannot authorize cleanup. A subsequent scan may repair the receipt.
             await InvalidateAsync(db, torrent, scan, ct);
@@ -313,7 +315,7 @@ internal static partial class TorrentContentScan
     {
         var rejected = scan.Files.Where(file => file.Verdict == "invalid" && file.Priority > 0 && file.LocalExclusion == null && file.SharedExclusion == null
             && file.LocalPath != null && SafeDeletionService.OrphanReferenceComparer.Equals(file.LocalPath, path));
-        return rejected.All(file => file.NativeVersion != null && Version(path, file.Size) == file.LastWriteTicks
+        return rejected.All(file => file.ProbeRevision == CurrentProbeRevision && file.NativeVersion != null && Version(path, file.Size) == file.LastWriteTicks
             && NativeVersion(path) == file.NativeVersion);
     }
 

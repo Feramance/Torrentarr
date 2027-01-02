@@ -18,6 +18,16 @@ public sealed class TorrentContentScanTests
         public override DateTimeOffset GetUtcNow() => _time;
         internal void Advance() => _time = _time.AddMinutes(2);
     }
+    [Fact]
+    public void EarlyObservationPrioritizesLowProgressWithoutIncludingInactiveOrExcludedTorrents()
+    {
+        TorrentInfo Torrent(double progress, string state = "downloading", string tags = "") => new()
+        { Progress = progress, AmountLeft = progress < 1 ? 10 : 0, State = state, Tags = tags };
+        var low = Torrent(.01); var near = Torrent(.08); var high = Torrent(.5);
+        TorrentContentScan.PrioritizeEarlyObservations([high, Torrent(1), Torrent(.02, "stoppedDL"),
+            Torrent(.03, tags: "torrentarr-ignored"), near, low]).Should().Equal(low, near, high);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -56,8 +66,11 @@ public sealed class TorrentContentScanTests
         TorrentContentScan.ForImport(receipt, file, evidence.LocalPath).Should().Be(TorrentContentScan.ImportVerdict.Pending);
     }
 
-    [Fact]
-    public async Task PreliminarySingleFileRecognitionUsesIncompleteSuffixOnceAndNeverMarksLifetimeScanComplete()
+    [Theory]
+    [InlineData(3, false)]
+    [InlineData(100, false)]
+    [InlineData(100, true)]
+    public async Task PreliminarySingleFileRecognitionUsesIncompleteSuffixOnceAndNeverMarksLifetimeScanComplete(int pieceCount, bool firstLayoutUnavailable)
     {
         var root = TestPaths.CreateTempSubdirectory("torrentarr-early-probe-");
         try
@@ -65,7 +78,8 @@ public sealed class TorrentContentScanTests
             await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
             await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
             var path = Path.Combine(root.FullName, "movie.mkv");
-            var data = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+            var data = Enumerable.Range(1, pieceCount * 4).Select(value => (byte)value).ToArray();
+            var progress = 1d / pieceCount;
             await File.WriteAllBytesAsync(path + ".!qB", data);
             var config = new Torrentarr.Core.Configuration.TorrentarrConfig(); config.TorrentClients["one"] = new() { Host = "fixture" };
             var torrent = new TorrentInfo
@@ -75,21 +89,22 @@ public sealed class TorrentContentScanTests
                 EndpointBinding = new string('B', 64),
                 AddedOn = 1,
                 State = "downloading",
-                Progress = .3,
-                AmountLeft = 8,
-                Size = 12,
-                TotalSize = 12,
+                Progress = progress,
+                AmountLeft = data.Length - 4,
+                Size = data.Length,
+                TotalSize = data.Length,
                 SavePath = root.FullName,
                 ContentPath = path,
                 ReportedDownloadPath = ""
             };
-            var file = new TorrentFileRecord { Name = "movie.mkv", Index = 0, Size = 12, Priority = 1, Progress = .3, PieceRange = [0, 2] };
-            var hashes = Enumerable.Range(0, 3).Select(i => Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(data.AsSpan(i * 4, 4)))).ToArray();
+            var file = new TorrentFileRecord { Name = "movie.mkv", Index = 0, Size = data.Length, Priority = 1, Progress = progress, PieceRange = [0, pieceCount - 1] };
+            var hashes = Enumerable.Range(0, pieceCount).Select(i => Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(data.AsSpan(i * 4, 4)))).ToArray();
             var client = new Mock<ITorrentClient>(); client.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("one", "qbittorrent"));
             client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([file]);
             client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
-            client.Setup(c => c.GetTorrentPieceEvidenceAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(new TorrentPieceEvidence(torrent.Hash, null, torrent.AddedOn, 4, 12, hashes, [2, 0, 2]));
-            client.Setup(c => c.GetNativeFileStorageLayoutAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new NativeFileStorageLayout(NativeUnwantedFolderMode.Direct, true));
+            client.Setup(c => c.GetTorrentPieceEvidenceAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(new TorrentPieceEvidence(torrent.Hash, null, torrent.AddedOn, 4, data.Length, hashes, Enumerable.Range(0, pieceCount).Select(index => index == 0 ? 2 : 0).ToArray()));
+            var layoutAvailable = !firstLayoutUnavailable;
+            client.Setup(c => c.GetNativeFileStorageLayoutAsync(It.IsAny<CancellationToken>())).ReturnsAsync(() => layoutAvailable ? new NativeFileStorageLayout(NativeUnwantedFolderMode.Direct, true) : null);
             var media = new Mock<IMediaValidationService>(); media.SetupGet(m => m.IsFFprobeAvailable).Returns(true);
             media.Setup(m => m.RecognizePartialMediaAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((string prefix, CancellationToken _) =>
             {
@@ -99,6 +114,7 @@ public sealed class TorrentContentScanTests
             var clock = new ManualClock();
             await TorrentContentScan.InspectEarlyAsync(db, config, torrent, client.Object, media.Object, clock, default);
             clock.Advance();
+            layoutAvailable = true;
             await TorrentContentScan.InspectEarlyAsync(db, config, torrent, client.Object, media.Object, clock, default);
             var raw = MaintenancePersistence.ReadRaw(db, MaintenancePersistence.Key("one", torrent.Hash, "content-scan:v1"));
             var early = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentContentScan.Scan>(raw!)!;

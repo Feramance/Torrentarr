@@ -17,6 +17,11 @@ internal static partial class TorrentContentScan
     internal sealed record PreliminaryProbe(int Index, string Name, long Size, double Progress, long VerifiedBytes, bool Recognized, long AttemptedAt, bool Unsupported = false);
     internal const int MaximumPrefixBytes = 16 * 1024 * 1024;
 
+    internal static IEnumerable<TorrentInfo> PrioritizeEarlyObservations(IEnumerable<TorrentInfo> inventory)
+        => inventory.Where(torrent => !torrent.IsAutomationExcluded() && torrent.Progress is > 0 and < 1
+            && torrent.ObservedAmountLeft is > 0 && torrent.State.ToLowerInvariant() is "downloading" or "stalleddl" or "forceddl")
+            .OrderBy(torrent => torrent.Progress);
+
     internal static async Task InspectEarlyAsync(TorrentarrDbContext db, TorrentarrConfig config, TorrentInfo torrent, ITorrentClient client,
         IMediaValidationService media, TimeProvider clock, CancellationToken ct)
     {
@@ -30,7 +35,8 @@ internal static partial class TorrentContentScan
         var same = previous != null && SameIncarnation(previous, torrent);
         var now = clock.GetUtcNow().UtcTicks;
         if (same && (previous!.CheckedAt.HasValue || previous.Files.Length != 0 || previous.LeaseUntil > now
-            || previous.Early is { } held && (held.Recognized || held.Unsupported || held.AttemptedAt > now - TimeSpan.FromSeconds(45).Ticks || held.Progress >= torrent.Progress))) return;
+            || previous.Early is { } held && (held.Recognized || held.Unsupported && previous.Layout == Layout(torrent)
+                || held.AttemptedAt > now - TimeSpan.FromSeconds(45).Ticks || held.VerifiedBytes > 0 && held.Progress >= torrent.Progress))) return;
 
         // The existing exact-incarnation scan row also owns this preliminary claim. It is not a native mutation lock.
         var lease = Guid.NewGuid().ToString("N");
@@ -41,8 +47,10 @@ internal static partial class TorrentContentScan
             (raw == null ? await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {claimed}) ON CONFLICT(Key) DO NOTHING", token)
                 : await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={claimed} WHERE Key={key} AND Data={raw}", token)) == 1, ct)) return;
 
-        var result = state.Early is { } old ? old with { AttemptedAt = now, Progress = torrent.Progress }
-            : new PreliminaryProbe(-1, "", 0, torrent.Progress, 0, false, now);
+        // Attempt time and actually observed prefix progress are separate. A failed read must
+        // not freeze a stalled download forever merely because aggregate progress did not change.
+        var result = state.Early is { } old ? old with { AttemptedAt = now, Unsupported = false }
+            : new PreliminaryProbe(-1, "", 0, -1, 0, false, now);
         DirectoryInfo? temporary = null;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
         budget.CancelAfter(TimeSpan.FromSeconds(8));
@@ -61,7 +69,8 @@ internal static partial class TorrentContentScan
             var pieces = await client.GetTorrentPieceEvidenceAsync(torrent.Hash, token);
             if (pieces == null || !TryVerifiedPrefixLength(torrent, file, pieces, out var bytes)
                 || bytes == 0) return;
-            if (result.Index == file.Index && result.Name == file.Name && result.Size == file.Size && result.VerifiedBytes >= bytes) return;
+            if (result.Index == file.Index && result.Name == file.Name && result.Size == file.Size && result.VerifiedBytes >= bytes)
+            { result = result with { Progress = torrent.Progress }; return; }
             var layout = await client.GetNativeFileStorageLayoutAsync(token);
             var source = ResolveEarlySource(config, torrent, root, file, layout);
             if (source == null) return;

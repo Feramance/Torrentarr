@@ -146,9 +146,9 @@ public class MediaValidationService : IMediaValidationService
             result.IsValid = false;
             result.ErrorMessage = ex.Message;
             var failure = FailureDiagnostics.FromException(ex, "ffprobe", "validate media");
-            if (ex.Message.Contains("Invalid data found when processing input", StringComparison.OrdinalIgnoreCase))
+            if (ex is DefinitivelyRejectedMediaException)
                 failure = FailureDiagnostics.Create("ffprobe", "validate media", "media-rejected");
-            else if (failure.Cause == "unknown" || failure.Cause == "malformed-response")
+            else if (ex is ProbeExecutionException or InvalidDataException || failure.Cause == "unknown" || failure.Cause == "malformed-response")
                 failure = FailureDiagnostics.Create("ffprobe", "validate media", "probe-execution");
             await ReportValidationFailureAsync(result, failure, cancellationToken);
 
@@ -161,10 +161,23 @@ public class MediaValidationService : IMediaValidationService
         return result;
     }
 
-    private static FFprobeStream? RecognizedStream(FFprobeResult result, string extension) => result.Streams?.FirstOrDefault(stream =>
-        !string.IsNullOrWhiteSpace(stream.CodecName) && (VideoExtensions.Contains(extension)
-            ? stream.CodecType == "video" && stream.Width > 0 && stream.Height > 0 && stream.Disposition?.AttachedPicture != 1
-            : stream.CodecType == "audio"));
+    private static FFprobeStream? RecognizedStream(FFprobeResult result, string extension)
+    {
+        if (result.Streams == null || string.IsNullOrWhiteSpace(result.Format?.FormatName) || result.Error != null)
+            throw new InvalidDataException("FFprobe did not return a complete format and stream inventory.");
+        var video = VideoExtensions.Contains(extension);
+        if (result.Streams.Any(stream => stream == null || stream.CodecType is not ("video" or "audio" or "subtitle" or "data" or "attachment")
+                || stream.CodecType == (video ? "video" : "audio") && (string.IsNullOrWhiteSpace(stream.CodecName)
+                    || video && (stream.Width == null || stream.Height == null || stream.Disposition?.AttachedPicture == null))))
+            throw new InvalidDataException("FFprobe returned incomplete stream metadata.");
+        // FFprobe exposes standalone still/animated image demuxers as video streams. A PNG
+        // renamed to .mkv is not a movie; a genuine MOV/AVI containing MJPEG remains valid.
+        if (video && result.Format.FormatName.Split(',').Any(name => name.EndsWith("_pipe", StringComparison.OrdinalIgnoreCase)
+                || name is "image2" or "image2pipe" or "gif" or "apng" or "ico")) return null;
+        return result.Streams.FirstOrDefault(stream => video
+            ? stream.CodecType == "video" && stream.Width > 0 && stream.Height > 0 && stream.Disposition?.AttachedPicture == 0
+            : stream.CodecType == "audio");
+    }
 
     public async Task<bool> RecognizePartialMediaAsync(string verifiedPrefixPath, CancellationToken cancellationToken = default)
     {
@@ -263,7 +276,8 @@ public class MediaValidationService : IMediaValidationService
         var startInfo = new ProcessStartInfo
         {
             FileName = _ffprobePath,
-            ArgumentList = { "-v", "error", "-protocol_whitelist", "file,pipe", "-print_format", "json", "-show_format", "-show_streams", "-i", filePath },
+            ArgumentList = { "-v", "error", "-protocol_whitelist", "file,pipe", "-print_format", "json", "-show_error", "-show_entries",
+                "format=format_name,duration:stream=codec_name,codec_type,width,height:stream_disposition=attached_pic:error=code,string", "-i", filePath },
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
@@ -274,15 +288,21 @@ public class MediaValidationService : IMediaValidationService
         process.Start();
         try
         {
-            var outputTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-            var errorTask = process.StandardError.ReadToEndAsync(cancellationToken);
+            using var readers = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var outputTask = ReadProbeOutputAsync(process.StandardOutput, 256 * 1024, readers);
+            var errorTask = ReadProbeOutputAsync(process.StandardError, 32 * 1024, readers);
             await Task.WhenAll(outputTask, errorTask);
             await process.WaitForExitAsync(cancellationToken);
 
+            var result = JsonSerializer.Deserialize<FFprobeResult>(await outputTask);
             if (process.ExitCode != 0)
-                throw new Exception($"ffprobe failed: {await errorTask}");
-
-            return JsonSerializer.Deserialize<FFprobeResult>(await outputTask);
+            {
+                // Only the structured AVERROR_INVALIDDATA code is definitive. A path or
+                // unrelated diagnostic containing the message is never proof of corruption.
+                if (result?.Error?.Code == -1094995529) throw new DefinitivelyRejectedMediaException();
+                throw new ProbeExecutionException($"FFprobe exited with status {process.ExitCode} without a definitive invalid-media result.");
+            }
+            return result;
         }
         finally
         {
@@ -293,6 +313,26 @@ public class MediaValidationService : IMediaValidationService
                 await process.WaitForExitAsync(CancellationToken.None);
             }
         }
+    }
+
+    private sealed class DefinitivelyRejectedMediaException() : IOException("FFprobe reported invalid media data.");
+    private sealed class ProbeExecutionException(string message) : IOException(message);
+
+    private static async Task<string> ReadProbeOutputAsync(StreamReader reader, int limit, CancellationTokenSource cancellation)
+    {
+        try
+        {
+            var result = new System.Text.StringBuilder();
+            var buffer = new char[4096];
+            int count;
+            while ((count = await reader.ReadAsync(buffer.AsMemory(), cancellation.Token)) != 0)
+            {
+                if (result.Length + count > limit) throw new InvalidDataException("FFprobe output exceeded the inspection budget.");
+                result.Append(buffer, 0, count);
+            }
+            return result.ToString();
+        }
+        catch { cancellation.Cancel(); throw; }
     }
 
     private string GetCurrentVersion()
@@ -498,6 +538,14 @@ public class MediaValidationService : IMediaValidationService
         public FFprobeFormat? Format { get; set; }
         [JsonPropertyName("streams")]
         public List<FFprobeStream>? Streams { get; set; }
+        [JsonPropertyName("error")]
+        public FFprobeError? Error { get; set; }
+    }
+
+    private sealed class FFprobeError
+    {
+        [JsonPropertyName("code")]
+        public int? Code { get; set; }
     }
 
     private class FFprobeFormat
@@ -525,7 +573,7 @@ public class MediaValidationService : IMediaValidationService
     private class FFprobeDisposition
     {
         [JsonPropertyName("attached_pic")]
-        public int AttachedPicture { get; set; }
+        public int? AttachedPicture { get; set; }
     }
 
     private class FFprobeVersionInfo
