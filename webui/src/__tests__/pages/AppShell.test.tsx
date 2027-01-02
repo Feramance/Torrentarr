@@ -18,6 +18,7 @@ import * as api from "../../api/client";
 vi.mock("../../api/client", async (original) => ({
   ...(await original<typeof import("../../api/client")>()),
   getStatus: vi.fn(),
+  getIssuesSummary: vi.fn(),
   getTagMigrationStatus: vi.fn(async () => ({
     clients: [],
     unavailableClients: [],
@@ -77,6 +78,12 @@ beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
   vi.mocked(api.getStatus).mockResolvedValue(empty);
+  vi.mocked(api.getIssuesSummary).mockResolvedValue({
+    available: true,
+    activeGroups: 0,
+    counts: [],
+    pending: [],
+  });
 });
 function saved() {
   window.dispatchEvent(new Event("torrentarr:config-saved"));
@@ -87,6 +94,72 @@ describe("configured navigation", () => {
     expect(
       screen.getByText("v6.20.0-1+af26a1fb71b9 · Test Build"),
     ).toBeInTheDocument();
+  });
+
+  it.each([0, 3])(
+    "preserves the accessible issue count %i without a zero badge",
+    async (count) => {
+      vi.mocked(api.getIssuesSummary).mockResolvedValue({
+        available: true,
+        activeGroups: count,
+        counts: [],
+        pending: [],
+      });
+      view();
+      const button = await screen.findByRole("button", {
+        name: `Issues ${count} active issue groups`,
+      });
+      const badge = button.querySelector(".issue-count");
+      if (count === 0) expect(badge).toBeNull();
+      else expect(badge).toHaveTextContent(String(count));
+    },
+  );
+
+  it("highlights the current child, using its parent only when the child is hidden", async () => {
+    view();
+    const parent = screen.getByRole("button", {
+      name: "Settings",
+      exact: true,
+    });
+    fireEvent.click(parent);
+    const child = screen.getByRole("button", { name: "General", exact: true });
+    fireEvent.click(child);
+    await screen.findByRole("heading", { name: "Settings / General" });
+    expect(child).toHaveAttribute("aria-current", "page");
+    expect(parent).not.toHaveClass("active");
+    fireEvent.click(parent);
+    expect(parent).toHaveAttribute("aria-expanded", "false");
+    expect(parent).toHaveClass("active");
+  });
+
+  it("retains the parent highlight when the active aggregate loses its visible child", async () => {
+    const radarrs = [
+      { name: "Radarr-HD", category: "movies", type: "radarr" },
+      { name: "Radarr-4K", category: "movies4k", type: "radarr" },
+    ];
+    vi.mocked(api.getStatus).mockResolvedValue({ ...empty, arrs: radarrs });
+    view();
+    const parent = await screen.findByRole("button", {
+      name: "Radarr",
+      exact: true,
+    });
+    fireEvent.click(parent);
+    fireEvent.click(
+      screen.getByRole("button", { name: "All instances", exact: true }),
+    );
+    await screen.findByLabelText("catalog filter");
+    expect(parent).not.toHaveClass("active");
+    vi.mocked(api.getStatus).mockResolvedValue({
+      ...empty,
+      arrs: [radarrs[0]],
+    });
+    act(saved);
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "All instances", exact: true }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(parent).toHaveClass("active");
   });
 
   it("hides every unavailable Arr/client tab while keeping core views", async () => {

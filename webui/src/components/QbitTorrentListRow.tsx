@@ -121,7 +121,7 @@ export function QbitTorrentListRow({
   const progressPct = Math.min(100, Math.max(0, torrent.progress * 100));
 
   return (
-    <article className={`qbit-torrent-row qbit-torrent-row--${family}`}>
+    <article className="qbit-torrent-row">
       <div className="qbit-torrent-row__title" title={torrent.name}>
         {torrent.name}
       </div>

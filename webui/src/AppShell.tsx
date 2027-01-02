@@ -1114,6 +1114,8 @@ function AppShell({
             {items.map((tab) => {
               if (tab.id === "config" || tab.id === "maintenance") {
                 const expanded = Boolean(expandedNav[tab.id]);
+                const selectionVisible =
+                  expanded && !(scope === "sidebar" && navCollapsed);
                 const children =
                   tab.id === "config"
                     ? (Object.keys(configSections) as ConfigSection[]).map(
@@ -1133,7 +1135,11 @@ function AppShell({
                     <div className="nav-group__heading">
                       <button
                         type="button"
-                        className={activeTab === tab.id ? "active" : ""}
+                        className={
+                          activeTab === tab.id && !selectionVisible
+                            ? "active"
+                            : ""
+                        }
                         title={tab.label}
                         onMouseEnter={() => prefetchTab(tab.id)}
                         onFocus={() => prefetchTab(tab.id)}
@@ -1185,15 +1191,32 @@ function AppShell({
                   </div>
                 );
               }
-              const instances = navInstances[tab.id];
-              const hasChoices = Boolean(instances && instances.length > 0);
+              const instances = navInstances[tab.id] ?? [];
+              const choices =
+                instances.length > 1
+                  ? [aggregateSelection(tab.id), ...instances]
+                  : instances;
+              const hasChoices = choices.length > 0;
+              const selectionVisible =
+                Boolean(expandedNav[tab.id]) &&
+                !(scope === "sidebar" && navCollapsed) &&
+                choices.includes(instanceSelections[tab.id] ?? "");
               return (
                 <div className="nav-entry" key={tab.id}>
                   <div className="nav-group__heading">
                     <button
                       type="button"
-                      className={activeTab === tab.id ? "active" : ""}
+                      className={
+                        activeTab === tab.id && !selectionVisible
+                          ? "active"
+                          : ""
+                      }
                       title={tab.label}
+                      aria-label={
+                        tab.id === "issues"
+                          ? `${tab.label} ${issueCount == null ? "Issue count unavailable" : `${issueCount} active issue groups`}`
+                          : undefined
+                      }
                       aria-current={
                         !hasChoices && activeTab === tab.id ? "page" : undefined
                       }
@@ -1226,7 +1249,9 @@ function AppShell({
                     >
                       <IconImage
                         src={tab.icon}
-                        className={instances ? undefined : "nav-utility-icon"}
+                        className={
+                          navInstances[tab.id] ? undefined : "nav-utility-icon"
+                        }
                       />
                       <span className="nav-label">{tab.label}</span>
                       {hasChoices && (
@@ -1237,14 +1262,14 @@ function AppShell({
                           {expandedNav[tab.id] ? "▾" : "▸"}
                         </span>
                       )}
-                      {tab.id === "issues" && (
+                      {tab.id === "issues" && issueCount !== 0 && (
                         <span
-                          className="issue-count"
-                          aria-label={
+                          className={
                             issueCount == null
-                              ? "Issue count unavailable"
-                              : `${issueCount} active issue groups`
+                              ? "issue-count issue-count--unknown"
+                              : "issue-count"
                           }
+                          aria-hidden="true"
                         >
                           {issueCount ?? "?"}
                         </span>
@@ -1257,10 +1282,7 @@ function AppShell({
                       id={`${scope}-nav-${tab.id}`}
                       hidden={!expandedNav[tab.id]}
                     >
-                      {(instances?.length === 1
-                        ? instances
-                        : [aggregateSelection(tab.id), ...(instances ?? [])]
-                      ).map((instance) => (
+                      {choices.map((instance) => (
                         <button
                           key={instance}
                           type="button"
@@ -1503,7 +1525,7 @@ function AppShell({
       </header>
       <main className="container">
         <Suspense fallback={<div className="loading">Loading...</div>}>
-          <div className="view-transition">
+          <div>
             {visitedTabs.has("issues") && (
               <div hidden={activeTab !== "issues"}>
                 <IssuesView

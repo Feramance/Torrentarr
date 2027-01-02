@@ -204,13 +204,12 @@ function ActivityRow({
       }
     >
       <div className="process-activity__heading">
-        <span
-          className={`process-status__dot process-status__dot--${item.alive && !/error|timed out/i.test(state) ? "ok" : "bad"}`}
-          aria-label={state}
-          title={state}
-        />
         <strong>{kind === "search" ? "Search" : "Torrents"}</strong>
-        <span className="hint">{state}</span>
+        <span
+          className={`process-activity__state process-status--${item.alive && !/error|timed out/i.test(state) ? "ok" : "bad"}`}
+        >
+          {state}
+        </span>
       </div>
       <div className="process-activity__counts">
         {kind === "search" ? (

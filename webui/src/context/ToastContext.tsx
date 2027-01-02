@@ -121,6 +121,11 @@ export function ToastViewport(): JSX.Element | null {
           }}
           onClick={() => dismiss(toast.id)}
         >
+          {toast.kind !== "info" && (
+            <span className="toast__kind">
+              {toast.kind[0].toUpperCase() + toast.kind.slice(1)}
+            </span>
+          )}
           {toast.message}
         </div>
       ))}

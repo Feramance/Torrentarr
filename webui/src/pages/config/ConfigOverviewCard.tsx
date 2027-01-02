@@ -9,7 +9,6 @@ export function SettingsCardStatus({
 }) {
   return (
     <span className={`settings-card-status process-status--${tone}`}>
-      <span className="process-status__dot" aria-hidden="true" />
       {label}
     </span>
   );

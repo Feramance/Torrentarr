@@ -1,4 +1,4 @@
-import { BreakdownBar } from "../components/Statistics";
+import { BreakdownBar, MetricStrip } from "../components/Statistics";
 import type { QbitActivitySummary } from "../api/types";
 import { TransferHistory } from "../components/TransferHistory";
 import {
@@ -567,38 +567,20 @@ export function QbitCategoriesView({
             : ""}
       </div>
       <div className="qbit-summary-stats">
-        <div className="qbit-summary-stat">
-          <span className="qbit-summary-stat__label">Categories</span>
-          <span className="qbit-summary-stat__value">
-            {summary.categoryCount}
-          </span>
-        </div>
-        <div className="qbit-summary-stat">
-          <span className="qbit-summary-stat__label">qBit-managed</span>
-          <span className="qbit-summary-stat__value">{summary.qbitCount}</span>
-        </div>
-        <div className="qbit-summary-stat">
-          <span className="qbit-summary-stat__label">Arr-managed</span>
-          <span className="qbit-summary-stat__value">{summary.arrCount}</span>
-        </div>
-        <div className="qbit-summary-stat">
-          <span className="qbit-summary-stat__label">Torrents</span>
-          <span className="qbit-summary-stat__value">
-            {summary.totalTorrents.toLocaleString()}
-          </span>
-        </div>
-        <div className="qbit-summary-stat">
-          <span className="qbit-summary-stat__label">Seeding</span>
-          <span className="qbit-summary-stat__value">
-            {summary.totalSeeding.toLocaleString()}
-          </span>
-        </div>
-        <div className="qbit-summary-stat">
-          <span className="qbit-summary-stat__label">Total size</span>
-          <span className="qbit-summary-stat__value">
-            {formatBytes(summary.totalSize)}
-          </span>
-        </div>
+        <MetricStrip
+          label="Monitored torrent statistics"
+          items={[
+            { label: "Categories", value: summary.categoryCount },
+            { label: "qBit-managed", value: summary.qbitCount },
+            { label: "Arr-managed", value: summary.arrCount },
+            {
+              label: "Torrents",
+              value: summary.totalTorrents.toLocaleString(),
+            },
+            { label: "Seeding", value: summary.totalSeeding.toLocaleString() },
+            { label: "Total size", value: formatBytes(summary.totalSize) },
+          ]}
+        />
       </div>
     </>
   );

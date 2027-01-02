@@ -559,8 +559,9 @@ it("marks stopped worker activities as stopped despite a stale heartbeat", async
   expect(screen.queryByText("0/1")).not.toBeInTheDocument();
   expect(
     screen
-      .getAllByLabelText("Stopped")
-      .filter((el) => el.classList.contains("process-status__dot")),
+      .getAllByText("Stopped")
+      .filter((el) => el.classList.contains("process-activity__state"))
+      .filter((el) => el.classList.contains("process-status--bad")),
   ).toHaveLength(2);
   expect(screen.queryByText(/resumes/)).not.toBeInTheDocument();
 });
