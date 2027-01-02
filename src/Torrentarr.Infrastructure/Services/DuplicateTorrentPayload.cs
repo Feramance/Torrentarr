@@ -118,6 +118,17 @@ internal static class DuplicateTorrentPayload
             || (requireComplete ? !TorrentStateCommands.StorageDownloadCompleted(torrent) || evidence.States.Any(state => state != 2)
                 : evidence.States.Any(state => state is < 0 or > 2) || torrent.Progress == 0 && evidence.States.Any(state => state != 0))) return false;
         if (!TorrentInventoryService.HasUsableFiles(torrent, files) || !TorrentInventoryService.TryResolveStorageRoot(torrent, files, out _)) return false;
+        if (!requireComplete)
+        {
+            if (torrent.ObservedAmountLeft is not { } left || left < 0 || left > evidence.TotalSize) return false;
+            long completed = 0;
+            for (var piece = 0; piece < evidence.States.Count; piece++)
+                if (evidence.States[piece] == 2)
+                    completed += Math.Min(evidence.PieceSize, evidence.TotalSize - (long)piece * evidence.PieceSize);
+            // Completed pieces independently prove a minimum acquired byte count.
+            // Contradictory aggregate progress cannot authorize early HnR retirement.
+            if (completed > evidence.TotalSize - left) return false;
+        }
         long offset = 0; var index = 0;
         foreach (var file in files.OrderBy(file => file.Index))
         {

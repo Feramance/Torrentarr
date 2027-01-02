@@ -296,6 +296,9 @@ public sealed class TorrentContentScanTests
             TorrentContentScan.ReadChecked(db, torrent, "policy").Should().BeNull();
             var fresh = (await Scan())!;
             fresh.Files.Single().Verdict.Should().Be("valid");
+            TorrentContentScan.ForImport(fresh, files[0], path).Should().Be(TorrentContentScan.ImportVerdict.Valid);
+            var oldProbe = fresh with { Files = [fresh.Files[0] with { ProbeRevision = 1 }] };
+            TorrentContentScan.ForImport(oldProbe, files[0], path).Should().Be(TorrentContentScan.ImportVerdict.Pending);
             await TorrentContentScan.MarkFilterAppliedAsync(db, torrent, "policy", default);
             TorrentContentScan.ReadChecked(db, torrent, "policy", files)!.FilterApplied.Should().BeTrue();
             files[0].Priority = 0;

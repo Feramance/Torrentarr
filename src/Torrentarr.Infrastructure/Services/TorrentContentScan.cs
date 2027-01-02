@@ -14,7 +14,7 @@ namespace Torrentarr.Infrastructure.Services;
 internal static partial class TorrentContentScan
 {
     private const string Kind = "content-scan:v1";
-    internal const int CurrentProbeRevision = 1;
+    internal const int CurrentProbeRevision = 2; // Self-contained demuxer whitelist. Older proof is revalidated only when used.
     private static readonly TimeSpan LeaseDuration = TimeSpan.FromMinutes(3);
     internal sealed record FileEvidence(int Index, string Name, long Size, int Priority, bool Downloaded,
         string? LocalPath, long? LastWriteTicks, string? Verdict, string? LocalExclusion, string? SharedExclusion, string? NativeVersion = null,

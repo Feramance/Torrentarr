@@ -18017,6 +18017,33 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    [Fact]
+    public async Task RejectedContentRechecksProtectionAfterStagedImportVerification()
+    {
+        var torrent = AddTorrent();
+        var path = Path.Combine(_root, "movie.mkv");
+        var lateProtection = false;
+        var deniedAfterChange = false;
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(s => s.EvaluateRemovalAsync(It.IsAny<TorrentInfo>(), TorrentRemovalIntent.RejectedByAllowlist, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                deniedAfterChange |= lateProtection;
+                return lateProtection ? new RemovalDecision([new("hnr.protected", "A new tracker obligation applies.", "Retain the torrent.")]) : new RemovalDecision([]);
+            });
+        using var services = new ServiceCollection().AddSingleton(_db).AddScoped<ISeedingService>(_ => seeding.Object).BuildServiceProvider();
+        var deletion = new SafeDeletionService(_registry.Object, _inventory, new PathMappingService(), _config,
+            NullLogger<SafeDeletionService>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+        var result = await deletion.RemoveRejectedContentTorrentAsync(torrent, _ => Task.FromResult(true), _ => true, () => true,
+            _ => { lateProtection = true; return Task.FromResult(true); });
+        lateProtection.Should().BeTrue("the final staged import verification must be reached");
+        deniedAfterChange.Should().BeTrue();
+        result.Success.Should().BeFalse();
+        result.ContentPreserved.Should().BeTrue();
+        File.ReadAllText(path).Should().Be("data");
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     [Theory]
     [InlineData(false, false, false, true)]
     [InlineData(true, false, false, false)]

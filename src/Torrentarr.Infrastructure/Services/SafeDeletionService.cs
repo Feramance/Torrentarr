@@ -638,8 +638,16 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     if (!rejectionPayloadStaged) await RequireContentScanAsync();
                     else if (mediaRejection && !await verifyMediaImportInactive!(ct))
                         throw new MutationNotDispatchedException("Arr import inactivity or history changed while staging rejected content.");
-                    var finalTarget = await SeedingService.ReadRemovalTargetAsync(_config, _registry, client, current, intent, final.RegistrationLossRetirement, ct);
-                    if (finalTarget == null || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+                    // Arr/history and probe verification can outlive a tracker observation.
+                    // Refresh the complete protection decision after those asynchronous checks.
+                    TorrentInfo? contentAuthorized = null;
+                    final = await ProtectionDecisionAsync(clientInstanceId, hash, ct, current, stateBeforeOwnedPause,
+                        intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null,
+                        mediaRejection: mediaRejection, captureAuthorizedTarget: target => contentAuthorized = target);
+                    if (!final.Allowed) throw new RemovalBlockedException(final);
+                    if (contentAuthorized == null) throw new MutationNotDispatchedException("Final content authorization supplied no target.");
+                    var finalTarget = await SeedingService.ReadRemovalTargetAsync(_config, _registry, client, contentAuthorized, intent, final.RegistrationLossRetirement, ct);
+                    if (finalTarget == null || finalTarget.Tracker != contentAuthorized.Tracker || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
                         || !ReferenceEquals(client, _registry.GetClient(clientInstanceId)))
                         throw new MutationNotDispatchedException("Torrent protection changed during final content validation.");
                     current = finalTarget;

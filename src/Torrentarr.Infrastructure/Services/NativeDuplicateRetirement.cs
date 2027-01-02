@@ -26,6 +26,10 @@ internal static class NativeDuplicateRetirement
     {
         if (!db.Database.IsSqlite() || !config.IsOperationCurrent() || !ReferenceEquals(registry.GetClient(clientId), native)
             || native is not RegisteredTorrentClient { EndpointBinding: { } endpoint }) return;
+        // Native DTOs do not carry the configured instance name. Bind it before
+        // routing/category checks, not after the protection inspection starts.
+        foreach (var torrent in torrents)
+            if (torrent.EndpointBinding == endpoint) torrent.ClientInstanceId = clientId;
         var candidates = new List<(TorrentInfo Target, TorrentInfo[] Complete)>();
         string? Content(TorrentInfo torrent) => NativeClientPath.TryNormalize(torrent.ContentPath, out var path)
             ? NativeClientPath.IsWindows(path) ? path.ToUpperInvariant() : path : null;
@@ -124,6 +128,15 @@ internal static class NativeDuplicateRetirement
                     && p.First.Priority == p.Second.Priority && p.First.Progress == p.Second.Progress && p.First.PieceRange.SequenceEqual(p.Second.PieceRange))
                     && await SeedingService.ReadMutationTargetAsync(config, registry, native, expected, token, exactRemovalCandidate: true) is not null;
             }
+            // Do not fetch a whole piece vector for a record already known to be protected.
+            const TorrentRemovalIntent intent = TorrentRemovalIntent.RedundantUnprotectedDownload;
+            var prospective = await native.GetTorrentAsync(target.Hash, token);
+            if (prospective == null || prospective.EndpointBinding != target.Endpoint || prospective.AddedOn != target.AddedOn
+                || !prospective.Hash.Equals(target.Hash, StringComparison.OrdinalIgnoreCase) || !Current()) return;
+            prospective.ClientInstanceId = target.Client;
+            if (!SeedingService.IsIdleDuplicateCandidate(prospective) || !TorrentProcessor.IsUnregisteredCleanupScope(config, prospective)
+                || TorrentStateCommands.PendingCommand(db, prospective) != null || FailedTorrentReceipt.BlocksRemoval(db, prospective)
+                || !(await seeding.EvaluateRemovalAsync(prospective, intent, token)).Allowed) return;
             if (await ReadPairAsync() is not { } pair)
             {
                 // A different completed record may match even when the first one does not.
@@ -145,7 +158,6 @@ internal static class NativeDuplicateRetirement
                 return;
             }
             if (TorrentStateCommands.PendingCommand(db, pair.Candidate) != null || TorrentStateCommands.PendingCommand(db, pair.Survivor) != null) return;
-            const TorrentRemovalIntent intent = TorrentRemovalIntent.RedundantUnprotectedDownload;
             var decision = await seeding.EvaluateRemovalAsync(pair.Candidate, intent, token);
             if (!decision.Allowed || !await DuplicateTorrentPolicy.NativeRetentionKnownAsync(native, pair.Survivor, token)
                 || !await ArrImportService.VerifyDuplicateImportInactiveAsync(db, config, registry, native, pair.Candidate, filters, token)) return;
@@ -170,11 +182,17 @@ internal static class NativeDuplicateRetirement
                     || await SeedingService.ReadRemovalTargetAsync(config, registry, native, latest.Candidate, intent, false, token) is not { } final) return;
                 var historyFence = SeedingService.ReadDuplicateProgress(db, final, DateTimeOffset.UtcNow);
                 if (historyFence == null || seeding is not SeedingService concrete) return;
-                // Tracker membership is the final remote observation. Evaluate this exact list
-                // rather than using a decision collected before expensive survivor/vector reads.
+                // Refresh tracker membership after the expensive survivor/vector reads, then
+                // fence native progress again: an idle target can start transferring during the tracker RPC.
                 var finalTrackers = await TrackerObservation.ReadAsync(native, final, token, readPrivacy: true);
+                if (await SeedingService.ReadRemovalTargetAsync(config, registry, native, final, intent, false, token) is not { } afterTrackers
+                    || afterTrackers.Tracker != final.Tracker) return;
+                afterTrackers.IsPrivate ??= final.IsPrivate;
+                final = afterTrackers;
                 var finalDecision = await concrete.EvaluateDuplicateRemovalAsync(final, finalTrackers, token);
                 if (!finalDecision.Allowed || !Current() || SeedingService.ReadDuplicateProgress(db, final, DateTimeOffset.UtcNow) != historyFence
+                    || FailedTorrentReceipt.BlocksRemoval(db, final) || ImportRescueReceipt.BlocksRemoval(db, final, intent)
+                    || ArrImportService.HasPendingSecondaryQueueAttribution(db, final)
                     || TorrentStateCommands.PendingCommand(db, final) != command.Value.Removal.Receipt
                     || TorrentStateCommands.PendingCommand(db, latest.Survivor) != command.Value.Survivor.Receipt) return;
                 token.ThrowIfCancellationRequested();

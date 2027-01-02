@@ -914,7 +914,7 @@ public partial class ArrImportService
     {
         var complete = TorrentStateCommands.StorageDownloadCompleted(torrent);
         var intent = complete ? TorrentRemovalIntent.OrdinaryRetirement : TorrentRemovalIntent.RedundantUnprotectedDownload;
-        if (ImportRescueReceipt.BlocksRemoval(db, torrent, intent) || HasPendingSecondaryQueueAttribution(db, torrent)
+        if (FailedTorrentReceipt.BlocksRemoval(db, torrent) || ImportRescueReceipt.BlocksRemoval(db, torrent, intent) || HasPendingSecondaryQueueAttribution(db, torrent)
             || await TorrentLibraryIdentity.UnverifiedImportRows(db, torrent).AsNoTracking().AnyAsync(ct)) return false;
         if (complete) return await ConfirmedImportStillAllowsRemovalAsync(db, native, config, torrent, ct, filters, registry,
             requireFreshImportClearance: true, allowNativeHistoryOnly: true);
@@ -938,7 +938,7 @@ public partial class ArrImportService
         }
         return config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending() && ReferenceEquals(registry.GetClient(torrent.ClientInstanceId), native)
             && !await HasRecordedImportOperationAsync(db, torrent, ct)
-            && !ImportRescueReceipt.BlocksRemoval(db, torrent, intent) && !HasPendingSecondaryQueueAttribution(db, torrent);
+            && !FailedTorrentReceipt.BlocksRemoval(db, torrent) && !ImportRescueReceipt.BlocksRemoval(db, torrent, intent) && !HasPendingSecondaryQueueAttribution(db, torrent);
     }
 
     private async Task<bool> ReconciledQueueRejectionStillApplicableAsync(ArrInstanceConfig arr, TorrentInfo torrent, string category, CancellationToken ct)
