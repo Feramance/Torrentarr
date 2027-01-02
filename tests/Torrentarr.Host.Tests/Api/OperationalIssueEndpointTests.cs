@@ -793,6 +793,52 @@ public sealed class OperationalIssueEndpointTests
     [Theory]
     [InlineData("/web")]
     [InlineData("/api")]
+    public async Task UnicodeIncidentNameSearchMatchesPersistedAndPendingDisplay(string prefix)
+    {
+        using var factory = new IssueFactory();
+        var now = factory.Clock.GetUtcNow().UtcDateTime.AddMinutes(-2);
+        const string name = "Pokémon \"例\"";
+        OperationalIssueReport Report(string hash) => new("automation.tracker", "automation", "Tracker failure", "Hash only", "Retry",
+            ClientInstance: "fixture", SubjectType: "torrent", SubjectId: hash,
+            Evidence: new(TorrentSubject: new("fixture", hash, name, "movies", 1, new string('A', 64))));
+        var saved = Report(new string('a', 40));
+        var pending = Report(new string('b', 40));
+        var reporter = new Mock<IOperationalIssueReporter>();
+        reporter.SetupGet(r => r.Pending).Returns([new PendingOperationalIssue(pending, false, now)]);
+        using var host = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services => services.AddSingleton(reporter.Object)));
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", "test-api-token");
+        using (var scope = host.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            db.OperationalIssues.Add(new()
+            {
+                Code = saved.Code,
+                Category = saved.Category,
+                ClientInstance = saved.ClientInstance,
+                SubjectType = saved.SubjectType,
+                SubjectId = saved.SubjectId,
+                Title = saved.Title,
+                Impact = saved.Impact,
+                FirstObserved = now,
+                LastObserved = now,
+                EvidenceJson = JsonSerializer.Serialize(saved.Evidence)
+            });
+            await db.SaveChangesAsync();
+        }
+        var result = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?q={Uri.EscapeDataString(name)}");
+        result.GetProperty("available").GetBoolean().Should().BeTrue();
+        var group = result.GetProperty("items").EnumerateArray().Single();
+        group.GetProperty("affected").GetInt32().Should().Be(1);
+        group.GetProperty("examples").EnumerateArray().Single().GetProperty("subjectName").GetString().Should().Be(name);
+        var pendingMatch = result.GetProperty("pending").EnumerateArray().Single().GetProperty("report");
+        pendingMatch.GetProperty("subjectId").GetString().Should().Be(pending.SubjectId);
+        pendingMatch.GetProperty("evidence").GetProperty("torrentSubject").GetProperty("name").GetString().Should().Be(name);
+    }
+
+    [Theory]
+    [InlineData("/web")]
+    [InlineData("/api")]
     public async Task PendingAndSavedIssuesCountEachCurrentSubjectOnce(string prefix)
     {
         using var factory = new IssueFactory();

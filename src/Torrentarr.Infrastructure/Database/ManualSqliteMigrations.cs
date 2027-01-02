@@ -613,7 +613,7 @@ public static class ManualSqliteMigrations
     {
         var rows = db.MaintenanceState.AsNoTracking().Where(row => (row.Key.Contains("|protection:")
             || row.Key.EndsWith("|protection-progress") || row.Key.Contains("|native-limits"))
-            && (row.Data.Contains("\"SeedSeconds\"") || row.Data.Contains("\"ClientSeedSeconds\"") || row.Data.Contains("\"ClientRatio\"")))
+            && (row.Data.Contains("\"SeedSeconds\"") || row.Data.Contains("\"ClientSeedSeconds\"") || row.Data.Contains("\"ClientRatio\"") || row.Data.Contains("\"HealthySeeding\"")))
             .Select(row => new { row.Key, row.Data }).ToArray();
         foreach (var row in rows)
         {
@@ -638,11 +638,15 @@ public static class ManualSqliteMigrations
                 seeded |= positive && field != "ClientRatio";
                 property.Remove();
             }
-            if (!changed) continue;
-            state["EverSeeded"] = seeded;
-            state["EverSeededOrTransferred"] = active || seeded;
-            state["InvalidHistoricalEvidence"] = invalid;
-            if (row.Key.Contains("|protection:", StringComparison.Ordinal)) state["EligibleSince"] = JValue.CreateNull();
+            var removedUnusedFlag = state.Remove("HealthySeeding");
+            if (!changed && !removedUnusedFlag) continue;
+            if (changed)
+            {
+                state["EverSeeded"] = seeded;
+                state["EverSeededOrTransferred"] = active || seeded;
+                state["InvalidHistoricalEvidence"] = invalid;
+                if (row.Key.Contains("|protection:", StringComparison.Ordinal)) state["EligibleSince"] = JValue.CreateNull();
+            }
             var updated = state.ToString(Newtonsoft.Json.Formatting.None);
             db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={updated} WHERE Key={row.Key} AND Data={row.Data}");
         }

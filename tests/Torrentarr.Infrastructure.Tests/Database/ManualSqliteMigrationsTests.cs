@@ -29,16 +29,19 @@ public class ManualSqliteMigrationsTests
         var limits = "ONE|HASH|native-limits";
         var malformed = "ONE|OTHER|protection:example.invalid:fixture";
         var independent = "ONE|HASH|some-other-receipt";
+        var unused = "ONE|OTHER2|protection:example.invalid:fixture";
         db.MaintenanceState.AddRange(
-            new() { Key = key, Data = """{"AddedOn":1,"CompletionOn":2,"MaximumDownloadPercent":100,"SeedSeconds":3600,"ClientSeedSeconds":5000,"ClientRatio":1.5,"EligibleSince":"2026-01-01T00:00:00Z"}""" },
+            new() { Key = key, Data = """{"AddedOn":1,"CompletionOn":2,"MaximumDownloadPercent":100,"HealthySeeding":true,"SeedSeconds":3600,"ClientSeedSeconds":5000,"ClientRatio":1.5,"EligibleSince":"2026-01-01T00:00:00Z"}""" },
             new() { Key = limits, Data = """{"AddedOn":1,"PreviousRatioLimit":2,"PreviousTimeLimit":300,"SeedSeconds":0,"ClientSeedSeconds":0,"ClientRatio":0}""" },
             new() { Key = malformed, Data = """{"AddedOn":1,"SeedSeconds":"invalid","ClientSeedSeconds":0,"ClientRatio":0}""" },
+            new() { Key = unused, Data = """{"AddedOn":1,"HealthySeeding":true,"EligibleSince":"2026-01-01T00:00:00Z"}""" },
             new() { Key = independent, Data = """{"seed":"unrelated"}""" });
         db.SaveChanges();
         ManualSqliteMigrations.Apply(db);
         ManualSqliteMigrations.Apply(db);
         var rows = db.MaintenanceState.AsNoTracking().ToDictionary(row => row.Key, row => row.Data);
-        rows[key].Should().NotContain("SeedSeconds").And.NotContain("ClientRatio");
+        rows[key].Should().NotContain("SeedSeconds").And.NotContain("ClientRatio").And.NotContain("HealthySeeding");
+        rows[unused].Should().Be("""{"AddedOn":1,"EligibleSince":"2026-01-01T00:00:00Z"}""");
         var proof = Newtonsoft.Json.Linq.JObject.Parse(rows[key]);
         proof["EverSeeded"]!.Value<bool>().Should().BeTrue();
         proof["EverSeededOrTransferred"]!.Value<bool>().Should().BeTrue();

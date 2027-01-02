@@ -242,6 +242,40 @@ public sealed class OperationalIssueReporterTests
         replacement.Verify(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()), Times.Exactly(3));
     }
 
+    [Fact]
+    public async Task IncidentNameEnrichmentRotatesClientsAndSkipsRepeatedUnavailableEndpoint()
+    {
+        var config = new TorrentarrConfig();
+        var registry = new Mock<ITorrentClientRegistry>();
+        var reads = new List<string>();
+        var endpoint = new string('A', 64);
+        foreach (var client in new[] { "a-offline", "b-offline", "c-healthy" })
+        {
+            config.TorrentClients[client] = new() { Host = "fixture-" + client };
+            var native = new Mock<ITorrentClient>();
+            native.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((string hash, CancellationToken _) =>
+            {
+                reads.Add(client);
+                return client == "c-healthy" ? new TorrentInfo { Hash = hash, Name = "Healthy fixture", AddedOn = 1, EndpointBinding = endpoint } : null;
+            });
+            registry.Setup(r => r.GetClient(client)).Returns(native.Object);
+        }
+        var lookup = new NativeIssueSubjectLookup(config, registry.Object);
+        List<OperationalIssueReport> Reports() => new[] { ("a-offline", 'a'), ("a-offline", 'b'), ("b-offline", 'c'), ("c-healthy", 'd') }
+            .Select(pair => new OperationalIssueReport("automation.tracker", "automation", "Tracker failure", "", "",
+                ClientInstance: pair.Item1, SubjectType: "torrent", SubjectId: new string(pair.Item2, 40),
+                Evidence: new(TorrentSubject: new(pair.Item1, new string(pair.Item2, 40), null, null, 1, endpoint)))).ToList();
+        var first = Reports();
+        var cursor = await OperationalIssueMonitor.EnrichIncidentSubjectsAsync(first, [], lookup, 0, default);
+        reads.Should().Equal("a-offline", "b-offline", "c-healthy");
+        first[^1].Evidence!.TorrentSubject!.Name.Should().Be("Healthy fixture");
+        reads.Clear();
+        var second = Reports();
+        await OperationalIssueMonitor.EnrichIncidentSubjectsAsync(second, [], lookup, cursor, default);
+        reads.Should().Equal("b-offline", "c-healthy", "a-offline");
+        second[^1].Evidence!.TorrentSubject!.Name.Should().Be("Healthy fixture");
+    }
+
     [Theory]
     [InlineData("same", true)]
     [InlineData("readded", false)]

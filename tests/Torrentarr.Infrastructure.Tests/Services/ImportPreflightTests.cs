@@ -6185,9 +6185,11 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task OrphanRetirementDoesNotRequireBlocklistRulesAndNeverDispatchesWhileHnrProtected(bool hnrClear)
+    [InlineData(true, null)]
+    [InlineData(false, null)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task OrphanRetirementDoesNotRequireBlocklistRulesAndNeverDispatchesWhileHnrProtected(bool hnrClear, bool? newerReport)
     {
         _torrent.EndpointBinding = new string('A', 64);
         var owner = _config.ArrInstances["Arr"];
@@ -6208,6 +6210,29 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         _resources["remotepathmapping"] = new JArray();
         _resources["series"] = new JArray();
         _resources["parse"] = new JObject { ["parsedEpisodeInfo"] = new JObject { ["seriesTitle"] = "Example" } };
+        await using var services = new ServiceCollection().AddSingleton(_db).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        var incident = new OperationalIssueReport("torrent.removal.OrphanedCompletedQueue", "automation", "Retirement blocked", "Old incident", "Retry",
+            ArrInstance: "Arr", ClientInstance: "fixture", SubjectType: "torrent", SubjectId: _torrent.Hash.ToUpperInvariant(), Severity: "warning");
+        var retired = false;
+        RegisteredTorrentClient? registered = null;
+        if (newerReport.HasValue)
+        {
+            await reporter.ReportAsync(incident);
+            var native = new Mock<Torrentarr.Infrastructure.ApiClients.QBittorrent.QBittorrentClient>("fixture", 8080, "user", "password", false, "fixture", null);
+            native.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).Returns(async () =>
+            {
+                if (!retired) return _torrent;
+                if (newerReport == true) await reporter.ReportAsync(incident with { Impact = "New incarnation" });
+                return null;
+            });
+            native.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(() => [_torrent]);
+            registered = new RegisteredTorrentClient(native.Object);
+            _torrent.EndpointBinding = registered.EndpointBinding;
+            _registry.Setup(registry => registry.GetClient("fixture")).Returns(registered);
+            _registry.Setup(registry => registry.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["fixture"] = registered });
+        }
+        using var registration = registered;
         var seeding = new Mock<ISeedingService>();
         seeding.Setup(service => service.EvaluateRemovalAsync(_torrent, TorrentRemovalIntent.OrphanedCompletedQueue, It.IsAny<CancellationToken>()))
             .ReturnsAsync(hnrClear ? new RemovalDecision([]) : new RemovalDecision([new("hnr.protected", "Protected", "Wait")]));
@@ -6216,13 +6241,20 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
             .Returns(async (TorrentInfo _, Func<CancellationToken, Task<bool>> verify, CancellationToken token) =>
             {
                 (await verify(token)).Should().BeTrue();
+                retired = true;
                 return new SafeDeletionResult(true, true, 0);
             });
-        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, clock: _clock, seedingService: seeding.Object);
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, clock: _clock, seedingService: seeding.Object, issues: newerReport.HasValue ? reporter : null);
         (await service.TryRetireOrphanedQueueAsync(owner, 5, _torrent, deletion.Object, default)).Should().Be(hnrClear);
         deletion.Verify(service => service.RemoveOrphanedCompletedTorrentAsync(_torrent, It.IsAny<Func<CancellationToken, Task<bool>>>(), It.IsAny<CancellationToken>()), hnrClear ? Times.Once() : Times.Never());
         if (!hnrClear) _reads.Should().BeEmpty();
         _posts.Should().BeEmpty();
+        if (newerReport.HasValue)
+        {
+            var saved = await _db.OperationalIssues.AsNoTracking().SingleAsync(row => row.Code == incident.Code);
+            if (newerReport.Value) { saved.ResolvedAt.Should().BeNull(); saved.Impact.Should().Be("New incarnation"); }
+            else saved.ResolvedAt.Should().NotBeNull();
+        }
     }
 
     [Theory]

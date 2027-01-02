@@ -72,7 +72,6 @@ public sealed class ProtectionObservation
     public bool EverSeeded { get; set; }
     public bool EverSeededOrTransferred { get; set; }
     public bool InvalidHistoricalEvidence { get; set; }
-    public bool HealthySeeding { get; set; }
     public long CompletionOn { get; set; }
     public double MaximumDownloadPercent { get; set; }
     public string PolicyFingerprint { get; set; } = "";
@@ -233,7 +232,6 @@ public static class TrackerProtectionEvaluator
         observation.CompletionOn = torrent.CompletionOn;
         observation.EverSeeded |= torrent.SeedingTime > 0 || HasObservedCompletion(torrent, now);
         observation.EverSeededOrTransferred |= observation.EverSeeded || torrent.Ratio > 0;
-        observation.HealthySeeding = healthy && validNative && IsActivelySeeding(torrent, now);
         observation.LastObserved = now;
     }
 

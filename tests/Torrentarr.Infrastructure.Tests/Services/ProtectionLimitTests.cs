@@ -551,7 +551,6 @@ public sealed class ProtectionLimitTests
             CompletionOn = 2,
             EverSeeded = true,
             EverSeededOrTransferred = true,
-            HealthySeeding = true,
             LastObserved = now.AddSeconds(-10),
             EligibleSince = now.AddMinutes(-60),
             MaximumDownloadPercent = 100
@@ -560,7 +559,6 @@ public sealed class ProtectionLimitTests
         torrent.SeedingTime = -1;
         TrackerProtectionEvaluator.Observe(prior, torrent, true, now, TimeSpan.FromMinutes(2));
         prior.EligibleSince.Should().BeNull();
-        prior.HealthySeeding.Should().BeFalse();
         var unknown = TrackerProtectionEvaluator.Evaluate(torrent, policy, prior, now, true);
         unknown.ObservedSeedSeconds.Should().Be(-1);
         unknown.State.Should().NotBe("eligible");

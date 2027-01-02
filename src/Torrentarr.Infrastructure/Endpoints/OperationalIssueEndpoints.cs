@@ -166,8 +166,16 @@ public static class OperationalIssueEndpoints
             query = query.Where(i => ClientIdentityQuery.Matches(i.ArrInstance, instance) || ClientIdentityQuery.Matches(i.ClientInstance, instance));
         }
         if (!string.IsNullOrWhiteSpace(q))
+        {
+            // JSON-escaped Unicode and quotation marks differ from the displayed name.
+            // Decode incident evidence without making a malformed historical row break the query.
+            var named = db.OperationalIssues.FromSqlInterpolated($"""
+                SELECT * FROM torrentarr_operational_issues
+                WHERE instr(CASE WHEN json_valid(EvidenceJson) THEN json_extract(EvidenceJson, '$.TorrentSubject.Name') END, {q}) > 0
+                """).Select(i => i.Id);
             query = query.Where(i => i.Title.Contains(q) || i.Impact.Contains(q) || i.SubjectId.Contains(q)
-                || (i.EvidenceJson != null && i.EvidenceJson.Contains(q)));
+                || (i.EvidenceJson != null && i.EvidenceJson.Contains(q)) || named.Contains(i.Id));
+        }
         return query;
     }
 
@@ -176,6 +184,7 @@ public static class OperationalIssueEndpoints
         && (string.IsNullOrWhiteSpace(instance) || report.ArrInstance.Equals(instance, StringComparison.OrdinalIgnoreCase) || report.ClientInstance.Equals(instance, StringComparison.OrdinalIgnoreCase))
         && (string.IsNullOrWhiteSpace(q) || report.Title.Contains(q, StringComparison.Ordinal)
             || report.Impact.Contains(q, StringComparison.Ordinal) || report.SubjectId.Contains(q, StringComparison.Ordinal)
+            || report.Evidence?.TorrentSubject?.Name?.Contains(q, StringComparison.Ordinal) == true
             || report.Evidence != null && System.Text.Json.JsonSerializer.Serialize(report.Evidence).Contains(q, StringComparison.Ordinal));
 
     private static async Task DescribeSubjectsAsync(List<OperationalIssue> items, IServiceProvider services, CancellationToken ct)

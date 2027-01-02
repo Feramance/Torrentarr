@@ -286,12 +286,17 @@ public partial class ArrImportService
                     new(torrent.Name, torrent.Category, TorrentRemovalIntent.OrphanedCompletedQueue.ToString(), reason, result.RemovalDecision?.Blockers ?? []))
                 });
         }
-        else if (_issues != null && _qbitManager.GetClient(torrent.ClientInstanceId) is { } native
-            && native is RegisteredTorrentClient { EndpointBinding: { } endpoint } registered && endpoint == torrent.EndpointBinding
-            && await native.GetTorrentAsync(torrent.Hash, ct) == null && ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), native))
+        else if (_issues != null && _qbitManager.GetClient(torrent.ClientInstanceId) is RegisteredTorrentClient { EndpointBinding: { } endpoint } registered
+            && endpoint == torrent.EndpointBinding)
         {
-            registered.RequireCurrentInventory();
-            await _issues.ResolveAsync(report);
+            using var configuration = _config.BeginOperation();
+            var absenceStarted = DateTime.UtcNow;
+            if (await registered.GetTorrentAsync(torrent.Hash, ct) == null && ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), registered)
+                && _config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending())
+            {
+                registered.RequireCurrentInventory();
+                await _issues.ResolveVerifiedAsync(report, absenceStarted, "Confirmed native absence after orphan retirement.", ct);
+            }
         }
         return true;
     }

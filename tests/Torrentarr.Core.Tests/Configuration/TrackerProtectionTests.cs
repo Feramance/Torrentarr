@@ -204,12 +204,10 @@ public class TrackerProtectionTests
         var state = new ProtectionObservation
         {
             LastObserved = Now.AddMinutes(-5),
-            HealthySeeding = true,
             AddedOn = torrent.AddedOn,
             CompletionOn = torrent.CompletionOn
         };
         TrackerProtectionEvaluator.Observe(state, torrent, true, Now, TimeSpan.FromMinutes(5));
-        state.HealthySeeding.Should().BeFalse();
         var result = TrackerProtectionEvaluator.Evaluate(torrent, new() { RequireActiveSeedingDuringGrace = true }, state, Now, true);
         result.ObservedSeedSeconds.Should().Be(torrent.SeedingTime);
         result.State.Should().Be("protected");
