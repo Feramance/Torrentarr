@@ -109,12 +109,14 @@ public sealed class SmbStorageProofTests
     }
 
     [Fact]
-    public void BudgetBlockerIsSpecificAndOtherUnverifiedIdentityErrorsRemainGeneric()
+    public void BudgetAndKnownIdentityFailuresAreSpecificWhileUnknownErrorsRemainGeneric()
     {
         var limit = TimeSpan.FromSeconds(94);
         Assert.Equal("Physical file-reference inspection reached its 94-second budget; complete file references were not verified.",
             OrphanReferenceIndex.InspectionBlocker(new IOException("Physical file-reference inspection reached its budget."), limit));
-        Assert.Null(OrphanReferenceIndex.InspectionBlocker(new IOException("Filesystem did not provide complete stable identity."), limit));
+        Assert.Equal("Filesystem did not provide complete stable identity.",
+            OrphanReferenceIndex.InspectionBlocker(new IOException("Filesystem did not provide complete stable identity."), limit));
+        Assert.Null(OrphanReferenceIndex.InspectionBlocker(new IOException("Unrecognized filesystem exception."), limit));
         Assert.Equal("SMB mount changed during reference verification.",
             OrphanReferenceIndex.InspectionBlocker(new IOException("SMB mount changed during reference verification."), limit));
     }

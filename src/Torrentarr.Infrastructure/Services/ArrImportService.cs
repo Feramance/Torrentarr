@@ -21,6 +21,7 @@ public partial class ArrImportService : IArrImportService
     private readonly SharedFileFilterService? _sharedFilters;
     private readonly ISeedingService? _seedingService;
     private readonly TimeProvider _rescueClock;
+    private readonly bool _mediaScanRequired;
 
     public ArrImportService(
         ILogger<ArrImportService> logger,
@@ -28,12 +29,13 @@ public partial class ArrImportService : IArrImportService
         ITorrentClientRegistry qbitManager,
         TorrentarrDbContext dbContext,
         IOperationalIssueReporter? issues = null, SharedFileFilterService? sharedFilters = null, TimeProvider? clock = null,
-        ISeedingService? seedingService = null)
+        ISeedingService? seedingService = null, IMediaValidationService? mediaValidation = null)
     {
         _logger = logger;
         _issues = issues;
         _sharedFilters = sharedFilters;
         _seedingService = seedingService;
+        _mediaScanRequired = mediaValidation != null;
         _rescueClock = clock ?? TimeProvider.System;
         _config = config;
         _qbitManager = qbitManager;
@@ -347,6 +349,7 @@ public partial class ArrImportService : IArrImportService
         }
         var decisions = new List<(ImportPlanFile File, FileInfo? Info)>();
         var historyItems = IndexExternalImportHistory(history);
+        var scan = TorrentContentScan.ReadSettled(_dbContext, torrent, TorrentContentScan.Policy(_config, torrent, arr.Torrent, filters), files);
         foreach (var file in files)
         {
             ct.ThrowIfCancellationRequested();
@@ -356,6 +359,8 @@ public partial class ArrImportService : IArrImportService
                 && owned != root || file.Progress != 1 || !seen.Add(owned)) return false;
             var local = settings.Maintenance.PathMappings.Count > 0 ? mapper.Resolve(raw, settings.Maintenance.PathMappings)
                 : new PathMappingResult(raw, LocalRoot: torrent.SavePath);
+            if (priorFiles?.GetValueOrDefault(owned)?.State != "confirmed"
+                && VerifiedMediaVerdict(scan, file, local, mapper) == TorrentContentScan.ImportVerdict.Invalid) continue;
             // Without a local mapping, a remote native source can still prove selection and history.
             // Never downgrade a configured mapping or a mismatched readable local payload.
             var nativeOnly = settings.Maintenance.PathMappings.Count == 0

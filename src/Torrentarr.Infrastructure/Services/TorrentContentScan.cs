@@ -1,4 +1,7 @@
 using Microsoft.EntityFrameworkCore;
+using System.Security.Cryptography;
+using System.Text;
+using Torrentarr.Core.Configuration;
 using Newtonsoft.Json;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
@@ -8,7 +11,7 @@ using Torrentarr.Infrastructure.Database;
 namespace Torrentarr.Infrastructure.Services;
 
 /// <summary>Durable, incarnation-specific content evidence. Never authorizes a native write or deletion.</summary>
-internal static class TorrentContentScan
+internal static partial class TorrentContentScan
 {
     private const string Kind = "content-scan:v1";
     private static readonly TimeSpan LeaseDuration = TimeSpan.FromMinutes(3);
@@ -19,7 +22,53 @@ internal static class TorrentContentScan
         [property: JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)] int UnverifiedObservations = 0);
     internal sealed record Scan(string Endpoint, long AddedOn, string Layout, string Policy, string? Lease, long LeaseUntil,
         long? CheckedAt, FileEvidence[] Files, bool FilterApplied = false, long UpdatedAt = 0, long RetryAfter = 0, bool ProbeAvailable = true,
-        [property: JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)] long UnverifiedAt = 0);
+        [property: JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)] long UnverifiedAt = 0,
+        [property: JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)] PreliminaryProbe? Early = null);
+
+    internal static string Policy(TorrentarrConfig config, TorrentInfo torrent, TorrentConfig? cfg, SharedFileFilterService.View? shared)
+    {
+        var payload = JsonConvert.SerializeObject(new
+        {
+            cfg?.FileExtensionAllowlist,
+            cfg?.FileNameExclusionRegex,
+            cfg?.FolderExclusionRegex,
+            cfg?.CaseSensitiveMatches,
+            cfg?.AutoDelete,
+            cfg?.SharedFileFilters,
+            Shared = shared?.Lists.Select(list => new { list.Name, list.Source, list.ContentHash }),
+            Mappings = config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.PathMappings
+        });
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload)));
+    }
+
+    internal enum ImportVerdict { NotRequired, Pending, Valid, Invalid }
+
+    // Import approval belongs to the exact selected native file and its current storage version.
+    // Non-probe Arr-recognized formats retain their existing import rules.
+    internal static ImportVerdict ForImport(Scan? scan, TorrentFileRecord file, string? localPath)
+    {
+        if (!MediaValidationService.RequiresProbe(file.Name)) return ImportVerdict.NotRequired;
+        if (scan?.Files.FirstOrDefault(e => e.Index == file.Index) is not { } item || file.Priority <= 0 || file.Progress != 1
+            || item.Name != file.Name || item.Size != file.Size || item.Priority != file.Priority || !item.Downloaded
+            || localPath == null || item.LocalPath == null || !SafeDeletionService.OrphanReferenceComparer.Equals(item.LocalPath, localPath)
+            || item.LastWriteTicks == null || item.NativeVersion == null || Version(localPath, file.Size) != item.LastWriteTicks
+            || NativeVersion(localPath) != item.NativeVersion) return ImportVerdict.Pending;
+        return item.Verdict switch
+        {
+            "valid" => ImportVerdict.Valid,
+            "invalid" when item.NativeVersion != null => ImportVerdict.Invalid,
+            _ => ImportVerdict.Pending
+        };
+    }
+
+    internal static Task InvalidateAsync(TorrentarrDbContext db, TorrentInfo torrent, Scan scan, CancellationToken ct)
+    {
+        var key = Key(torrent);
+        var expected = JsonConvert.SerializeObject(scan);
+        var updated = JsonConvert.SerializeObject(scan with { CheckedAt = null, FilterApplied = false, RetryAfter = 0 });
+        return SqliteWriteRetry.RunAsync(db, "invalidate changed content scan", async token =>
+            await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={updated} WHERE Key={key} AND Data={expected}", token) == 1, ct);
+    }
 
     private static string Key(TorrentInfo torrent) => MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, Kind);
     private static string Layout(TorrentInfo torrent) => JsonConvert.SerializeObject(new
@@ -73,7 +122,8 @@ internal static class TorrentContentScan
         // A new incarnation can never inherit a completed result or a former claim.
         var state = new Scan(torrent.EndpointBinding!, torrent.AddedOn, Layout(torrent), policy, lease,
             Now().Add(LeaseDuration).Ticks, null, previous != null && SameIncarnation(previous, torrent) ? previous.Files : [], UpdatedAt: Now().Ticks, ProbeAvailable: probeAvailable,
-            UnverifiedAt: previous != null && SameIncarnation(previous, torrent) ? previous.UnverifiedAt : 0);
+            UnverifiedAt: previous != null && SameIncarnation(previous, torrent) ? previous.UnverifiedAt : 0,
+            Early: previous != null && SameIncarnation(previous, torrent) ? previous.Early : null);
         if (!await Replace(raw, state, ct)) return null;
         var owned = JsonConvert.SerializeObject(state);
         try
@@ -102,16 +152,29 @@ internal static class TorrentContentScan
                     {
                         var nativeVersion = NativeVersion(path);
                         item = item with { LocalPath = path, LastWriteTicks = version, NativeVersion = nativeVersion };
-                        if (prior.TryGetValue(file.Index, out var saved) && saved.Name == file.Name && saved.Size == item.Size
+                        var reusable = prior.TryGetValue(file.Index, out var saved) && saved.Name == file.Name && saved.Size == item.Size
                             && saved.LocalPath == path && saved.LastWriteTicks == version && saved.NativeVersion == nativeVersion
-                            && (saved.Verdict == "valid" || saved.Verdict == "invalid" && nativeVersion != null))
-                            item = item with { Verdict = saved.Verdict };
+                            && saved.Verdict is "valid" or "invalid";
+                        if (reusable)
+                            item = item with { Verdict = saved!.Verdict };
                         else if (probeAvailable)
                         {
                             var result = await media.ValidateFileAsync(path, ct);
                             if (!await current(ct) || Version(path, file.Size) != version || NativeVersion(path) != nativeVersion) return null;
                             if (result.Failure?.Cause == "media-rejected") item = item with { Verdict = "invalid" };
                             else if (result.Failure == null && result.IsValid && result.IsMediaFile) item = item with { Verdict = "valid" };
+                        }
+                        if (nativeVersion == null && file.Priority > 0 && item.Verdict is "valid" or "invalid")
+                        {
+                            // Preserve the probe result to avoid repeating the same work, but never
+                            // use it as definitive native evidence without a non-user-settable file version.
+                            item = item with
+                            {
+                                UnverifiedReason = "native-version-unavailable",
+                                ObservedLength = file.Size,
+                                UnverifiedObservations = reusable && saved!.UnverifiedReason == "native-version-unavailable"
+                                    && previous is { Lease: null } && previous.Layout == state.Layout && previous.Policy == policy ? 2 : 1
+                            };
                         }
                     }
                     else if (file.Priority == 0) item = item with { Verdict = "not-downloaded" };
@@ -157,9 +220,9 @@ internal static class TorrentContentScan
                 Files = evidence.ToArray(),
                 Lease = null,
                 LeaseUntil = 0,
-                CheckedAt = evidence.All(file => file.Verdict != null) ? Now().Ticks : null,
+                CheckedAt = evidence.All(file => file.Verdict != null && file.UnverifiedReason == null) ? Now().Ticks : null,
                 UpdatedAt = Now().Ticks,
-                RetryAfter = evidence.All(file => file.Verdict != null) ? 0 : Now().AddMinutes(1).Ticks,
+                RetryAfter = evidence.All(file => file.Verdict != null && file.UnverifiedReason == null) ? 0 : Now().AddMinutes(1).Ticks,
                 UnverifiedAt = evidence.Any(file => file.UnverifiedObservations >= 2) ? Now().Ticks : state.UnverifiedAt
             };
             if (!await Replace(owned, state, ct)) return null;
@@ -233,31 +296,22 @@ internal static class TorrentContentScan
     {
         var files = await client.GetTorrentFilesAsync(torrent.Hash, ct);
         if (!TorrentInventoryService.HasUsableFiles(torrent, files)) return false;
-        if (!VectorMatches(scan, files)) { await Invalidate(); return false; }
-        foreach (var file in scan.Files.Where(file => file.Verdict == "invalid" && file.LocalExclusion == null))
+        if (!VectorMatches(scan, files)) { await InvalidateAsync(db, torrent, scan, ct); return false; }
+        foreach (var file in scan.Files.Where(file => file.Verdict == "invalid" && file.Priority > 0 && file.LocalExclusion == null && file.SharedExclusion == null))
         {
             var path = resolvePath(file.Name);
             if (file.NativeVersion != null && path == file.LocalPath && Version(path, file.Size) == file.LastWriteTicks
                 && NativeVersion(path) == file.NativeVersion) continue;
             // Changed or unverifiable payload evidence cannot authorize cleanup. A subsequent scan may repair the receipt.
-            await Invalidate();
+            await InvalidateAsync(db, torrent, scan, ct);
             return false;
         }
         return true;
-
-        async Task Invalidate()
-        {
-            var key = Key(torrent);
-            var expected = JsonConvert.SerializeObject(scan);
-            var updated = JsonConvert.SerializeObject(scan with { CheckedAt = null, FilterApplied = false, RetryAfter = 0 });
-            await SqliteWriteRetry.RunAsync(db, "invalidate changed content scan", async token =>
-                await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={updated} WHERE Key={key} AND Data={expected}", token) == 1, ct);
-        }
     }
 
     internal static bool VerifySourceVersion(Scan scan, string path)
     {
-        var rejected = scan.Files.Where(file => file.Verdict == "invalid" && file.LocalExclusion == null
+        var rejected = scan.Files.Where(file => file.Verdict == "invalid" && file.Priority > 0 && file.LocalExclusion == null && file.SharedExclusion == null
             && file.LocalPath != null && SafeDeletionService.OrphanReferenceComparer.Equals(file.LocalPath, path));
         return rejected.All(file => file.NativeVersion != null && Version(path, file.Size) == file.LastWriteTicks
             && NativeVersion(path) == file.NativeVersion);

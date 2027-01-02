@@ -55,6 +55,9 @@ public interface IArrImportService
     Task ProcessStalledBlocklistAsync(TorrentInfo torrent, string category, bool removed, CancellationToken ct = default)
         => Task.CompletedTask;
 
+    Task<bool> VerifyInactiveForContentRejectionAsync(TorrentInfo torrent, string category, CancellationToken ct = default)
+        => Task.FromResult(false);
+
     Task PreparePostImportBlocklistAsync(TorrentInfo torrent, string category, CancellationToken ct = default)
         => Task.CompletedTask;
 }

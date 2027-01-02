@@ -485,7 +485,8 @@ public partial class ArrImportService
             if (queueInventory.Count > 0 && !ObserveHistoryInventory(queueInventory, files)) return ImportRescueOutcome.Pending;
             var preview = await client.GetManualImportsAsync(matching[0].DownloadId!, token);
             var prepared = PrepareRescueFile(_dbContext, torrent, matching[0], arr.Torrent, settings.Maintenance.PathMappings, files, preview, filters, token);
-            if (prepared == null) return ImportRescueOutcome.NotApplicable;
+            if (prepared == null || !await VerifyRescueMediaAsync(torrent, arr, files, prepared, filters, token))
+                return ImportRescueOutcome.NotApplicable;
             var freshQueue = await ReadLegacyRescueQueueAsync(client, torrent, token, historyInventory: queueInventory);
             if (freshQueue.Length != 1 || !SameRescueQueue(matching[0], freshQueue[0], torrent, settings.Maintenance.PathMappings))
                 return ImportRescueOutcome.NotApplicable;
@@ -501,7 +502,8 @@ public partial class ArrImportService
                     var refreshed = PrepareRescueFile(_dbContext, torrent, freshQueue[0], arr.Torrent, settings.Maintenance.PathMappings,
                         files, await client.GetManualImportsAsync(freshQueue[0].DownloadId!, token), filters, token);
                     var profile = await ReadFormatProfileAsync(Read, current);
-                    if (refreshed == null || !JToken.DeepEquals(prepared.File, refreshed.File)
+                    if (refreshed == null || !await VerifyRescueMediaAsync(torrent, arr, files, refreshed, filters, token)
+                        || !JToken.DeepEquals(prepared.File, refreshed.File)
                         || AssessCustomFormat(CustomFormatScore(refreshed.Candidate, profile), [], true, ReadMinimumFormatScore(profile))
                             != FormatAssessment.Accepted)
                         return ImportRescueOutcome.NotApplicable;
@@ -566,7 +568,8 @@ public partial class ArrImportService
                     throw new MutationNotDispatchedException("Torrent changed before import rescue dispatch.");
                 var currentPrepared = PrepareRescueFile(_dbContext, current!, dispatchQueue[0], arr.Torrent, settings.Maintenance.PathMappings,
                     currentFiles, preview, _sharedFilters?.Capture(arr.Torrent), token);
-                if (!CurrentPolicy() || currentPrepared == null || !SameRescueSelection(prepared, currentPrepared, strictSpelling))
+                if (!CurrentPolicy() || currentPrepared == null || !SameRescueSelection(prepared, currentPrepared, strictSpelling)
+                    || !await VerifyRescueMediaAsync(current!, arr, currentFiles, currentPrepared, _sharedFilters?.Capture(arr.Torrent), token))
                     throw new MutationNotDispatchedException("Native file selection or payload changed before import rescue dispatch.");
                 token.ThrowIfCancellationRequested();
                 dispatched = true;
@@ -852,6 +855,19 @@ public partial class ArrImportService
                 selected.Add(new(file, path, mapping.LocalPath, mapping.LocalRoot));
         }
         return true;
+    }
+
+    private async Task<bool> VerifyRescueMediaAsync(TorrentInfo torrent, ArrInstanceConfig arr, IReadOnlyList<TorrentFileRecord> files,
+        RescueFile prepared, SharedFileFilterService.View? filters, CancellationToken ct)
+    {
+        var file = files.SingleOrDefault(entry => entry.Index == prepared.Index);
+        if (file == null) return false;
+        var scan = TorrentContentScan.ReadSettled(_dbContext, torrent, TorrentContentScan.Policy(_config, torrent, arr.Torrent, filters), files);
+        var verdict = TorrentContentScan.ForImport(scan, file, prepared.LocalPath);
+        if (verdict == TorrentContentScan.ImportVerdict.Invalid) return false;
+        if (!_mediaScanRequired || verdict is TorrentContentScan.ImportVerdict.Valid or TorrentContentScan.ImportVerdict.NotRequired) return true;
+        if (scan?.CheckedAt != null) await TorrentContentScan.InvalidateAsync(_dbContext, torrent, scan, ct);
+        return false;
     }
 
     internal static RescueFile? PrepareRescueFile(TorrentarrDbContext db, TorrentInfo torrent, QueueItem queue, TorrentConfig policy,

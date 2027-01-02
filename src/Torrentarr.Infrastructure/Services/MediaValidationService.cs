@@ -120,10 +120,7 @@ public class MediaValidationService : IMediaValidationService
                 return result;
             }
 
-            var stream = probeResult.Streams?.FirstOrDefault(stream => !string.IsNullOrWhiteSpace(stream.CodecName)
-                && (VideoExtensions.Contains(extension)
-                    ? stream.CodecType == "video" && stream.Width > 0 && stream.Height > 0 && stream.Disposition?.AttachedPicture != 1
-                    : stream.CodecType == "audio"));
+            var stream = RecognizedStream(probeResult, extension);
             if (stream == null)
             {
                 result.ErrorMessage = "File contains no usable stream of the expected media type.";
@@ -162,6 +159,30 @@ public class MediaValidationService : IMediaValidationService
         }
 
         return result;
+    }
+
+    private static FFprobeStream? RecognizedStream(FFprobeResult result, string extension) => result.Streams?.FirstOrDefault(stream =>
+        !string.IsNullOrWhiteSpace(stream.CodecName) && (VideoExtensions.Contains(extension)
+            ? stream.CodecType == "video" && stream.Width > 0 && stream.Height > 0 && stream.Disposition?.AttachedPicture != 1
+            : stream.CodecType == "audio"));
+
+    public async Task<bool> RecognizePartialMediaAsync(string verifiedPrefixPath, CancellationToken cancellationToken = default)
+    {
+        if (!IsFFprobeAvailable || !RequiresProbe(verifiedPrefixPath)) return false;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        budget.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            var result = await RunFFprobeAsync(verifiedPrefixPath, budget.Token);
+            return result != null && RecognizedStream(result, Path.GetExtension(verifiedPrefixPath)) != null;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex) when (ex is not OperationCanceledException || budget.IsCancellationRequested)
+        {
+            // Missing bytes or an unrecognized header cannot establish invalid media.
+            _logger.LogDebug("Preliminary media probe is inconclusive ({ErrorType})", ex.GetType().Name);
+            return false;
+        }
     }
 
     private static OperationalIssueReport FileIssue(string path) => new("media.inspection", "automation",

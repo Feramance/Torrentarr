@@ -38,21 +38,23 @@ public sealed class TorrentProcessorAutoDeleteTests : IDisposable
 
     private TorrentProcessor CreateProcessor(
         IArrImportService? import = null,
-        IMediaValidationService? media = null, ISafeDeletionService? deletion = null, TorrentInfo? torrent = null)
+        IMediaValidationService? media = null, ISafeDeletionService? deletion = null, TorrentInfo? torrent = null, bool autoDelete = false)
     {
         var config = new TorrentarrConfig();
-        config.ArrInstances["Radarr-Movies"] = new ArrInstanceConfig { Type = "radarr", Category = "movies" };
+        config.ArrInstances["Radarr-Movies"] = new ArrInstanceConfig { Type = "radarr", Category = "movies", URI = "http://fixture.invalid", APIKey = "fixture", Torrent = { AutoDelete = autoDelete } };
         ITorrentClientRegistry registry = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance);
         if (torrent != null)
         {
             config.TorrentClients[torrent.ClientInstanceId] = new() { Host = "fixture", ManagedCategories = ["movies"], DownloadPath = torrent.SavePath };
             var client = new Mock<ITorrentClient>();
             client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+            client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
             var file = torrent.ContentPath;
             client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([
                 new() { Index = 0, Name = Path.GetRelativePath(torrent.SavePath, file), Size = new FileInfo(file).Length, Progress = 1, Priority = 1 }]);
             var registered = new Mock<ITorrentClientRegistry>();
             registered.Setup(r => r.GetClient(torrent.ClientInstanceId)).Returns(client.Object);
+            registered.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { [torrent.ClientInstanceId] = client.Object });
             registry = registered.Object;
         }
         return new TorrentProcessor(
@@ -91,14 +93,14 @@ public sealed class TorrentProcessorAutoDeleteTests : IDisposable
         media.SetupGet(m => m.IsFFprobeAvailable).Returns(true);
         var import = new Mock<IArrImportService>(MockBehavior.Strict);
         var processor = CreateProcessor(import.Object, media.Object);
-        var dir = Path.Combine(Path.GetTempPath(), "torrentarr-ad-" + Guid.NewGuid().ToString("N"));
+        var dir = Path.Combine(TestPaths.TempPath, "torrentarr-ad-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
 
         try
         {
             await processor.RunPostImportAutoDeleteCleanupAsync(
                 new TorrentInfo { Hash = "abc", Name = "movie", Category = "movies", ContentPath = dir },
-                new ArrInstanceConfig { Category = "movies", Torrent = { AutoDelete = false } },
+                new ArrInstanceConfig { Category = "movies", Type = "radarr", Torrent = { AutoDelete = false } },
                 dir,
                 CancellationToken.None);
 
@@ -112,13 +114,41 @@ public sealed class TorrentProcessorAutoDeleteTests : IDisposable
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DefinitivelyInvalidSingleFileNeverImportsAndBlocklistsOnlyAfterSafeRemoval(bool allowed)
+    {
+        var dir = TestPaths.CreateTempSubdirectory("torrentarr-invalid-preimport-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "movie.mkv"); await File.WriteAllTextAsync(path, "x");
+            var torrent = CompletedTorrent(dir.FullName);
+            _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = torrent.ClientInstanceId, Category = torrent.Category });
+            await _db.SaveChangesAsync();
+            var media = new Mock<IMediaValidationService>(); media.SetupGet(m => m.IsFFprobeAvailable).Returns(true);
+            media.Setup(m => m.ValidateFileAsync(path, It.IsAny<CancellationToken>())).ReturnsAsync(new MediaValidationResult { Failure = FailureDiagnostics.Create("ffprobe", "validate media", "media-rejected") });
+            var import = new Mock<IArrImportService>();
+            import.Setup(i => i.VerifyInactiveForContentRejectionAsync(It.IsAny<TorrentInfo>(), "movies", It.IsAny<CancellationToken>())).ReturnsAsync(true);
+            var deletion = new Mock<ISafeDeletionService>();
+            deletion.Setup(d => d.RemoveRejectedContentTorrentAsync(It.IsAny<TorrentInfo>(), It.IsAny<Func<CancellationToken, Task<bool>>>(), It.IsAny<Func<string, bool>>(), It.IsAny<CancellationToken>())).ReturnsAsync(new SafeDeletionResult(allowed, true, 0));
+            var processor = CreateProcessor(import.Object, media.Object, deletion.Object, torrent, autoDelete: true);
+            await processor.ImportTorrentAsync(torrent.Hash, torrent.ClientInstanceId);
+            import.Verify(i => i.TriggerImportAsync(It.IsAny<TorrentInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+            deletion.Verify(d => d.RemoveRejectedContentTorrentAsync(It.IsAny<TorrentInfo>(), It.IsAny<Func<CancellationToken, Task<bool>>>(), It.IsAny<Func<string, bool>>(), It.IsAny<CancellationToken>()), Times.Once);
+            import.Verify(i => i.ProcessStalledBlocklistAsync(It.IsAny<TorrentInfo>(), "movies", true, It.IsAny<CancellationToken>()), allowed ? Times.Once() : Times.Never());
+            File.Exists(path).Should().BeTrue("the fixture only simulates the protected removal boundary");
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]
     [InlineData(true, true)]
     public async Task AutoDeleteOn_ZeroValidMedia_RequiresProtectedRemoval(bool allowed, bool inspectionUnavailable)
     {
-        var dir = Path.Combine(Path.GetTempPath(), "torrentarr-ad-" + Guid.NewGuid().ToString("N"));
+        var dir = Path.Combine(TestPaths.TempPath, "torrentarr-ad-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         await File.WriteAllTextAsync(Path.Combine(dir, "movie.mkv"), "x");
 
@@ -137,7 +167,7 @@ public sealed class TorrentProcessorAutoDeleteTests : IDisposable
 
         await processor.RunPostImportAutoDeleteCleanupAsync(
             torrent,
-            new ArrInstanceConfig { Category = "movies", Torrent = { AutoDelete = true } },
+            new ArrInstanceConfig { Category = "movies", Type = "radarr", Torrent = { AutoDelete = true } },
             dir,
             CancellationToken.None);
 
@@ -181,7 +211,7 @@ public sealed class TorrentProcessorAutoDeleteTests : IDisposable
     [Fact]
     public async Task AutoDeleteOn_ValidMedia_LeavesFilesAndSkipsBlocklist()
     {
-        var dir = Path.Combine(Path.GetTempPath(), "torrentarr-ad-" + Guid.NewGuid().ToString("N"));
+        var dir = Path.Combine(TestPaths.TempPath, "torrentarr-ad-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         await File.WriteAllTextAsync(Path.Combine(dir, "movie.mkv"), "x");
 
@@ -198,7 +228,7 @@ public sealed class TorrentProcessorAutoDeleteTests : IDisposable
         {
             await processor.RunPostImportAutoDeleteCleanupAsync(
                 torrent,
-                new ArrInstanceConfig { Category = "movies", Torrent = { AutoDelete = true } },
+                new ArrInstanceConfig { Category = "movies", Type = "radarr", Torrent = { AutoDelete = true } },
                 dir,
                 CancellationToken.None);
 

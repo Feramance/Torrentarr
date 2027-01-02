@@ -1661,7 +1661,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
             mediaValidation: media.Object, safeDeletion: _deletion);
 
         await processor.RunPostImportAutoDeleteCleanupAsync(observed,
-            new ArrInstanceConfig { Category = "movies", Torrent = { AutoDelete = true } }, source, default);
+            new ArrInstanceConfig { Category = "movies", Type = "radarr", Torrent = { AutoDelete = true } }, source, default);
 
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()),
             removed ? Times.Once() : Times.Never());

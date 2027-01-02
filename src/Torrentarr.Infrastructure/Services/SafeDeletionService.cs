@@ -45,14 +45,22 @@ public sealed class SafeDeletionService : ISafeDeletionService
     public Task<SafeDeletionResult> RemoveTorrentAsync(string clientInstanceId, string hash, bool removeContent, CancellationToken ct = default)
         => RemoveAsync(clientInstanceId, hash, removeContent, null, ct);
 
-    public async Task<SafeDeletionResult> RemovePostImportTorrentAsync(TorrentInfo inspected, Func<CancellationToken, Task<bool>> verifyContent,
+    public Task<SafeDeletionResult> RemovePostImportTorrentAsync(TorrentInfo inspected, Func<CancellationToken, Task<bool>> verifyContent,
         Func<string, bool> verifySourceVersion, CancellationToken ct = default)
+        => RemoveScannedTorrentAsync(inspected, verifyContent, verifySourceVersion, TorrentRemovalIntent.SeedingLimit, ct);
+
+    public Task<SafeDeletionResult> RemoveRejectedContentTorrentAsync(TorrentInfo inspected, Func<CancellationToken, Task<bool>> verifyContent,
+        Func<string, bool> verifySourceVersion, CancellationToken ct = default)
+        => RemoveScannedTorrentAsync(inspected, verifyContent, verifySourceVersion, TorrentRemovalIntent.RejectedByAllowlist, ct);
+
+    private async Task<SafeDeletionResult> RemoveScannedTorrentAsync(TorrentInfo inspected, Func<CancellationToken, Task<bool>> verifyContent,
+        Func<string, bool> verifySourceVersion, TorrentRemovalIntent intent, CancellationToken ct)
     {
         if (inspected.AddedOn <= 0 || string.IsNullOrWhiteSpace(inspected.ContentPath) || string.IsNullOrWhiteSpace(inspected.SavePath))
             return new(false, true, 0, "The inspected torrent has no verifiable add time or payload paths.");
         try
         {
-            return await RemoveAsync(inspected.ClientInstanceId, inspected.Hash, true, null, ct, observedTorrent: inspected,
+            return await RemoveAsync(inspected.ClientInstanceId, inspected.Hash, true, null, ct, intent: intent, observedTorrent: inspected,
                 trackPostImportQueue: true, verifyContentScan: verifyContent, verifyContentSource: verifySourceVersion);
         }
         catch (RemovalBlockedException blocked)

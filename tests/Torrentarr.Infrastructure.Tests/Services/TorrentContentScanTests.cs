@@ -18,6 +18,102 @@ public sealed class TorrentContentScanTests
         public override DateTimeOffset GetUtcNow() => _time;
         internal void Advance() => _time = _time.AddMinutes(2);
     }
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PreliminaryPrefixContainsOnlyContiguousNativeHashVerifiedBytes(bool matches)
+    {
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-prefix-proof-");
+        try
+        {
+            var source = Path.Combine(root.FullName, "movie.mkv.!qB");
+            var copy = Path.Combine(root.FullName, "prefix.mkv");
+            var data = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+            var hashes = Enumerable.Range(0, 3).Select(i => Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(data.AsSpan(i * 4, 4)))).ToArray();
+            var torrent = new TorrentInfo { Hash = new string('A', 40), AddedOn = 1 };
+            var file = new TorrentFileRecord { Name = "movie.mkv", Index = 0, Size = 12, Priority = 1, Progress = .3, PieceRange = [0, 2] };
+            var pieces = new TorrentPieceEvidence(torrent.Hash, null, torrent.AddedOn, 4, 12, hashes, [2, 0, 2]);
+            TorrentContentScan.TryVerifiedPrefixLength(torrent, file, pieces, out var length).Should().BeTrue();
+            length.Should().Be(4, "a later verified piece does not make the intervening hole safe to probe");
+            if (!matches) data[0] = 0;
+            await File.WriteAllBytesAsync(source, data);
+            (await TorrentContentScan.CopyVerifiedPrefixAsync(source, copy, pieces, length, default)).Should().Be(matches);
+            if (matches) (await File.ReadAllBytesAsync(copy)).Should().Equal(data.Take(4));
+            TorrentContentScan.TryVerifiedPrefixLength(torrent, file, pieces with { AddedOn = 2 }, out _).Should().BeFalse();
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("valid")]
+    [InlineData("invalid")]
+    public void CachedProbeWithoutReliableNativeVersionCannotAuthorizeImportOrRejection(string verdict)
+    {
+        var file = new TorrentFileRecord { Name = "movie.mkv", Index = 0, Size = 7, Priority = 1, Progress = 1 };
+        var evidence = new TorrentContentScan.FileEvidence(0, file.Name, file.Size, file.Priority, true,
+            "/downloads/movie.mkv", 123, verdict, null, null);
+        var receipt = new TorrentContentScan.Scan(new string('A', 64), 1, "layout", "policy", null, 0, 123, [evidence]);
+        TorrentContentScan.ForImport(receipt, file, evidence.LocalPath).Should().Be(TorrentContentScan.ImportVerdict.Pending);
+    }
+
+    [Fact]
+    public async Task PreliminarySingleFileRecognitionUsesIncompleteSuffixOnceAndNeverMarksLifetimeScanComplete()
+    {
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-early-probe-");
+        try
+        {
+            await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+            await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+            var path = Path.Combine(root.FullName, "movie.mkv");
+            var data = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+            await File.WriteAllBytesAsync(path + ".!qB", data);
+            var config = new Torrentarr.Core.Configuration.TorrentarrConfig(); config.TorrentClients["one"] = new() { Host = "fixture" };
+            var torrent = new TorrentInfo
+            {
+                Hash = new string('A', 40),
+                ClientInstanceId = "one",
+                EndpointBinding = new string('B', 64),
+                AddedOn = 1,
+                State = "downloading",
+                Progress = .3,
+                AmountLeft = 8,
+                Size = 12,
+                TotalSize = 12,
+                SavePath = root.FullName,
+                ContentPath = path,
+                ReportedDownloadPath = ""
+            };
+            var file = new TorrentFileRecord { Name = "movie.mkv", Index = 0, Size = 12, Priority = 1, Progress = .3, PieceRange = [0, 2] };
+            var hashes = Enumerable.Range(0, 3).Select(i => Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(data.AsSpan(i * 4, 4)))).ToArray();
+            var client = new Mock<ITorrentClient>(); client.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("one", "qbittorrent"));
+            client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([file]);
+            client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+            client.Setup(c => c.GetTorrentPieceEvidenceAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(new TorrentPieceEvidence(torrent.Hash, null, torrent.AddedOn, 4, 12, hashes, [2, 0, 2]));
+            client.Setup(c => c.GetNativeFileStorageLayoutAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new NativeFileStorageLayout(NativeUnwantedFolderMode.Direct, true));
+            var media = new Mock<IMediaValidationService>(); media.SetupGet(m => m.IsFFprobeAvailable).Returns(true);
+            media.Setup(m => m.RecognizePartialMediaAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((string prefix, CancellationToken _) =>
+            {
+                Path.GetExtension(prefix).Should().Be(".mkv"); File.ReadAllBytes(prefix).Should().Equal(data.Take(4)); return true;
+            });
+            media.Setup(m => m.ValidateFileAsync(path, It.IsAny<CancellationToken>())).ReturnsAsync(new MediaValidationResult { IsValid = true, IsMediaFile = true });
+            var clock = new ManualClock();
+            await TorrentContentScan.InspectEarlyAsync(db, config, torrent, client.Object, media.Object, clock, default);
+            clock.Advance();
+            await TorrentContentScan.InspectEarlyAsync(db, config, torrent, client.Object, media.Object, clock, default);
+            var raw = MaintenancePersistence.ReadRaw(db, MaintenancePersistence.Key("one", torrent.Hash, "content-scan:v1"));
+            var early = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentContentScan.Scan>(raw!)!;
+            early.CheckedAt.Should().BeNull(); early.Early!.Recognized.Should().BeTrue();
+            media.Verify(m => m.RecognizePartialMediaAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+            media.Verify(m => m.ValidateFileAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+            File.Move(path + ".!qB", path);
+            torrent.Progress = 1; torrent.AmountLeft = 0; torrent.State = "uploading"; torrent.CompletionOn = 2; file.Progress = 1;
+            var final = await TorrentContentScan.InspectAsync(db, torrent, client.Object, media.Object, "policy", _ => path, _ => (null, null), _ => Task.FromResult(true), default, clock: clock);
+            final!.CheckedAt.Should().NotBeNull(); final.Early!.Recognized.Should().BeTrue();
+            media.Verify(m => m.ValidateFileAsync(path, It.IsAny<CancellationToken>()), Times.Once);
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
     [Fact]
     public async Task ScanCheckpointsSuccessfulFilesAndReusesThemAcrossRestartAndPolicyChange()
     {

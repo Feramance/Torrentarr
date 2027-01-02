@@ -222,6 +222,17 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
         _commands.Should().ContainSingle();
     }
 
+    [Fact]
+    public async Task RescueNeverDispatchesNewManualImportWithoutCurrentMediaVerification()
+    {
+        var media = new Mock<IMediaValidationService>(); media.SetupGet(m => m.IsFFprobeAvailable).Returns(true);
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, _issues.Object,
+            clock: _clock, seedingService: _protection.Object, mediaValidation: media.Object);
+        await service.TryRescueImportAsync(_torrent, "movies");
+        _commands.Should().BeEmpty();
+        HasPendingReceipt(_db).Should().BeFalse();
+    }
+
     [Theory]
     [InlineData("media", false)]
     [InlineData("auxiliary", true)]

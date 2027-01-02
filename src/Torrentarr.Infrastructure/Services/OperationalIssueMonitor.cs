@@ -498,6 +498,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             && (RoutineCooldown(p)
                 ? p.DeadlineMissed || p.LatestRecoveryStart is { } latest && p.AnnounceCooldownUntil > latest
                 : !AccountingBlocked(p) || !NeedsAccountingAttention(p));
+    internal static bool ProtectionRiskAbsent(ProtectionDecision p) => !SeparateProtectionRisk(p);
     private static bool NeedsAccountingAttention(ProtectionDecision p) => TorrentTracker.IsFailureStatus(p.TrackerStatus)
         || !string.IsNullOrWhiteSpace(p.TrackerMessage);
     private static bool RegistrationRejected(ProtectionDecision p) => !string.IsNullOrWhiteSpace(p.Tracker)
@@ -1103,10 +1104,11 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                         {
                             var decisions = state.Protection.Where(p => ClientIdentityQuery.Matches(p.ClientInstanceId, row.ClientInstance)
                                 && p.TorrentHash.Equals(hash, StringComparison.OrdinalIgnoreCase) && (row.SubjectType == "client" || MatchesIssueSubject(row, p))).ToArray();
-                            return decisions.Length > 0 && decisions.All(p => !SeparateProtectionRisk(p) && condition(p));
+                            return decisions.Length > 0 && decisions.All(p => ProtectionRiskAbsent(p) && condition(p));
                         })?.Started;
-                    if (VerifiedAliases(row => VerifiedProtection(row, p => p.StoragePauseRisk || p.SeedingInProgress
-                        || RoutineCooldown(p) || p.State is "eligible" or "protected")) is { } protectionAt)
+                    // This issue describes independent deadline/native-stop risks, not HnR clearance.
+                    // A fresh unknown tracker-account state does not keep a *repaired* native-stop risk open.
+                    if (VerifiedAliases(row => VerifiedProtection(row, _ => true)) is { } protectionAt)
                     {
                         var resolution = VerifiedAliases(row => VerifiedProtection(row, p => p.StoragePauseRisk)).HasValue
                             ? "Tracked in Manage; the free-space allocator is still managing the pause"

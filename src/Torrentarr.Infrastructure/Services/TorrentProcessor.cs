@@ -835,8 +835,37 @@ public partial class TorrentProcessor : ITorrentProcessor
             && TorrentContentScan.Complete(torrent))
         {
             var files = await client.GetTorrentFilesAsync(torrent.Hash, cancellationToken);
-            if (TorrentInventoryService.HasUsableFiles(torrent, files))
-                await EnsureContentScanAsync(torrent, client, scanConfig.Torrent, cancellationToken, files);
+            if (!TorrentInventoryService.HasUsableFiles(torrent, files)) return;
+            var scan = await EnsureContentScanAsync(torrent, client, scanConfig.Torrent, cancellationToken, files);
+            if (scan != null && AllEligibleImportMediaRejected(scan, scanConfig.Type))
+            {
+                // Even when AutoDelete is disabled, invalidate stale negative evidence rather than
+                // trapping a repaired native payload behind a historical rejected verdict.
+                try
+                {
+                    if (!await TorrentContentScan.VerifyNegativeEvidenceAsync(_dbContext, torrent, client, scan,
+                        name => ResolveReferencedLocalPath(torrent, name), cancellationToken)) return;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { return; }
+                await RunPostImportAutoDeleteCleanupAsync(torrent, scanConfig, localContentPath ?? "", cancellationToken, beforeImport: true);
+                return; // Definitive invalid content must never reach an Arr import request.
+            }
+            // Valid siblings may proceed while another file remains pending; the Arr service
+            // checks each prepared row and repeats exact verification at its dispatch boundary.
+            if (scan == null)
+            {
+                var shared = CaptureSharedFilters(scanConfig.Torrent);
+                if (scanConfig.Torrent.SharedFileFilters.Count > 0 && shared?.Available != true) return;
+                FileFilterMatcher matcher;
+                try { matcher = new FileFilterMatcher(scanConfig.Torrent); }
+                catch (FileFilterMatcher.PatternException ex) { await ReportPatternHoldAsync(torrent, ex.Message); return; }
+                var policy = ContentScanPolicy(torrent, scanConfig.Torrent, shared);
+                var settled = TorrentContentScan.ReadSettled(_dbContext, torrent, policy, files);
+                if (!files.Any(file => file.Priority > 0 && ArrImportService.IsImportMedia(file.Name, scanConfig.Type.ToLowerInvariant())
+                    && matcher.LocalReason(file.Name) == null && shared?.Match(file.Name) == null
+                    && (!MediaValidationService.RequiresProbe(file.Name) || settled?.Files.Any(item => item.Index == file.Index && item.Verdict == "valid" && item.NativeVersion != null) == true)))
+                    return;
+            }
         }
 
         using var activityClient = ArrActivityTracking.ForClient(torrent.QBitInstanceName);
@@ -925,7 +954,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         TorrentInfo torrent,
         ArrInstanceConfig arrCfg,
         string contentPath,
-        CancellationToken ct)
+        CancellationToken ct, bool beforeImport = false)
     {
         if (!arrCfg.Torrent.AutoDelete || _mediaValidation == null || !TorrentContentScan.Complete(torrent)
             || MaintenanceRecovery.BlocksAutomaticRemoval(_dbContext, torrent,
@@ -953,14 +982,16 @@ public partial class TorrentProcessor : ITorrentProcessor
         var client = _qbitManager.GetClient(torrent.ClientInstanceId);
         if (client == null) return;
         TorrentContentScan.Scan? scan;
+        var sharedView = CaptureSharedFilters(arrCfg.Torrent);
+        var policy = ContentScanPolicy(torrent, arrCfg.Torrent, sharedView);
         try
         {
-            var policy = ContentScanPolicy(torrent, arrCfg.Torrent, CaptureSharedFilters(arrCfg.Torrent));
-            if (TorrentContentScan.ReadChecked(_dbContext, torrent, policy) is { } known && HasValidScannedContent(known)) return;
+            if (arrCfg.Torrent.SharedFileFilters.Count > 0 && sharedView?.Available != true) return;
+            if (TorrentContentScan.ReadChecked(_dbContext, torrent, policy) is { } known && !AllEligibleImportMediaRejected(known, arrCfg.Type)) return;
             var files = await client.GetTorrentFilesAsync(torrent.Hash, ct);
             if (!TorrentInventoryService.HasUsableFiles(torrent, files)) return;
-            scan = await EnsureContentScanAsync(torrent, client, arrCfg.Torrent, ct, files);
-            if (scan == null || HasValidScannedContent(scan)) return;
+            scan = await EnsureContentScanAsync(torrent, client, arrCfg.Torrent, ct, files, sharedView);
+            if (scan == null || !AllEligibleImportMediaRejected(scan, arrCfg.Type)) return;
         }
         catch (FileFilterMatcher.PatternException ex)
         {
@@ -968,17 +999,22 @@ public partial class TorrentProcessor : ITorrentProcessor
             return;
         }
         // Only a completed scan with fresh native evidence establishes that no eligible media is valid.
+        bool CurrentScanPolicy() => FilePriorityTargetCurrent(client, torrent)
+            && (arrCfg.Torrent.SharedFileFilters.Count == 0 || sharedView?.Available == true && _sharedFilters?.IsCurrent(arrCfg.Torrent, sharedView) == true)
+            && scan!.Policy == ContentScanPolicy(torrent, arrCfg.Torrent, sharedView);
         async Task<bool> VerifyContent(CancellationToken token)
         {
-            if (!FilePriorityTargetCurrent(client, torrent)) return false;
+            if (!CurrentScanPolicy()) return false;
             try
             {
+                if (beforeImport && (_importService == null || ImportRescueReceipt.BlocksRemoval(_dbContext, torrent, TorrentRemovalIntent.RejectedByAllowlist)
+                    || !await _importService.VerifyInactiveForContentRejectionAsync(torrent, ResolveOwner(torrent) ?? torrent.Category, token))) return false;
                 if (!await TorrentContentScan.VerifyNegativeEvidenceAsync(_dbContext, torrent, client, scan!,
                     name => ResolveReferencedLocalPath(torrent, name), token)) return false;
                 var latest = await client.GetTorrentAsync(torrent.Hash, token);
                 return latest != null && !latest.IsAutomationExcluded() && TorrentContentScan.Complete(latest) && TorrentInventoryService.MatchesPayloadObservation(torrent, latest)
                     && latest.Category == torrent.Category && latest.CompletionOn == torrent.CompletionOn && latest.Size == torrent.Size
-                    && latest.ObservedTotalSize == torrent.ObservedTotalSize && FilePriorityTargetCurrent(client, torrent);
+                    && latest.ObservedTotalSize == torrent.ObservedTotalSize && CurrentScanPolicy();
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { return false; }
         }
@@ -986,14 +1022,16 @@ public partial class TorrentProcessor : ITorrentProcessor
         var owner = ResolveOwner(inspected);
         if (_importService != null && owner != null)
             await _importService.PreparePostImportBlocklistAsync(inspected, owner, ct);
-        var removed = await _safeDeletion.RemovePostImportTorrentAsync(inspected, VerifyContent, path => TorrentContentScan.VerifySourceVersion(scan!, path), ct);
+        var removed = beforeImport
+            ? await _safeDeletion.RemoveRejectedContentTorrentAsync(inspected, VerifyContent, path => CurrentScanPolicy() && TorrentContentScan.VerifySourceVersion(scan!, path), ct)
+            : await _safeDeletion.RemovePostImportTorrentAsync(inspected, VerifyContent, path => CurrentScanPolicy() && TorrentContentScan.VerifySourceVersion(scan!, path), ct);
         await WorkerHistory.RecordAsync(new()
         {
             Type = "media-validation",
             SubjectType = "torrent",
             SubjectId = torrent.Hash,
             ClientInstance = torrent.ClientInstanceId,
-            Summary = removed.Success ? "Post-import cleanup removed a torrent with no valid eligible content" : "Post-import cleanup retained a torrent with no valid eligible content",
+            Summary = removed.Success ? "Verified media rejection removed a torrent with no valid eligible content" : "Verified media rejection retained a torrent with no valid eligible content",
             Outcome = removed.Success ? "completed" : "skipped"
         });
         if (!removed.Success)
@@ -1046,12 +1084,21 @@ public partial class TorrentProcessor : ITorrentProcessor
             // Native content evidence is independent of historical Arr import associations.
             // In particular, a retained unbound import claim must not prevent a harmless scan.
             // Import/filter paths can already have completed the scan; this is a durable lookup then.
-            if (!_torrentRemoved && TorrentContentScan.Complete(torrent) && ResolveOwner(torrent) is { } route
+            if (!_torrentRemoved && ResolveOwner(torrent) is { } route
                 && _qbitManager.GetClient(torrent.ClientInstanceId) is { } scanClient)
             {
-                var scanConfig = CategoryRoutingHelper.FindArrForProcessingCategory(_config, route) is { } section
-                    ? _config.ArrInstances[section].Torrent : null;
-                await EnsureContentScanAsync(torrent, scanClient, scanConfig, ct);
+                if (TorrentContentScan.Complete(torrent))
+                {
+                    var scanConfig = CategoryRoutingHelper.FindArrForProcessingCategory(_config, route) is { } section
+                        ? _config.ArrInstances[section].Torrent : null;
+                    await EnsureContentScanAsync(torrent, scanClient, scanConfig, ct);
+                }
+                else if (_mediaValidation != null)
+                {
+                    try { await TorrentContentScan.InspectEarlyAsync(_dbContext, _config, torrent, scanClient, _mediaValidation, _clock, ct); }
+                    catch (Exception ex) when (ex is IOException or System.Data.Common.DbException)
+                    { _logger.LogDebug("Preliminary media probe deferred for {Hash}: {ErrorType}", torrent.Hash, ex.GetType().Name); }
+                }
             }
             if (!_torrentRemoved && !_config.Settings.Tagless && !HasQbitTag(torrent, TorrentTags.Imported)
                 && _importService is ArrImportService imports)
@@ -1383,6 +1430,8 @@ public partial class TorrentProcessor : ITorrentProcessor
         var repairImportTag = NeedsImportedTag();
         if (arrCfg != null && _importService != null)
         {
+            if (!libraryEntry.Imported && TorrentContentScan.Complete(torrent))
+                await EnsureContentScanAsync(torrent, client, arrCfg.Torrent, ct);
             var rescue = await _importService.TryRescueImportAsync(torrent, category, ct);
             if (repairImportTag && rescue is ImportRescueOutcome.Pending or ImportRescueOutcome.Unconfirmed)
                 throw new TorrentProcessingDeferredException(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }, new HashSet<string>());

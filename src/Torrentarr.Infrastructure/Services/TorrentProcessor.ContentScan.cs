@@ -1,6 +1,3 @@
-using System.Security.Cryptography;
-using System.Text;
-using Newtonsoft.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Torrentarr.Core.Services;
@@ -14,20 +11,7 @@ namespace Torrentarr.Infrastructure.Services;
 public partial class TorrentProcessor
 {
     private string ContentScanPolicy(TorrentInfo torrent, TorrentConfig? cfg, SharedFileFilterService.View? shared = null)
-    {
-        var payload = JsonConvert.SerializeObject(new
-        {
-            cfg?.FileExtensionAllowlist,
-            cfg?.FileNameExclusionRegex,
-            cfg?.FolderExclusionRegex,
-            cfg?.CaseSensitiveMatches,
-            cfg?.AutoDelete,
-            cfg?.SharedFileFilters,
-            Shared = shared?.Lists.Select(list => new { list.Name, list.Source, list.ContentHash }),
-            Mappings = _config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.PathMappings
-        });
-        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload)));
-    }
+        => TorrentContentScan.Policy(_config, torrent, cfg, shared);
 
     private async Task<TorrentContentScan.Scan?> EnsureContentScanAsync(TorrentInfo torrent, ITorrentClient client,
         TorrentConfig? cfg, CancellationToken ct, IReadOnlyList<TorrentFileRecord>? files = null, SharedFileFilterService.View? shared = null)
@@ -95,6 +79,7 @@ public partial class TorrentProcessor
         if (failures.Length == 0) return;
         var detail = string.Join("; ", failures.Take(5).Select(file => file.ObservedLength is { } length && length != file.Size
             ? $"File {file.Index}: native expected {file.Size} bytes, storage reports {length} bytes"
+            : file.UnverifiedReason == "native-version-unavailable" ? $"File {file.Index}: stable native file identity unavailable"
             : $"File {file.Index}: native path or storage evidence unavailable"));
         // The historical-import path intentionally invalidates volatile filter state. Deduplicate
         // independently verified retries against the durable issue as well, not that cache alone.
@@ -108,13 +93,11 @@ public partial class TorrentProcessor
         await _issues.ReportAsync(report with { Evidence = new(Detail: scopedDetail, AffectedFiles: failures.Length, AffectedTorrents: 1) }, ct);
     }
 
-    internal static bool HasValidScannedContent(TorrentContentScan.Scan scan)
+    internal static bool AllEligibleImportMediaRejected(TorrentContentScan.Scan scan, string arrType)
     {
-        var eligible = scan.Files.Where(file => !IsIgnoredAuxiliaryFile(file.Name) && file.Downloaded
-            && file.Verdict != "not-downloaded" && file.LocalExclusion == null).ToArray();
-        // Companion files (subtitles, artwork etc.) must not mask corrupt media.
-        if (eligible.Any(file => MediaValidationService.RequiresProbe(file.Name)))
-            return eligible.Any(file => file.Verdict == "valid");
-        return eligible.Any(file => file.Verdict == "not-media");
+        var eligible = scan.Files.Where(file => file.Priority > 0 && file.Downloaded && file.LocalExclusion == null
+            && file.SharedExclusion == null && ArrImportService.IsImportMedia(file.Name, arrType.ToLowerInvariant())).ToArray();
+        return scan.CheckedAt.HasValue && eligible.Length > 0 && eligible.All(file => MediaValidationService.RequiresProbe(file.Name)
+            && file.Verdict == "invalid" && file.NativeVersion != null);
     }
 }

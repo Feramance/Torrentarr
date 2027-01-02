@@ -154,6 +154,14 @@ public partial class ArrImportService
     public Task PrepareStalledBlocklistAsync(TorrentInfo torrent, string category, TorrentRemovalIntent intent, CancellationToken ct = default) =>
         PrepareQueueBlocklistAsync(torrent, category, requireStall: true, ct, unregisteredDownload: intent == TorrentRemovalIntent.UnregisteredDownload);
 
+    public async Task<bool> VerifyInactiveForContentRejectionAsync(TorrentInfo torrent, string category, CancellationToken ct = default)
+    {
+        var instance = CategoryRoutingHelper.FindArrForProcessingCategory(_config, category);
+        if (instance == null || !_config.ArrInstances.TryGetValue(instance, out var arr)
+            || !CategoryRoutingHelper.MatchesArrProcessingRoute(_config, arr, torrent)) return false;
+        return await IsImportInactiveAsync(_config, arr, torrent, ct, includeSecondary: true, registry: _qbitManager);
+    }
+
     public Task PreparePostImportBlocklistAsync(TorrentInfo torrent, string category, CancellationToken ct = default) =>
         PrepareQueueBlocklistAsync(torrent, category, requireStall: false, ct);
 

@@ -15,6 +15,10 @@ public interface IMediaValidationService
     /// </summary>
     Task<MediaValidationResult> ValidateFileAsync(string filePath, CancellationToken cancellationToken = default);
 
+    /// <summary>Recognize a stream from verified partial bytes; every inconclusive result remains unknown.</summary>
+    Task<bool> RecognizePartialMediaAsync(string verifiedPrefixPath, CancellationToken cancellationToken = default)
+        => Task.FromResult(false);
+
     /// <summary>
     /// Download/update ffprobe binary
     /// </summary>
