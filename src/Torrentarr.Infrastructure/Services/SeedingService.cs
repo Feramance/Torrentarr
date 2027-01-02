@@ -1841,6 +1841,7 @@ public class SeedingService : ISeedingService
                     result.TorrentsProtected++;
                 }
             }
+            catch (NativeTorrentAbsentException) { _stalledUploads.Evict(instanceName, torrent.Hash); }
             catch (RetiredTorrentClientException)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -1910,6 +1911,12 @@ public class SeedingService : ISeedingService
                 async Task RecordFailureAsync(TorrentInfo torrent, string operation, Exception error)
                 {
                     if (error is SqliteWriteBusyException) { busy.Add(instanceName); return; }
+                    if (error is NativeTorrentAbsentException)
+                    {
+                        skip.Add(torrent.Hash);
+                        _stalledUploads.Evict(instanceName, torrent.Hash);
+                        return;
+                    }
                     if (error is HttpRequestException { StatusCode: System.Net.HttpStatusCode.NotFound })
                     {
                         skip.Add(torrent.Hash);
@@ -1986,7 +1993,7 @@ public class SeedingService : ISeedingService
                             busy.UnionWith(ex.ClientIds.Except(ex.RetiredClientIds, StringComparer.OrdinalIgnoreCase));
                             continue;
                         }
-                        catch (Exception ex) when (ex is not OperationCanceledException && !AutomationInventoryObservation.IsConfigurationDeferral(ex))
+                        catch (Exception ex) when (ex is not OperationCanceledException && (ex is NativeTorrentAbsentException || !AutomationInventoryObservation.IsConfigurationDeferral(ex)))
                         {
                             await RecordFailureAsync(torrent, "tracker actions", ex);
                             continue; // An ambiguous tracker mutation must not be repeated in the message pass.
@@ -1998,7 +2005,7 @@ public class SeedingService : ISeedingService
                             await ProcessTrackerMessagesAsync(client, torrent, cancellationToken);
                         }
                         catch (RetiredTorrentClientException) { throw; }
-                        catch (Exception ex) when (ex is not OperationCanceledException && !AutomationInventoryObservation.IsConfigurationDeferral(ex))
+                        catch (Exception ex) when (ex is not OperationCanceledException && (ex is NativeTorrentAbsentException || !AutomationInventoryObservation.IsConfigurationDeferral(ex)))
                         {
                             await RecordFailureAsync(torrent, "tracker message processing", ex);
                         }

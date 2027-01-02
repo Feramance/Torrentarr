@@ -193,7 +193,10 @@ internal static class NativeDuplicateRetirement
                 // Refresh tracker membership after the expensive survivor/vector reads, then
                 // fence native progress again: an idle target can start transferring during the tracker RPC.
                 var finalTrackers = await TrackerObservation.ReadAsync(native, final, token, readPrivacy: true);
-                if (await SeedingService.ReadRemovalTargetAsync(config, registry, native, final, intent, false, token) is not { } afterTrackers
+                // The native aggregate size can lag selection changes; recheck the
+                // exact file vector as well as native progress after the tracker RPC.
+                if (!await CurrentVector(final, latest.CandidateFiles)
+                    || await SeedingService.ReadRemovalTargetAsync(config, registry, native, final, intent, false, token) is not { } afterTrackers
                     || afterTrackers.Tracker != final.Tracker) return;
                 afterTrackers.IsPrivate ??= final.IsPrivate;
                 final = afterTrackers;

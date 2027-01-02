@@ -520,11 +520,12 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 TorrentInventoryItem? nativeAliasTarget = null;
                 if (deleteFiles)
                 {
+                    string? proofFailure = null;
                     var independent = await CanDeleteNativeContentAsync(expected, needsRegistrationOwnership || allowUnconfirmedImport, ct,
-                        paths => localPayloadPaths = paths, target => nativeAliasTarget = target);
+                        paths => localPayloadPaths = paths, target => nativeAliasTarget = target, reason => proofFailure = reason);
                     if (!independent.HasValue)
                         throw new RemovalBlockedException(new RemovalDecision([new("file.ownership-unknown",
-                            "Native content deletion requires verified independent file references.",
+                            "Native content deletion requires verified independent file references. " + (proofFailure ?? "The current proof is unavailable."),
                             "Reconnect other clients and verify local path mappings before retrying.")]));
                     // A positively identified other owner keeps its payload, just as in recycling.
                     deleteFiles = independent.Value;
@@ -1538,8 +1539,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
     // storage independence across clients or aliases. A single sole torrent has no other
     // configured torrent owner and needs no local mapping for a native unlink.
     private async Task<bool?> CanDeleteNativeContentAsync(TorrentInfo expected, bool requireMapped, CancellationToken ct,
-        Action<IReadOnlyList<string>> capturePaths, Action<TorrentInventoryItem> captureAliasTarget)
+        Action<IReadOnlyList<string>> capturePaths, Action<TorrentInventoryItem> captureAliasTarget, Action<string> captureFailure)
     {
+        bool? Unknown(string reason) { captureFailure(reason); return null; }
         var configured = _config.GetAllTorrentClients().Where(pair => !string.IsNullOrWhiteSpace(pair.Value.Host)
             && pair.Value.Host != "CHANGE_ME").ToArray();
         var nativeOnly = !requireMapped && configured.Length == 1 && configured[0].Value.Maintenance.PathMappings.Count == 0;
@@ -1553,9 +1555,14 @@ public sealed class SafeDeletionService : ISafeDeletionService
             && item.Torrent.AddedOn == expected.AddedOn && item.Torrent.EndpointBinding == expected.EndpointBinding;
         var target = inventory.Torrents.SingleOrDefault(Target);
         var nativeEndpointLocal = nativeOnly && IsLocalTorrentEndpoint(configured[0].Value.Host);
-        if (target == null || !target.FilesComplete || target.Files.Any(file => file.NativePathAmbiguous
-                && (!nativeOnly || nativeEndpointLocal || file.File.Priority == 0))
-            || !SeedingService.SameRemovalCandidate(expected, target.Torrent)) return null;
+        string ReferenceDiagnostics() => string.Join(", ", inventory.Diagnostics.GroupBy(d => d.Code, StringComparer.Ordinal)
+            .OrderBy(group => group.Key, StringComparer.Ordinal).Take(8).Select(group => group.Key + ": " + group.Count()));
+        if (target == null) return Unknown("The exact torrent incarnation was not present in the reference inspection.");
+        if (!target.FilesComplete) return Unknown("The target's native file vector is incomplete (" + ReferenceDiagnostics() + ").");
+        if (target.Files.Any(file => file.NativePathAmbiguous && (!nativeOnly || nativeEndpointLocal || file.File.Priority == 0)))
+            return Unknown("The target has ambiguous native file aliases.");
+        if (!SeedingService.SameRemovalCandidate(expected, target.Torrent))
+            return Unknown("The target's native state, activity, or payload identity changed during file-reference inspection.");
 
         captureAliasTarget(target);
         static IEnumerable<string> NativePaths(TorrentInventoryItem item)
@@ -1564,7 +1571,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         static string? NativeKey(string raw) => NativeClientPath.TryNormalize(raw, out var path)
             ? string.Join('/', path.Split('/', StringSplitOptions.RemoveEmptyEntries)).Normalize() : null;
         var nativeKeys = NativePaths(target).Select(NativeKey).ToArray();
-        if (nativeKeys.Length == 0 || nativeKeys.Any(key => key == null)) return null;
+        if (nativeKeys.Length == 0 || nativeKeys.Any(key => key == null)) return Unknown("The target's native paths could not be normalized.");
         var targetNativePaths = nativeKeys.OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (inventory.Torrents.Where(other => !Target(other) && other.FilesComplete
                 && other.Torrent.ClientInstanceId.Equals(expected.ClientInstanceId, StringComparison.OrdinalIgnoreCase))
@@ -1579,20 +1586,21 @@ public sealed class SafeDeletionService : ISafeDeletionService
             if (nativeEndpointLocal)
             {
                 var nativePaths = NativePaths(target).ToList();
-                if (!NativeAliasesStillUnambiguous(target, nativeEndpointLocal: true)) return null;
+                if (!NativeAliasesStillUnambiguous(target, nativeEndpointLocal: true)) return Unknown("Native aliases could not be independently verified.");
                 if (expected.Hash.Length > 0 && expected.Hash.All(char.IsAsciiHexDigit))
                 {
-                    if (!TorrentInventoryService.TryResolveStorageRoot(target.Torrent, target.Files.Select(file => file.File).ToArray(), out var actualRoot)) return null;
+                    if (!TorrentInventoryService.TryResolveStorageRoot(target.Torrent, target.Files.Select(file => file.File).ToArray(), out var actualRoot)) return Unknown("The exact native storage root could not be identified.");
                     var hash = expected.Hash.ToLowerInvariant();
                     nativePaths.AddRange((hash.Length > 40 ? new[] { hash, hash[..40] } : new[] { hash })
                         .Select(value => Path.Combine(actualRoot, "." + value + ".parts")));
                 }
-                if (nativePaths.Any(path => !Path.IsPathFullyQualified(path))) return null;
+                if (nativePaths.Any(path => !Path.IsPathFullyQualified(path))) return Unknown("A native path is not a complete local path.");
                 var storage = CanMutatePayload(nativePaths, ct, allowMissing: true);
-                if (storage != true) return storage;
+                if (storage == null) return Unknown("Native storage safety could not be verified.");
+                if (storage == false) return false;
                 capturePaths(nativePaths);
             }
-            return inventory.IsComplete && inventory.Torrents.Count == 1 ? true : null;
+            return inventory.IsComplete && inventory.Torrents.Count == 1 ? true : Unknown("Unmapped native storage does not establish a sole independent payload (" + ReferenceDiagnostics() + ").");
         }
 
         var targetPaths = inventory.LocalPathReferences.Where(reference => reference.Value.Any(Target))
@@ -1601,14 +1609,16 @@ public sealed class SafeDeletionService : ISafeDeletionService
             .Select(reference => reference.Key).ToArray();
         var targetAliases = targetPaths.Select(OrphanReferenceKey).ToHashSet(OrphanReferenceComparer);
         if (otherPaths.Any(path => targetAliases.Contains(OrphanReferenceKey(path)))) return false;
-        if (!inventory.IsComplete || target.Files.Any(file => file.ExpectedLocalPath == null)) return null;
+        if (!inventory.IsComplete) return Unknown("Global file-reference inventory is incomplete (" + ReferenceDiagnostics() + ").");
+        if (target.Files.Any(file => file.ExpectedLocalPath == null)) return Unknown("A target file does not have a verified local mapping.");
         var reserved = CanMutatePayload(targetPaths, ct, allowMissing: true);
-        if (reserved != true) return reserved;
+        if (reserved == null) return Unknown("The target's local storage reservation could not be verified.");
+        if (reserved == false) return false;
         capturePaths(targetPaths);
         if (inventory.Torrents.Count == 1) return true;
 
         var shared = new MappedPayloadReferences(targetPaths, ct).HasOtherFileReference(otherPaths);
-        return shared.HasValue ? !shared.Value : null;
+        return shared.HasValue ? !shared.Value : Unknown("Physical file-reference identity could not be verified.");
     }
 
     private static async Task<bool> VerifyNativeAliasesAsync(ITorrentClient client, TorrentInventoryItem expected, CancellationToken ct)

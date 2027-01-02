@@ -1003,6 +1003,7 @@ public class SharedStorageGuardTests
     [InlineData("late-tracker", false)]
     [InlineData("late-progress", false)]
     [InlineData("late-size", false)]
+    [InlineData("late-selection", false)]
     [InlineData("failed-parking", false)]
     [InlineData("contradictory-piece-progress", false)]
     [InlineData("contradictory-remaining-progress", false)]
@@ -1072,14 +1073,15 @@ public class SharedStorageGuardTests
         }
         var alternate = scenario is "alternate-peer" or "alternate-retained-peer" ? Make(new string('C', 40), 2, 1) : null;
         if (alternate != null) inventory.Add(alternate);
-        var lateCandidateReads = 0; var pieceReads = 0;
+        var lateCandidateReads = 0; var pieceReads = 0; bool lateSelection = false;
         var hashes = Enumerable.Range(0, 100).Select(index => Convert.ToHexString(System.Security.Cryptography.SHA1.HashData([(byte)index]))).ToArray();
         var native = new StorageEndpointFixture(() => inventory, hash => [new TorrentFile { Index = 0, Name = "file.bin", Size = 100,
-            Priority = scenario == "late-candidate-vector" && hash == candidate.Hash && TorrentStateCommands.PendingCommand(db, candidate) != null && ++lateCandidateReads >= 3 ? 0 : 1,
+            Priority = hash == candidate.Hash && (lateSelection || scenario == "late-candidate-vector" && TorrentStateCommands.PendingCommand(db, candidate) != null && ++lateCandidateReads >= 3) ? 0 : 1,
             Progress = scenario == "contradictory-file-progress" && hash == candidate.Hash ? .2 : inventory.Single(item => item.Hash == hash).Progress, PieceRange = [0, 99] }], trackers: hash =>
             {
                 if (hash == candidate.Hash && TorrentStateCommands.PendingCommand(db, candidate) != null)
                 {
+                    if (scenario == "late-selection") lateSelection = true;
                     if (scenario == "late-tracker") return [new() { Tier = 0, Url = "https://tracker.invalid/announce", Status = 2 }, new() { Tier = 1, Url = "https://secondary.invalid/announce", Status = 2 }];
                     if (scenario is "late-progress" or "late-size")
                     {

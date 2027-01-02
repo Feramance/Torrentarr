@@ -455,7 +455,8 @@ public class SeedingServiceTests
     [InlineData(true)]
     public async Task TrackerActionsNeverMutateOnTimeoutAndWorkerReportsTheFailure(bool workerPass)
     {
-        var (service, client) = SetupTrackerInventoryRace();
+        var (service, client, database) = SetupTrackerInventoryRace();
+        using var db = database;
         var timeout = new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "read torrent trackers", "timeout"));
         client.Setup(c => c.GetTorrentTrackersAsync("first", It.IsAny<CancellationToken>())).ThrowsAsync(timeout);
         using var pass = workerPass ? new QBittorrentClient.TrackerReadPass() : null;
@@ -494,10 +495,30 @@ public class SeedingServiceTests
     [Fact]
     public async Task SeedingMaintenance_SkipsOnlyTheTorrentConfirmedMissing()
     {
-        var (service, client) = SetupTrackerInventoryRace();
+        var (service, client, database) = SetupTrackerInventoryRace();
+        using var db = database;
         await service.UpdateSeedingTagsAsync("movies");
         client.Verify(c => c.GetTorrentTrackersAsync("first", It.IsAny<CancellationToken>()), Times.Once);
         client.Verify(c => c.GetTorrentTrackersAsync("second", It.IsAny<CancellationToken>()), Times.Exactly(2));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ConfirmedMissingTorrentDoesNotAbortIndependentSeedingMaintenance(bool complete, bool removal)
+    {
+        var (service, client, database) = SetupTrackerInventoryRace(confirmed: true, complete: complete);
+        using var db = database;
+        if (removal)
+        {
+            var result = await service.RemoveCompletedTorrentsAsync("movies");
+            result.Errors.Should().BeEmpty();
+            result.DeferredClients.Should().BeEmpty();
+        }
+        else await service.UpdateSeedingTagsAsync("movies");
+        client.Verify(c => c.GetTorrentTrackersAsync("first", It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.GetTorrentTrackersAsync("second", It.IsAny<CancellationToken>()), Times.AtLeastOnce());
     }
 
     [Theory]
@@ -505,7 +526,8 @@ public class SeedingServiceTests
     [InlineData(true)]
     public async Task SeedingMaintenance_Reports404IfDisappearanceCannotBeConfirmed(bool refreshFails)
     {
-        var (service, client) = SetupTrackerInventoryRace();
+        var (service, client, database) = SetupTrackerInventoryRace();
+        using var db = database;
         var refresh = client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>()));
         if (refreshFails) refresh.ThrowsAsync(new IOException("Fresh inventory unavailable."));
         else refresh.ReturnsAsync([new TorrentInfo { Hash = "FIRST", Category = "changed" }]);
@@ -521,14 +543,15 @@ public class SeedingServiceTests
     [Fact]
     public async Task SeedingMaintenance_PropagatesCancellationDuringInventoryRefresh()
     {
-        var (service, client) = SetupTrackerInventoryRace();
+        var (service, client, database) = SetupTrackerInventoryRace();
+        using var db = database;
         client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>()))
             .ThrowsAsync(new OperationCanceledException());
         await FluentActions.Awaiting(() => service.UpdateSeedingTagsAsync("movies"))
             .Should().ThrowAsync<OperationCanceledException>();
     }
 
-    private static (SeedingService Service, Mock<ITorrentClient> Client) SetupTrackerInventoryRace()
+    private static (SeedingService Service, Mock<ITorrentClient> Client, TorrentarrDbContext Database) SetupTrackerInventoryRace(bool confirmed = false, bool complete = false)
     {
         var config = new TorrentarrConfig();
         config.Settings.Tagless = true;
@@ -537,22 +560,43 @@ public class SeedingServiceTests
             ManagedCategories = ["movies"],
             Trackers = [new() { Uri = "tracker.example", SuperSeedMode = false }]
         };
-        var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
-            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
-        var first = new TorrentInfo { Hash = "first", Category = "movies", Progress = 0.5 };
-        var second = new TorrentInfo { Hash = "second", Category = "movies", Progress = 0.5 };
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>();
+        if (complete)
+        {
+            options.UseSqlite("Data Source=:memory:");
+            config.Settings.TrackerRules = [new() { TrackerUrl = "tracker.example", MinimumRatio = 1 }];
+        }
+        else options.UseInMemoryDatabase(Guid.NewGuid().ToString());
+        var db = new TorrentarrDbContext(options.Options);
+        if (complete) { db.Database.OpenConnection(); db.Database.EnsureCreated(); }
+        TorrentInfo Item(string hash) => new()
+        {
+            Hash = hash,
+            Category = "movies",
+            AddedOn = 1,
+            Progress = complete ? 1 : .5,
+            State = complete ? "stalledUP" : "stalledDL",
+            AmountLeft = complete ? 0 : 1,
+            Size = 2,
+            TotalSize = 2,
+            IsPrivate = false,
+            Ratio = 0,
+            SeedingTime = 0
+        };
+        var first = Item("first"); var second = Item("second");
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         client.Setup(c => c.GetTorrentsAsync("movies", null, It.IsAny<CancellationToken>())).ReturnsAsync([first, second]);
         client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>())).ReturnsAsync([second]);
+        client.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((string hash, CancellationToken _) => hash == "first" ? first : second);
         client.Setup(c => c.GetTorrentTrackersAsync("first", It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new HttpRequestException("Trackers not found.", null, System.Net.HttpStatusCode.NotFound));
+            .ThrowsAsync(confirmed ? new NativeTorrentAbsentException() : new HttpRequestException("Trackers not found.", null, System.Net.HttpStatusCode.NotFound));
         client.Setup(c => c.GetTorrentTrackersAsync("second", It.IsAny<CancellationToken>()))
             .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("client")).Returns(client.Object);
         registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["client"] = client.Object });
-        return (new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object), client);
+        return (new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object), client, db);
     }
 
     [Fact]

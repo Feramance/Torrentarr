@@ -8429,6 +8429,20 @@ public sealed class MaintenanceSafetyTests : IDisposable
         File.Exists(Path.Combine(_root, "movie.mkv")).Should().BeTrue();
     }
 
+    [Fact]
+    public async Task NativeDeletionReportsIncompleteReferenceScopeWithoutMutating()
+    {
+        AddTorrent();
+        ClientConfig.Maintenance.RecycleBin.Enabled = false;
+        _config.TorrentClients["offline-second"] = new() { Host = "offline" };
+        var result = await _deletion.RemoveTorrentForIntentAsync("one", "abc", true, TorrentRemovalIntent.RejectedByAllowlist);
+        result.Success.Should().BeFalse();
+        result.RemovalDecision!.Blockers.Should().Contain(blocker => blocker.Code == "file.ownership-unknown"
+            && blocker.Reason.Contains("Global file-reference inventory is incomplete") && blocker.Reason.Contains("client-unavailable"));
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
+        File.Exists(Path.Combine(_root, "movie.mkv")).Should().BeTrue();
+    }
+
     [Theory]
     [InlineData("native", "config")]
     [InlineData("native", "database")]
