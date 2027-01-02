@@ -309,6 +309,7 @@ public static class WorkerHistory
             _pending = failure;
             return true;
         }
+        internal bool HasPendingNotFound => _pending != null;
         internal void ConfirmAbsent() => _pending = null;
         public void Dispose()
         {

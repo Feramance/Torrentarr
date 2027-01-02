@@ -7,7 +7,7 @@ using Torrentarr.Infrastructure.Database;
 
 namespace Torrentarr.Infrastructure.Services;
 
-public sealed class NativeTorrentAbsentException() : ConfigurationBusyException("The torrent disappeared during tracker inspection.", transient: true);
+public sealed class NativeTorrentAbsentException() : ConfigurationBusyException("The torrent disappeared during native inspection.", transient: true);
 
 public static class TrackerObservation
 {
@@ -32,7 +32,16 @@ public static class TrackerObservation
         bool readPrivacy = false, bool readSeedingTime = false)
     {
         if (torrent.AddedOn <= 0 || !(readPrivacy && !torrent.IsPrivate.HasValue || readSeedingTime && torrent.SeedingTime < 0)) return;
+        using var missing = new WorkerHistory.InventoryNotFoundObservation(torrent.ClientInstanceId, torrent.Hash, "api/v2/torrents/properties");
         var properties = await client.GetTorrentPropertiesAsync(torrent.Hash, ct);
+        if (properties == null && missing.HasPendingNotFound
+            && client is RegisteredTorrentClient { EndpointBinding: { } endpoint } registered && endpoint == torrent.EndpointBinding
+            && await client.GetTorrentAsync(torrent.Hash, ct) == null)
+        {
+            registered.RequireCurrentInventory();
+            missing.ConfirmAbsent();
+            throw new NativeTorrentAbsentException();
+        }
         if (properties == null || properties.AdditionDate != torrent.AddedOn) return;
         if (readPrivacy) torrent.IsPrivate ??= properties.IsPrivate;
         // If a privacy lookup was already required, reuse its exact verified time without another request.

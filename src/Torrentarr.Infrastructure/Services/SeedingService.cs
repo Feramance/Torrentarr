@@ -255,12 +255,16 @@ public class SeedingService : ISeedingService
         }
 
         if (GetClient(torrent) is { } propertiesClient)
-            await TrackerObservation.RefreshPropertiesAsync(propertiesClient, torrent, cancellationToken, readSeedingTime: true);
+        {
+            try { await TrackerObservation.RefreshPropertiesAsync(propertiesClient, torrent, cancellationToken, readSeedingTime: true); }
+            catch (NativeTorrentAbsentException) { return null; }
+        }
         IReadOnlyList<TorrentTracker> announces = [];
         if (_config.Settings.TrackerRules is { Count: > 0 })
         {
             var client = GetClient(torrent) ?? throw new InvalidOperationException("Tracker evidence is unavailable.");
-            announces = await client.GetTorrentTrackersAsync(torrent.Hash, cancellationToken);
+            try { announces = await TrackerObservation.ReadAsync(client, torrent, cancellationToken); }
+            catch (NativeTorrentAbsentException) { return null; }
         }
         return GetSeedingStats(torrent, announces);
     }

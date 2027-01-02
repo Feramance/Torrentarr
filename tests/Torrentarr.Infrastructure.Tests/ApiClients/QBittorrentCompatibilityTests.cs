@@ -827,6 +827,58 @@ public sealed class QBittorrentCompatibilityTests
         server.Requests.Should().ContainSingle();
     }
 
+    [Theory]
+    [InlineData(404, true, true)]
+    [InlineData(404, false, false)]
+    [InlineData(403, true, false)]
+    public async Task LegacyPropertyNotFoundIsRoutineOnlyAfterExactNativeAbsence(int status, bool absent, bool confirmed)
+    {
+        await using var server = new QBitServer("v4.3.3") { PropertiesStatus = status, Inventory = absent ? "[]" : null };
+        using var client = new RegisteredTorrentClient(server.Client());
+        var torrent = new TorrentInfo
+        {
+            Hash = Hash,
+            AddedOn = 1,
+            SeedingTime = -1,
+            ClientInstanceId = client.Identity.InstanceId,
+            EndpointBinding = client.EndpointBinding
+        };
+        using var failure = FailureObservation.Begin();
+        Func<Task> read = () => TrackerObservation.RefreshPropertiesAsync(client, torrent, default, readPrivacy: true, readSeedingTime: true);
+        if (confirmed) await read.Should().ThrowAsync<NativeTorrentAbsentException>();
+        else await read();
+        if (confirmed) failure.Failure.Should().BeNull();
+        else failure.Failure!.HttpStatus.Should().Be(status);
+        server.Requests.Count(request => request.Path.EndsWith("/info", StringComparison.Ordinal)).Should().Be(status == 404 ? 1 : 0);
+        torrent.IsPrivate.Should().BeNull();
+        torrent.SeedingTime.Should().Be(-1);
+    }
+
+    [Fact]
+    public async Task LegacyPropertyAbsenceSkipsOnlyDisappearedInventoryItem()
+    {
+        var sibling = Newtonsoft.Json.Linq.JObject.Parse(Torrent(OtherHash));
+        sibling["private"] = false;
+        await using var server = new QBitServer("v4.3.3")
+        {
+            PropertiesStatus = 404,
+            Inventory = "[]",
+            FullInventory = $"[{Torrent(Hash)},{sibling.ToString(Newtonsoft.Json.Formatting.None)}]"
+        };
+        using var client = new RegisteredTorrentClient(server.Client());
+        var id = client.Identity.InstanceId;
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient(id)).Returns(client);
+        var config = new TorrentarrConfig();
+        config.TorrentClients[id] = new() { Host = "127.0.0.1", Port = server.Port };
+        var inventory = new TorrentInventoryService(registry.Object, config, new PathMappingService(), NullLogger<TorrentInventoryService>.Instance);
+        using var failure = FailureObservation.Begin();
+        var result = await inventory.CollectAsync(new Dictionary<string, InventoryRequirements> { [id] = InventoryRequirements.Metadata | InventoryRequirements.Properties });
+        result.Torrents.Select(item => item.Torrent.Hash).Should().Equal(OtherHash);
+        result.Diagnostics.Should().BeEmpty();
+        failure.Failure.Should().BeNull();
+    }
+
     [Fact]
     public async Task KnownModernPropertiesAvoidAnyExtraRequest()
     {
@@ -1763,6 +1815,7 @@ public sealed class QBittorrentCompatibilityTests
         public string? Inventory { get; set; }
         public string? FullInventory { get; init; }
         public string? Properties { get; init; }
+        public int PropertiesStatus { get; init; } = 200;
         public Func<string>? ReadProperties { get; set; }
         public string? Files { get; set; }
         public string? Trackers { get; set; }
@@ -1814,7 +1867,7 @@ public sealed class QBittorrentCompatibilityTests
                         else if (path.EndsWith("/categories")) { context.Response.StatusCode = 200; content = Categories ?? "{}"; }
                         else if (path.EndsWith("/files")) { context.Response.StatusCode = 200; content = Files ?? "[]"; }
                         else if (path.EndsWith("/trackers")) { context.Response.StatusCode = 200; content = Trackers ?? "[]"; }
-                        else if (path.EndsWith("/properties")) { context.Response.StatusCode = 200; content = ReadProperties?.Invoke() ?? Properties ?? "{}"; }
+                        else if (path.EndsWith("/properties")) { context.Response.StatusCode = PropertiesStatus; content = ReadProperties?.Invoke() ?? Properties ?? "{}"; }
                         else if (path.EndsWith("/tags") && TagInventory != null) { context.Response.StatusCode = 200; content = TagInventory; }
                         else if ((path.EndsWith("/createTags") || path.EndsWith("/addTags") || path.EndsWith("/removeTags")) && TagMutation != null)
                         { TagMutation(path, form); context.Response.StatusCode = 200; }

@@ -175,13 +175,14 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                     }
                 }
 
-                result.Torrents.Add(item);
                 if (required.HasFlag(InventoryRequirements.Properties) && (!torrent.IsPrivate.HasValue || torrent.SeedingTime < 0))
                 {
                     try { await TrackerObservation.RefreshPropertiesAsync(client, torrent, ct, readPrivacy: true, readSeedingTime: true); }
+                    catch (NativeTorrentAbsentException) { return; }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     { Issue("properties-failed", "Torrent privacy inspection failed.", torrent, blocksOwnership: false); }
                 }
+                result.Torrents.Add(item);
                 if (required.HasFlag(InventoryRequirements.Files))
                 {
                     if (!client.Capabilities.FileEnumeration) Issue("file-enumeration-unsupported", "Client cannot enumerate file references.", torrent);

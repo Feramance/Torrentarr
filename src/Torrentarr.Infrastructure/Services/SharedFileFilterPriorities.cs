@@ -298,7 +298,8 @@ internal static class SharedFileFilterPriorities
         if (authorized != null && (authorized.IsPrivate.HasValue && !current.IsPrivate.HasValue
             || authorized.SeedingTime >= 0 && current.SeedingTime < 0))
         {
-            await TrackerObservation.RefreshPropertiesAsync(client, current, ct, readPrivacy: true, readSeedingTime: true);
+            try { await TrackerObservation.RefreshPropertiesAsync(client, current, ct, readPrivacy: true, readSeedingTime: true); }
+            catch (NativeTorrentAbsentException) { return null; }
             currentFiles = await client.GetTorrentFilesAsync(expected.Hash, ct);
             var latest = await ReadTargetAsync(client, expected, ct);
             if (latest == null || !VerifiedFiles(latest, currentFiles)) return null;
